@@ -6,7 +6,7 @@ Gannet is an independent fork of NetBird. This policy covers code in the Gannet 
 
 Do not open a public issue for a security vulnerability.
 
-Report vulnerabilities privately using [GitHub private vulnerability reporting](https://github.com/theoabw/gannet/security/advisories/new).
+Report vulnerabilities privately using [GitHub private vulnerability reporting](https://github.com/getgannet/gannet/security/advisories/new).
 
 Include:
 

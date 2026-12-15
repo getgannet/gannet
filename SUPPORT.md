@@ -2,7 +2,7 @@
 
 Gannet is an independent fork of NetBird. NetBird support channels do not cover Gannet.
 
-Gannet is pre-release. Use the repository's [issue tracker](https://github.com/theoabw/gannet/issues) for bug reports, feature requests, and questions. Search existing issues first.
+Gannet is pre-release. Use the repository's [issue tracker](https://github.com/getgannet/gannet/issues) for bug reports, feature requests, and questions. Search existing issues first.
 
 Before posting:
 
