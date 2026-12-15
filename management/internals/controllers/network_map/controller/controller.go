@@ -232,7 +232,7 @@ func (c *Controller) sendUpdatesFromData(ctx context.Context, accountID string, 
 
 			start := time.Now()
 
-			postureChecks := peerPostureChecksFromData(nmData, p.ID)
+			postureChecks := peerUpdatePostureChecksFromData(nmData, p.ID)
 
 			c.metrics.CountCalcPostureChecksDuration(time.Since(start))
 			start = time.Now()
@@ -390,6 +390,18 @@ func peerPostureChecksFromData(nmData *networkmap.NetworkMapData, peerID string)
 	}
 
 	return maps.Values(peerPostureChecks)
+}
+
+// peerUpdatePostureChecksFromData leaves out posture checks for a peer the
+// validator has not accepted. A nil ValidatedPeers set means every peer is
+// accepted, matching the network map data fixture contract.
+func peerUpdatePostureChecksFromData(nmData *networkmap.NetworkMapData, peerID string) []*nmdata.PostureChecks {
+	if nmData.ValidatedPeers != nil {
+		if _, validated := nmData.ValidatedPeers[peerID]; !validated {
+			return nil
+		}
+	}
+	return peerPostureChecksFromData(nmData, peerID)
 }
 
 func isPeerInPolicySourcesFromData(nmData *networkmap.NetworkMapData, peerID string, policy *nmdata.Policy) bool {

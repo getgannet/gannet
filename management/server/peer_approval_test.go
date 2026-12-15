@@ -33,6 +33,7 @@ import (
 	"github.com/netbirdio/netbird/management/server/job"
 	nbpeer "github.com/netbirdio/netbird/management/server/peer"
 	"github.com/netbirdio/netbird/management/server/permissions"
+	"github.com/netbirdio/netbird/management/server/posture"
 	"github.com/netbirdio/netbird/management/server/settings"
 	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/management/server/telemetry"
@@ -133,6 +134,38 @@ func createPeerApprovalSetupKey(t *testing.T, manager *DefaultAccountManager, ac
 	setupKey, err := manager.CreateSetupKey(context.Background(), accountID, "peer-approval-key", types.SetupKeyReusable, time.Hour, nil, 999, ownerID, false, false)
 	require.NoError(t, err)
 	return setupKey
+}
+
+func createPeerApprovalPostureAndSSHPolicy(t *testing.T, manager *DefaultAccountManager, account *types.Account, ownerID string) {
+	t.Helper()
+
+	ctx := context.Background()
+	check, err := manager.SavePostureChecks(ctx, account.Id, ownerID, &posture.Checks{
+		Name: "peer approval posture",
+		Checks: posture.ChecksDefinition{
+			NBVersionCheck: &posture.NBVersionCheck{MinVersion: "0.26.0"},
+		},
+	}, true)
+	require.NoError(t, err)
+
+	allGroup, err := account.GetGroupAll()
+	require.NoError(t, err)
+	_, err = manager.SavePolicy(ctx, account.Id, ownerID, &types.Policy{
+		Name:                "peer approval ssh",
+		Enabled:             true,
+		SourcePostureChecks: []string{check.ID},
+		Rules: []*types.PolicyRule{
+			{
+				Name:         "allow ssh",
+				Enabled:      true,
+				Action:       types.PolicyTrafficActionAccept,
+				Protocol:     types.PolicyRuleProtocolNetbirdSSH,
+				Sources:      []string{allGroup.ID},
+				Destinations: []string{allGroup.ID},
+			},
+		},
+	}, true)
+	require.NoError(t, err)
 }
 
 func addPeerWithSetupKey(t *testing.T, manager *DefaultAccountManager, setupKey string) *nbpeer.Peer {
@@ -263,7 +296,9 @@ func TestPeerApproval_LoginPathCreatesAndReturnsPendingPeer(t *testing.T) {
 	const ownerID = "peer-approval-owner"
 
 	account := createPeerApprovalAccount(t, manager, accountID, ownerID)
+	createPeerApprovalPostureAndSSHPolicy(t, manager, account, ownerID)
 	setupKey := createPeerApprovalSetupKey(t, manager, account.Id, ownerID)
+	approvedPeer := addPeerWithSetupKey(t, manager, setupKey.Key)
 	setPeerApprovalEnabled(t, manager, account.Id, ownerID, true)
 
 	key, err := wgtypes.GeneratePrivateKey()
@@ -279,8 +314,8 @@ func TestPeerApproval_LoginPathCreatesAndReturnsPendingPeer(t *testing.T) {
 	require.NotNil(t, peer.Status)
 	assert.True(t, peer.Status.RequiresApproval, "peer created by login must be pending")
 	assert.NotNil(t, network)
-	assert.Nil(t, postureChecks, "pending peer login must not receive posture checks")
-	assert.False(t, enableSSH, "pending peer login must not enable SSH")
+	assert.Nil(t, postureChecks, "pending peer login must not receive policy posture checks")
+	assert.False(t, enableSSH, "pending peer login must not receive policy SSH access")
 
 	storedPeer, err := manager.Store.GetPeerByPeerPubKey(ctx, store.LockingStrengthNone, login.WireGuardPubKey)
 	require.NoError(t, err)
@@ -290,11 +325,21 @@ func TestPeerApproval_LoginPathCreatesAndReturnsPendingPeer(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, peer.Status.RequiresApproval, "returning login must keep the peer pending")
 	assert.NotNil(t, network)
-	assert.Nil(t, postureChecks)
-	assert.False(t, enableSSH)
+	assert.Nil(t, postureChecks, "returning pending login must not receive policy posture checks")
+	assert.False(t, enableSSH, "returning pending login must not receive policy SSH access")
 
 	networkMap, _, _ := syncPeerMap(t, manager, account.Id, peer)
 	assert.Empty(t, networkMap.Peers, "peer created by login must receive the restricted map")
+
+	approvedLogin := types.PeerLogin{
+		WireGuardPubKey: approvedPeer.Key,
+		Meta:            approvedPeer.Meta,
+	}
+	_, network, approvedPostureChecks, approvedEnableSSH, err := manager.LoginPeer(ctx, approvedLogin)
+	require.NoError(t, err)
+	assert.NotNil(t, network)
+	assert.NotEmpty(t, approvedPostureChecks, "approved peer login must receive policy posture checks")
+	assert.True(t, approvedEnableSSH, "approved peer login must receive policy SSH access")
 }
 
 func TestPeerApproval_ApproveRevokeStateEventsAndMaps(t *testing.T) {
@@ -422,53 +467,134 @@ func TestPeerApproval_AccountSettingsEventsAutoApprovalAndDisabledAdmission(t *t
 	assert.Contains(t, networkMapPeerIDs(approvedMap.Peers), newPeer.ID, "new peer must appear in other peers' maps while approval is disabled")
 }
 
-func TestPeerApproval_RejectsSettingApprovalWhileDisabled(t *testing.T) {
-	manager, _, eventStore := createPeerApprovalTestManager(t)
+func TestPeerApproval_RequiresApprovalFlagIgnoredWhileDisabled(t *testing.T) {
+	manager, _, _ := createPeerApprovalTestManager(t)
 	ctx := context.Background()
 	const accountID = "peer-approval-disabled"
 	const ownerID = "peer-approval-owner"
 
 	account := createPeerApprovalAccount(t, manager, accountID, ownerID)
 	setupKey := createPeerApprovalSetupKey(t, manager, account.Id, ownerID)
-	peer := addPeerWithSetupKey(t, manager, setupKey.Key)
-	require.False(t, peer.Status.RequiresApproval)
+	peerA := addPeerWithSetupKey(t, manager, setupKey.Key)
+	peerB := addPeerWithSetupKey(t, manager, setupKey.Key)
+	require.False(t, peerA.Status.RequiresApproval)
 
-	update := peer.Copy()
+	update := peerA.Copy()
 	update.Status = &nbpeer.PeerStatus{RequiresApproval: true}
-	_, err := manager.UpdatePeer(ctx, account.Id, ownerID, update)
-	require.Error(t, err)
-	statusErr, ok := status.FromError(err)
-	require.True(t, ok, "setting approval while disabled must return a status error")
-	assert.Equal(t, status.PreconditionFailed, statusErr.Type())
+	updated, err := manager.UpdatePeer(ctx, account.Id, ownerID, update)
+	require.NoError(t, err, "setting the approval flag while disabled must persist as a peer update")
+	require.NotNil(t, updated.Status)
+	assert.True(t, updated.Status.RequiresApproval)
+
+	stored, err := manager.Store.GetPeerByID(ctx, store.LockingStrengthNone, account.Id, peerA.ID)
+	require.NoError(t, err)
+	assert.True(t, stored.Status.RequiresApproval, "approval flag must be persisted")
+
+	mapA, _, _ := syncPeerMap(t, manager, account.Id, peerA)
+	assert.Contains(t, networkMapPeerIDs(mapA.Peers), peerB.ID, "flagged peer must not be restricted while approval is disabled")
+	mapB, _, _ := syncPeerMap(t, manager, account.Id, peerB)
+	assert.Contains(t, networkMapPeerIDs(mapB.Peers), peerA.ID, "flagged peer must stay in other peers' maps while approval is disabled")
+}
+
+func TestPeerApproval_EnablingRefreshesMapsForPendingPeers(t *testing.T) {
+	manager, updateManager, eventStore := createPeerApprovalTestManager(t)
+	ctx := context.Background()
+	const accountID = "peer-approval-enable"
+	const ownerID = "peer-approval-owner"
+
+	account := createPeerApprovalAccount(t, manager, accountID, ownerID)
+	setupKey := createPeerApprovalSetupKey(t, manager, account.Id, ownerID)
+	pendingPeer := addPeerWithSetupKey(t, manager, setupKey.Key)
+	approvedPeer := addPeerWithSetupKey(t, manager, setupKey.Key)
+
+	flag := pendingPeer.Copy()
+	flag.Status = &nbpeer.PeerStatus{RequiresApproval: true}
+	updated, err := manager.UpdatePeer(ctx, account.Id, ownerID, flag)
+	require.NoError(t, err)
+	require.NotNil(t, updated.Status)
+	require.True(t, updated.Status.RequiresApproval)
+
+	pendingUpdates := updateManager.CreateChannel(ctx, pendingPeer.ID)
+	t.Cleanup(func() { updateManager.CloseChannel(context.Background(), pendingPeer.ID) })
+	approvedUpdates := updateManager.CreateChannel(ctx, approvedPeer.ID)
+	t.Cleanup(func() { updateManager.CloseChannel(context.Background(), approvedPeer.ID) })
+
+	setPeerApprovalEnabled(t, manager, account.Id, ownerID, true)
+	event := waitForPeerApprovalEvent(t, eventStore, account.Id, activity.AccountPeerApprovalEnabled)
+	assert.Equal(t, account.Id, event.TargetID)
+
+	peerShouldReceiveUpdate(t, pendingUpdates)
+	peerShouldReceiveUpdate(t, approvedUpdates)
+
+	stored, err := manager.Store.GetPeerByID(ctx, store.LockingStrengthNone, account.Id, pendingPeer.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored.Status)
+	assert.True(t, stored.Status.RequiresApproval, "enabling approval must keep the pending flag")
+
+	pendingMap, _, _ := syncPeerMap(t, manager, account.Id, pendingPeer)
+	assert.Empty(t, pendingMap.Peers, "enabling approval must restrict the pending peer's map")
+	approvedMap, _, _ := syncPeerMap(t, manager, account.Id, approvedPeer)
+	assert.NotContains(t, networkMapPeerIDs(approvedMap.Peers), pendingPeer.ID, "pending peer must leave other peers' maps when approval is enabled")
+}
+
+func TestPeerApproval_TemporaryPeerNotPending(t *testing.T) {
+	manager, _, _ := createPeerApprovalTestManager(t)
+	ctx := context.Background()
+	const accountID = "peer-approval-temporary"
+	const ownerID = "peer-approval-owner"
+
+	account := createPeerApprovalAccount(t, manager, accountID, ownerID)
+	setupKey := createPeerApprovalSetupKey(t, manager, account.Id, ownerID)
+	setPeerApprovalEnabled(t, manager, account.Id, ownerID, true)
+
+	key, err := wgtypes.GeneratePrivateKey()
+	require.NoError(t, err)
+	peer, _, _, _, err := manager.AddPeer(ctx, "", setupKey.Key, "", &nbpeer.Peer{
+		Key:  key.PublicKey().String(),
+		Meta: nbpeer.PeerSystemMeta{Hostname: key.PublicKey().String()},
+	}, true)
+	require.NoError(t, err)
+	require.NotNil(t, peer.Status)
+	assert.False(t, peer.Status.RequiresApproval, "temporary peer must bypass approval")
 
 	stored, err := manager.Store.GetPeerByID(ctx, store.LockingStrengthNone, account.Id, peer.ID)
 	require.NoError(t, err)
-	assert.False(t, stored.Status.RequiresApproval, "rejected update must not leave the peer pending")
+	require.NotNil(t, stored.Status)
+	assert.False(t, stored.Status.RequiresApproval, "temporary peer must not be stored pending")
+}
 
-	require.Never(t, func() bool {
-		return len(peerApprovalEvents(eventStore, account.Id)) != 0
-	}, 200*time.Millisecond, 10*time.Millisecond, "rejected update must not emit an approval event")
+func TestPeerApproval_EmbeddedPeerValidDespiteFlag(t *testing.T) {
+	manager, _, _ := createPeerApprovalTestManager(t)
+	ctx := context.Background()
+	const accountID = "peer-approval-embedded"
+	const ownerID = "peer-approval-owner"
 
+	account := createPeerApprovalAccount(t, manager, accountID, ownerID)
+	setupKey := createPeerApprovalSetupKey(t, manager, account.Id, ownerID)
+	validPeer := addPeerWithSetupKey(t, manager, setupKey.Key)
 	setPeerApprovalEnabled(t, manager, account.Id, ownerID, true)
-	pendingPeer := addPeerWithSetupKey(t, manager, setupKey.Key)
-	require.True(t, pendingPeer.Status.RequiresApproval)
-	setPeerApprovalEnabled(t, manager, account.Id, ownerID, false)
 
-	stored, err = manager.Store.GetPeerByID(ctx, store.LockingStrengthNone, account.Id, pendingPeer.ID)
+	proxyKey, err := wgtypes.GeneratePrivateKey()
 	require.NoError(t, err)
-	require.False(t, stored.Status.RequiresApproval, "disabling approval must clear the pending flag")
-
-	revoke := stored.Copy()
-	revoke.Status = &nbpeer.PeerStatus{RequiresApproval: true}
-	_, err = manager.UpdatePeer(ctx, account.Id, ownerID, revoke)
-	require.Error(t, err)
-	statusErr, ok = status.FromError(err)
-	require.True(t, ok)
-	assert.Equal(t, status.PreconditionFailed, statusErr.Type())
-
-	stored, err = manager.Store.GetPeerByID(ctx, store.LockingStrengthNone, account.Id, pendingPeer.ID)
+	embeddedPeer, _, _, _, err := manager.AddPeer(ctx, account.Id, "", "", &nbpeer.Peer{
+		Key:  proxyKey.PublicKey().String(),
+		Meta: nbpeer.PeerSystemMeta{Hostname: "embedded-proxy"},
+		ProxyMeta: nbpeer.ProxyMeta{
+			Embedded: true,
+			Cluster:  "cluster-1",
+		},
+	}, true)
 	require.NoError(t, err)
-	assert.False(t, stored.Status.RequiresApproval, "peer must not become pending while approval is disabled")
+	require.NoError(t, manager.Store.AddPeerToAllGroup(ctx, account.Id, embeddedPeer.ID))
+	require.NoError(t, manager.Store.SavePeerStatus(ctx, account.Id, embeddedPeer.ID, nbpeer.PeerStatus{
+		RequiresApproval: true,
+	}))
+
+	embeddedMap, _, _ := syncPeerMap(t, manager, account.Id, embeddedPeer)
+	assert.Contains(t, networkMapPeerIDs(embeddedMap.Peers), validPeer.ID, "embedded peer must not be restricted by the approval flag")
+
+	validMap, _, _ := syncPeerMap(t, manager, account.Id, validPeer)
+	assert.Contains(t, networkMapPeerIDs(validMap.Peers), embeddedPeer.ID, "embedded peer must stay in other peers' maps despite the approval flag")
 }
 
 func TestPeerApproval_UpdateRequiresPeerPermission(t *testing.T) {

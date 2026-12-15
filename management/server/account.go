@@ -406,16 +406,18 @@ func (am *DefaultAccountManager) UpdateAccountSettings(ctx context.Context, acco
 		effectiveOldNetworkRange = prefixFromIPNet(network.Net)
 
 		if oldSettings.Extra != nil && newSettings.Extra != nil &&
-			oldSettings.Extra.PeerApprovalEnabled && !newSettings.Extra.PeerApprovalEnabled {
-			approvedCount, err := transaction.ApproveAccountPeers(ctx, accountID)
-			if err != nil {
-				return fmt.Errorf("failed to approve pending peers: %w", err)
-			}
+			oldSettings.Extra.PeerApprovalEnabled != newSettings.Extra.PeerApprovalEnabled {
+			if oldSettings.Extra.PeerApprovalEnabled {
+				approvedCount, err := transaction.ApproveAccountPeers(ctx, accountID)
+				if err != nil {
+					return fmt.Errorf("failed to approve pending peers: %w", err)
+				}
 
-			if approvedCount > 0 {
-				log.WithContext(ctx).Debugf("approved %d pending peers in account %s", approvedCount, accountID)
-				updateAccountPeers = true
+				if approvedCount > 0 {
+					log.WithContext(ctx).Debugf("approved %d pending peers in account %s", approvedCount, accountID)
+				}
 			}
+			updateAccountPeers = true
 		}
 
 		if newSettings.NetworkRange.IsValid() && newSettings.NetworkRange != effectiveOldNetworkRange {

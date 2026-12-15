@@ -370,11 +370,6 @@ func (am *DefaultAccountManager) UpdatePeer(ctx context.Context, accountID, user
 
 		if update.Status != nil {
 			newRequiresApproval := update.Status.RequiresApproval
-			// Reject while disabled so no peer is left pending under a setting
-			// that does not enforce approval.
-			if newRequiresApproval && (settings.Extra == nil || !settings.Extra.PeerApprovalEnabled) {
-				return status.Errorf(status.PreconditionFailed, "peer approval is not enabled for the account")
-			}
 			oldRequiresApproval := peer.Status != nil && peer.Status.RequiresApproval
 			if oldRequiresApproval != newRequiresApproval {
 				if peer.Status == nil {

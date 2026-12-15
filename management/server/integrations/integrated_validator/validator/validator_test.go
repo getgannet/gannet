@@ -10,7 +10,6 @@ import (
 	nbpeer "github.com/netbirdio/netbird/management/server/peer"
 	"github.com/netbirdio/netbird/management/server/types"
 	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
-	"github.com/netbirdio/netbird/shared/management/status"
 )
 
 func TestPreparePeerPeerApproval(t *testing.T) {
@@ -28,6 +27,14 @@ func TestPreparePeerPeerApproval(t *testing.T) {
 	prepared = v.PreparePeer(context.Background(), "account-1", peer, nil, &types.ExtraSettings{PeerApprovalEnabled: false}, false)
 	assert.False(t, prepared.Status.RequiresApproval, "new peer must be approved when peer approval is disabled")
 
+	temporaryPeer := &nbpeer.Peer{
+		ID:     "peer-temp",
+		Status: &nbpeer.PeerStatus{Connected: true},
+	}
+	prepared = v.PreparePeer(context.Background(), "account-1", temporaryPeer, nil, &types.ExtraSettings{PeerApprovalEnabled: true}, true)
+	assert.False(t, prepared.Status.RequiresApproval, "temporary peer must not require approval")
+	assert.False(t, temporaryPeer.Status.RequiresApproval, "PreparePeer must not mutate a temporary peer")
+
 	peer.Status = nil
 	prepared = v.PreparePeer(context.Background(), "account-1", peer, nil, &types.ExtraSettings{PeerApprovalEnabled: true}, false)
 	require.NotNil(t, prepared.Status)
@@ -38,6 +45,11 @@ func TestIsNotValidPeerPeerApproval(t *testing.T) {
 	v := &IntegratedValidatorImpl{}
 	pending := &nbpeer.Peer{ID: "pending", Status: &nbpeer.PeerStatus{RequiresApproval: true}}
 	approved := &nbpeer.Peer{ID: "approved", Status: &nbpeer.PeerStatus{}}
+	embeddedPending := &nbpeer.Peer{
+		ID:        "embedded-pending",
+		Status:    &nbpeer.PeerStatus{RequiresApproval: true},
+		ProxyMeta: nbpeer.ProxyMeta{Embedded: true},
+	}
 
 	enabled := &types.ExtraSettings{PeerApprovalEnabled: true}
 	disabled := &types.ExtraSettings{PeerApprovalEnabled: false}
@@ -54,6 +66,10 @@ func TestIsNotValidPeerPeerApproval(t *testing.T) {
 	notValid, _, err = v.IsNotValidPeer(context.Background(), "account-1", pending, nil, disabled)
 	require.NoError(t, err)
 	assert.False(t, notValid, "peer approval must not block peers while the setting is disabled")
+
+	notValid, _, err = v.IsNotValidPeer(context.Background(), "account-1", embeddedPending, nil, enabled)
+	require.NoError(t, err)
+	assert.False(t, notValid, "embedded proxy peer must stay valid even with the approval flag set")
 }
 
 func TestGetValidatedPeersPeerApproval(t *testing.T) {
@@ -61,12 +77,14 @@ func TestGetValidatedPeersPeerApproval(t *testing.T) {
 	peers := []*nmdata.Peer{
 		{ID: "approved", RequiresApproval: false},
 		{ID: "pending", RequiresApproval: true},
+		{ID: "embedded-pending", RequiresApproval: true, ProxyMeta: nmdata.ProxyMeta{Embedded: true}},
 	}
 
 	validated, err := v.GetValidatedPeers(context.Background(), "account-1", nil, peers, &types.ExtraSettings{PeerApprovalEnabled: true})
 	require.NoError(t, err)
 	assert.Contains(t, validated, "approved", "approved peer must be in the validated set")
 	assert.NotContains(t, validated, "pending", "pending peer must be filtered out of other peers' maps")
+	assert.Contains(t, validated, "embedded-pending", "embedded proxy peer must stay validated even with the approval flag set")
 
 	validated, err = v.GetValidatedPeers(context.Background(), "account-1", nil, peers, &types.ExtraSettings{PeerApprovalEnabled: false})
 	require.NoError(t, err)
@@ -84,15 +102,10 @@ func TestValidatePeerApprovalDuringUpdate(t *testing.T) {
 	assert.Same(t, update, got)
 	assert.False(t, changed)
 
-	_, _, err = v.ValidatePeer(context.Background(), update, &nbpeer.Peer{ID: "peer-1"}, "user-1", "account-1", "", nil, disabled)
-	require.Error(t, err)
-	statusErr, ok := status.FromError(err)
-	require.True(t, ok, "approval change while disabled must return a status error")
-	assert.Equal(t, status.PreconditionFailed, statusErr.Type())
-
-	clearUpdate := &nbpeer.Peer{ID: "peer-1", Status: &nbpeer.PeerStatus{RequiresApproval: false}}
-	_, _, err = v.ValidatePeer(context.Background(), clearUpdate, &nbpeer.Peer{ID: "peer-1"}, "user-1", "account-1", "", nil, disabled)
-	require.NoError(t, err, "clearing approval must stay allowed while the setting is disabled")
+	got, changed, err = v.ValidatePeer(context.Background(), update, &nbpeer.Peer{ID: "peer-1"}, "user-1", "account-1", "", nil, disabled)
+	require.NoError(t, err, "approval updates must persist even while the setting is disabled")
+	assert.Same(t, update, got)
+	assert.False(t, changed)
 }
 
 func TestGetInvalidPeersPeerApproval(t *testing.T) {
