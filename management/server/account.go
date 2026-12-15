@@ -501,6 +501,7 @@ func (am *DefaultAccountManager) UpdateAccountSettings(ctx context.Context, acco
 	am.handleRoutingPeerDNSResolutionSettings(ctx, oldSettings, newSettings, userID, accountID)
 	am.handleLazyConnectionSettings(ctx, oldSettings, newSettings, userID, accountID)
 	am.handlePeerLoginExpirationSettings(ctx, oldSettings, newSettings, userID, accountID)
+	am.handlePeerApprovalSettings(ctx, oldSettings, newSettings, userID, accountID)
 	am.handleGroupsPropagationSettings(ctx, oldSettings, newSettings, userID, accountID)
 	am.handleAutoUpdateVersionSettings(ctx, oldSettings, newSettings, userID, accountID)
 	am.handleAutoUpdateAlwaysSettings(ctx, oldSettings, newSettings, userID, accountID)
@@ -731,6 +732,20 @@ func (am *DefaultAccountManager) handlePeerLoginExpirationSettings(ctx context.C
 		am.peerLoginExpiry.Cancel(ctx, []string{accountID})
 		am.schedulePeerLoginExpiration(ctx, accountID)
 	}
+}
+
+func (am *DefaultAccountManager) handlePeerApprovalSettings(ctx context.Context, oldSettings, newSettings *types.Settings, userID, accountID string) {
+	oldEnabled := oldSettings.Extra != nil && oldSettings.Extra.PeerApprovalEnabled
+	newEnabled := newSettings.Extra != nil && newSettings.Extra.PeerApprovalEnabled
+	if oldEnabled == newEnabled {
+		return
+	}
+
+	event := activity.AccountPeerApprovalEnabled
+	if !newEnabled {
+		event = activity.AccountPeerApprovalDisabled
+	}
+	am.StoreEvent(ctx, userID, accountID, accountID, event, nil)
 }
 
 func (am *DefaultAccountManager) handleGroupsPropagationSettings(ctx context.Context, oldSettings, newSettings *types.Settings, userID, accountID string) {

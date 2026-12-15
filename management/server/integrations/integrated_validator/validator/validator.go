@@ -12,6 +12,7 @@ import (
 	"github.com/netbirdio/netbird/management/server/types"
 	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
 	"github.com/netbirdio/netbird/shared/management/proto"
+	"github.com/netbirdio/netbird/shared/management/status"
 )
 
 type IntegratedValidatorImpl struct{}
@@ -24,21 +25,41 @@ func (v *IntegratedValidatorImpl) ValidateExtraSettings(context.Context, *types.
 	return nil
 }
 
-func (v *IntegratedValidatorImpl) ValidatePeer(_ context.Context, update *nbpeer.Peer, _ *nbpeer.Peer, _ string, _ string, _ string, _ []string, _ *types.ExtraSettings) (*nbpeer.Peer, bool, error) {
+func (v *IntegratedValidatorImpl) ValidatePeer(_ context.Context, update *nbpeer.Peer, _ *nbpeer.Peer, _ string, _ string, _ string, _ []string, extraSettings *types.ExtraSettings) (*nbpeer.Peer, bool, error) {
+	// Reject while disabled so no peer is left pending under a setting that
+	// does not enforce approval.
+	if updateRequestsApproval(update) && !peerApprovalEnabled(extraSettings) {
+		return nil, false, status.Errorf(status.PreconditionFailed, "peer approval is not enabled for the account")
+	}
 	return update, false, nil
 }
 
-func (v *IntegratedValidatorImpl) PreparePeer(_ context.Context, _ string, peer *nbpeer.Peer, _ []string, _ *types.ExtraSettings, _ bool) *nbpeer.Peer {
-	return peer.Copy()
+func (v *IntegratedValidatorImpl) PreparePeer(_ context.Context, _ string, peer *nbpeer.Peer, _ []string, extraSettings *types.ExtraSettings, _ bool) *nbpeer.Peer {
+	prepared := peer.Copy()
+	if !peerApprovalEnabled(extraSettings) {
+		return prepared
+	}
+	if prepared.Status == nil {
+		prepared.Status = &nbpeer.PeerStatus{}
+	}
+	prepared.Status.RequiresApproval = true
+	return prepared
 }
 
-func (v *IntegratedValidatorImpl) IsNotValidPeer(_ context.Context, _ string, _ *nbpeer.Peer, _ []string, _ *types.ExtraSettings) (bool, bool, error) {
+func (v *IntegratedValidatorImpl) IsNotValidPeer(_ context.Context, _ string, peer *nbpeer.Peer, _ []string, extraSettings *types.ExtraSettings) (bool, bool, error) {
+	if peerApprovalEnabled(extraSettings) && peerRequiresApproval(peer) {
+		return true, false, nil
+	}
 	return false, false, nil
 }
 
-func (v *IntegratedValidatorImpl) GetValidatedPeers(_ context.Context, _ string, _ []*nmdata.Group, peers []*nmdata.Peer, _ *types.ExtraSettings) (map[string]struct{}, error) {
+func (v *IntegratedValidatorImpl) GetValidatedPeers(_ context.Context, _ string, _ []*nmdata.Group, peers []*nmdata.Peer, extraSettings *types.ExtraSettings) (map[string]struct{}, error) {
 	validatedPeers := make(map[string]struct{})
+	approvalEnabled := peerApprovalEnabled(extraSettings)
 	for _, p := range peers {
+		if approvalEnabled && p.RequiresApproval {
+			continue
+		}
 		validatedPeers[p.ID] = struct{}{}
 	}
 	return validatedPeers, nil
@@ -63,4 +84,16 @@ func (v *IntegratedValidatorImpl) Stop(_ context.Context) {
 
 func (v *IntegratedValidatorImpl) ValidateFlowResponse(_ context.Context, _ string, flowResponse *proto.PKCEAuthorizationFlow) *proto.PKCEAuthorizationFlow {
 	return flowResponse
+}
+
+func peerApprovalEnabled(extraSettings *types.ExtraSettings) bool {
+	return extraSettings != nil && extraSettings.PeerApprovalEnabled
+}
+
+func updateRequestsApproval(update *nbpeer.Peer) bool {
+	return update != nil && update.Status != nil && update.Status.RequiresApproval
+}
+
+func peerRequiresApproval(peer *nbpeer.Peer) bool {
+	return peer != nil && peer.Status != nil && peer.Status.RequiresApproval
 }
