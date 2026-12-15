@@ -1,4 +1,9 @@
-# NetBird Agent Guidelines
+# Gannet Agent Guidelines
+
+Gannet is an independent, community-driven fork of the NetBird codebase. This
+file keeps NetBird's upstream technical guidance because Gannet shares that
+code. The Gannet rules below take precedence over the upstream process and
+licensing statements later in this file.
 
 **NetBird** is an open source connectivity platform: a WireGuard®-based overlay
 network with a control plane. The **agent** (`client/`) runs on user machines as
@@ -12,8 +17,51 @@ This file applies to the whole repository, and is the single source of truth for
 agent guidance here. `CLAUDE.md` is a one-line pointer to it — keep the guidance
 in this file, not duplicated there.
 
+## Gannet rules
+
+### Repository model
+
+- `main` is Gannet development and the default branch.
+- `netbird` is an unmodified mirror of upstream `netbirdio/netbird` `main`.
+- `upstream` is the upstream remote. Fetch from it; never push to it.
+- Do not rewrite the history of `main` or `netbird`.
+- Keep divergence small. Prefer new files and packages over edits to shared
+  upstream code so that upstream merges stay clean.
+- Update the `netbird` branch and `NOTICE.md` when syncing from upstream.
+
+### Licensing and provenance
+
+- Preserve upstream copyright and license notices.
+- Use only appropriately licensed source code. Record the provenance of external
+  code, including its repository, commit, and license.
+- Do not use proprietary NetBird source code, leaked material, or commercial
+  binaries as implementation references.
+- Implement additional functionality independently from public specifications,
+  documentation, open-source code, and original designs.
+- Do not remove or bypass commercial license checks in proprietary NetBird
+  distributions. Gannet functionality must be implemented in this repository.
+- New code in an AGPLv3 directory is AGPLv3. New code in a BSD-3-Clause
+  directory follows that license unless the directory contains its own `LICENSE`.
+- Preserve AGPLv3 compliance. When Gannet is distributed or offered as a network
+  service, provide the corresponding source offer required by AGPLv3.
+- Do not imply affiliation with or endorsement by NetBird GmbH.
+
+### Upstream process
+
+The NetBird-specific issue, discussion, pull request, review-bot, and release
+instructions later in this file do not apply to Gannet. Do not open issues,
+discussions, pull requests, or reviews in NetBird repositories on Gannet's
+behalf unless the owner explicitly asks for an upstream contribution. The
+upstream `CONTRIBUTING.md`, `SUPPORT.md`, and `SECURITY.md` describe NetBird's
+process, not Gannet's. Do not use NetBird's issue tracker, email, or security
+reporting channels for Gannet.
+
+Commit subjects use the upstream `[scope] Subject` style. Do not add tool
+attribution trailers.
+
 ## Contents
 
+- [Gannet rules](#gannet-rules)
 - [STOP and ask the user before](#stop-and-ask-the-user-before)
 - [Quick reference](#quick-reference)
 - [Structure](#structure)
