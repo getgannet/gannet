@@ -1,36 +1,18 @@
-## Describe your changes
+<!-- PR titles use the [scope] Subject format. PRs are squash merged; the title and body become the commit. -->
 
-## Issue ticket number and link
+## Summary
 
-<!--
-Required for anything that changes behavior. Link the issue (or the validated
-discussion it came from) that the NetBird team already agreed on. See
-https://github.com/netbirdio/netbird/blob/main/CONTRIBUTING.md#ticket-first-pr-second
--->
+<!-- What problem does this solve, and why is this approach right? -->
 
-## Stack
+## Testing
 
-<!-- branch-stack -->
+<!-- What did you run, and what was the result? -->
 
-### Checklist
-- [ ] Is it a bug fix
-- [ ] Is a typo/documentation fix
-- [ ] Is a feature enhancement
-- [ ] It is a refactor
-- [ ] Created tests that fail without the change (if possible)
-- [ ] I ran and tested this change locally — I did not rely on CI to find out whether it works
-- [ ] This PR has a single purpose (not a fix + refactor + feature in one)
-- [ ] This change is a trivial fix, **OR** it links an issue the NetBird team agreed on beforehand. Changes to the public API, gRPC protocols, functionality behavior, CLI / service flags, or new features always need that agreement first. See [CONTRIBUTING.md](https://github.com/netbirdio/netbird/blob/main/CONTRIBUTING.md#ticket-first-pr-second).
+## Checklist
 
-> By submitting this pull request, you confirm that you have read and agree to the terms of the [Contributor License Agreement](https://github.com/netbirdio/netbird/blob/main/CONTRIBUTOR_LICENSE_AGREEMENT.md).
-
-## Documentation
-Select exactly one:
-
-- [ ] I added/updated documentation for this change
-- [ ] Documentation is **not needed** for this change (explain why)
-
-### Docs PR URL (required if "docs added" is checked)
-Paste the PR link from https://github.com/netbirdio/docs here:
-
-https://github.com/netbirdio/docs/pull/__
+- [ ] This PR has a single purpose.
+- [ ] I added or updated tests where behavior changed.
+- [ ] I updated documentation where needed.
+- [ ] I verified that I understand and can explain every part of this change.
+- [ ] Any external code or material is compatibly licensed and its provenance is recorded.
+- [ ] I read CONTRIBUTING.md and agree to contribute under the license of the files I changed.

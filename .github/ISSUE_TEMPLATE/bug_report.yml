@@ -1,0 +1,62 @@
+name: Bug report
+description: Report a reproducible bug in Gannet.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem. Do not include passwords, tokens, private keys, or live network secrets. Report security vulnerabilities privately through the security policy.
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and pull requests.
+          required: true
+        - label: I removed secrets and sensitive network details from logs and screenshots.
+          required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What is broken, and what is the impact?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Provide the smallest set of steps that reproduces the problem.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: Commit or version
+      description: Run `git rev-parse HEAD`, or give the release tag.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Platform and deployment
+      description: Operating system, architecture, container or host, and the components involved.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or other evidence
+      description: Redact secrets and private details before posting.
+      render: shell
