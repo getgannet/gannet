@@ -18,7 +18,7 @@ Gannet is an independent, community-driven fork of [NetBird](https://github.com/
 
 Gannet is in early development. This repository is initialized from the upstream NetBird codebase and does not yet contain Gannet feature work. Interfaces, layouts, and behavior may change without notice. It is not ready for production use.
 
-Inherited NetBird release, sync, and publishing workflows are disabled. Gannet-specific CI has not been added yet.
+Gannet PR checks live in `.github/workflows`. Inherited NetBird release, sync, and publishing workflows are disabled under `.github/workflows-disabled/` and must be reviewed before they are restored.
 
 ## Relationship to NetBird
 

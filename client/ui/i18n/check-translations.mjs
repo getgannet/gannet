@@ -20,7 +20,7 @@
 // toolchain.
 //
 //   Local:  node client/ui/i18n/check-translations.mjs   (or: pnpm i18n:check)
-//   CI:     .github/workflows/ui-translations.yml
+//   CI:     disabled workflow at .github/workflows-disabled/ui-translations.yml
 
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";

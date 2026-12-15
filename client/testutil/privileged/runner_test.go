@@ -22,7 +22,7 @@ import (
 )
 
 // containerImage / containerTag match the image used by the CI privileged job
-// (.github/workflows/golang-test-linux.yml, test_client_on_docker).
+// (.github/workflows-disabled/golang-test-linux.yml, test_client_on_docker).
 const (
 	containerImage = "golang"
 	containerTag   = "1.26.10-alpine"

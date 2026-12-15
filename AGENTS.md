@@ -31,9 +31,10 @@ in this file, not duplicated there.
   upstream code so that upstream merges stay clean.
 - Update the `netbird` branch and `NOTICE.md` when syncing from upstream. Sync
   to `main` through a pull request.
-- GitHub Actions is disabled. The inherited NetBird workflows include release,
-  sync, and publishing jobs. Do not enable them as-is or restore the upstream
-  Dependabot configuration without a Gannet-specific review.
+- PR checks live in `.github/workflows`. Inherited NetBird workflows are
+  disabled under `.github/workflows-disabled/`; do not restore them or the
+  upstream Dependabot configuration without a Gannet-specific review. The
+  NetBird CI and review-bot checks described later in this file are not active.
 
 ### Licensing and provenance
 
