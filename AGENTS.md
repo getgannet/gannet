@@ -33,7 +33,8 @@ in this file, not duplicated there.
   to `main` through a pull request.
 - PR checks live in `.github/workflows`. Inherited NetBird workflows are
   disabled under `.github/workflows-disabled/`; do not restore them or the
-  upstream Dependabot configuration without a Gannet-specific review.
+  upstream Dependabot configuration without a Gannet-specific review. The
+  NetBird CI and review-bot checks described later in this file are not active.
 
 ### Licensing and provenance
 
