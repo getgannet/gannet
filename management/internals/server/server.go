@@ -90,6 +90,7 @@ type BaseServer struct {
 	notificationsStop func()
 	idpPullStop       func()
 	edrStop           func()
+	trafficFlowStop   func()
 
 	// grpcExtensions holds additional gRPC services, interceptors, and shutdown
 	// hooks registered by external modules via RegisterGRPCExtension. Populated
@@ -380,6 +381,9 @@ func (s *BaseServer) Stop() error {
 	if s.edrStop != nil {
 		s.edrStop()
 	}
+	if s.trafficFlowStop != nil {
+		s.trafficFlowStop()
+	}
 	_ = s.Store().Close(ctx)
 	_ = s.EventStore().Close(ctx)
 	if s.update != nil {
@@ -465,7 +469,8 @@ func (s *BaseServer) handlerFunc(_ context.Context, gRPCHandler *grpc.Server, ht
 		case request.ProtoMajor == 2 && (strings.HasPrefix(request.Header.Get("Content-Type"), "application/grpc") ||
 			strings.HasPrefix(request.Header.Get("Content-Type"), "application/grpc+proto")):
 			gRPCHandler.ServeHTTP(writer, request)
-		case request.URL.Path == wsproxy.ProxyPath+wsproxy.ManagementComponent:
+		case request.URL.Path == wsproxy.ProxyPath+wsproxy.ManagementComponent ||
+			request.URL.Path == wsproxy.ProxyPath+wsproxy.FlowComponent:
 			wsProxy.Handler().ServeHTTP(writer, request)
 		case idpHandler != nil && strings.HasPrefix(request.URL.Path, "/oauth2"):
 			idpHandler.ServeHTTP(writer, request)

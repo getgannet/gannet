@@ -22,6 +22,7 @@ import (
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/proxy"
 	rpservice "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
 	"github.com/netbirdio/netbird/management/internals/modules/scim"
+	"github.com/netbirdio/netbird/management/internals/modules/trafficflow"
 	"github.com/netbirdio/netbird/management/internals/modules/zones"
 	"github.com/netbirdio/netbird/management/internals/modules/zones/records"
 	"github.com/netbirdio/netbird/management/internals/shared/db"
@@ -99,6 +100,7 @@ func NewSqlStore(ctx context.Context, conn *db.Conn, metrics telemetry.AppMetric
 		&idppull.Integration{}, &idppull.SyncLog{}, &idppull.UserMapping{}, &idppull.GroupMapping{},
 		&notifications.Channel{},
 		&edr.Integration{}, &edr.Device{}, &edr.PeerBypass{},
+		&trafficflow.FlowSettings{}, &trafficflow.TrafficEvent{},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("auto migratePreAuto: %w", err)
