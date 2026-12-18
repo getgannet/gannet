@@ -304,3 +304,48 @@ func TestClientCloseIsIdempotent(t *testing.T) {
 	assert.Nil(t, client.Conn())
 	assert.ErrorIs(t, client.Publish("test.subject", []byte("hi")), ErrClientClosed)
 }
+
+func TestClientRegisterReconnectHandler(t *testing.T) {
+	addr := reserveTCPAddr(t)
+	srv1 := startMiniNATSServer(t, addr)
+
+	client, err := Connect(Config{
+		Endpoints:      "nats://" + addr,
+		Name:           "test-register-reconnect",
+		ReconnectWait:  25 * time.Millisecond,
+		ConnectTimeout: 200 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+
+	require.Eventually(t, func() bool {
+		return client.Status().Connected
+	}, 2*time.Second, 20*time.Millisecond)
+
+	var keptCalls atomic.Int32
+	var removedCalls atomic.Int32
+
+	unregKept := client.RegisterReconnectHandler(func() { keptCalls.Add(1) })
+	defer unregKept()
+	unregRemoved := client.RegisterReconnectHandler(func() { removedCalls.Add(1) })
+	unregRemoved()
+	unregRemoved() // idempotent
+
+	srv1.stop()
+	require.Eventually(t, func() bool {
+		return !client.Status().Connected
+	}, 2*time.Second, 20*time.Millisecond)
+
+	srv2 := startMiniNATSServer(t, addr)
+	t.Cleanup(srv2.stop)
+	require.Eventually(t, func() bool {
+		return client.Status().Connected && keptCalls.Load() >= 1
+	}, 3*time.Second, 20*time.Millisecond)
+
+	assert.Equal(t, int32(0), removedCalls.Load(), "unregistered reconnect handler must not fire")
+
+	require.NoError(t, client.Close())
+	// Registering after Close is a safe no-op.
+	unregAfterClose := client.RegisterReconnectHandler(func() { removedCalls.Add(1) })
+	unregAfterClose()
+}

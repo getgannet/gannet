@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -51,14 +52,17 @@ func init() {
 	rootCmd.AddCommand(runCmd)
 }
 
-// SetupCloseHandler handles SIGTERM signal and exits with success
+// SetupCloseHandler handles SIGINT and SIGTERM signals and exits with success.
 func SetupCloseHandler() {
 	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		for range c {
 			fmt.Println("\r- Ctrl+C pressed in Terminal")
-			stopCh <- 0
+			select {
+			case stopCh <- 0:
+			default:
+			}
 		}
 	}()
 }

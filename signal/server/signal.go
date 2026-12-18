@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -83,6 +85,7 @@ type Server struct {
 	sendTimeout time.Duration
 
 	peerAuth *peerAuth
+	draining atomic.Bool
 }
 
 // NewServer creates a new Signal server
@@ -92,19 +95,42 @@ func NewServer(ctx context.Context, meter metric.Meter, metricsPrefix ...string)
 
 // NewServerWithPeerAuth creates a new Signal server that checks the token bound to the peer keys.
 func NewServerWithPeerAuth(ctx context.Context, meter metric.Meter, peerAuthCfg PeerAuthConfig, metricsPrefix ...string) (*Server, error) {
-	pa, err := newPeerAuth(peerAuthCfg)
+	opts := []Option{WithPeerAuth(peerAuthCfg)}
+	if len(metricsPrefix) > 0 {
+		opts = append(opts, WithMetricsPrefix(metricsPrefix[0]))
+	}
+	return NewServerWithOptions(ctx, meter, opts...)
+}
+
+// NewServerWithOptions creates a new Signal server with the given options.
+func NewServerWithOptions(ctx context.Context, meter metric.Meter, opts ...Option) (*Server, error) {
+	var cfg serverOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	pa, err := newPeerAuth(cfg.peerAuth)
 	if err != nil {
 		return nil, fmt.Errorf("peer auth: %w", err)
 	}
 
-	appMetrics, err := metrics.NewAppMetrics(meter, metricsPrefix...)
+	var prefix []string
+	if cfg.metricsPrefix != "" {
+		prefix = []string{cfg.metricsPrefix}
+	}
+	appMetrics, err := metrics.NewAppMetrics(meter, prefix...)
 	if err != nil {
 		return nil, fmt.Errorf("creating app metrics: %v", err)
 	}
 
-	d, err := dispatcher.NewDispatcher(ctx, meter)
-	if err != nil {
-		return nil, fmt.Errorf("creating dispatcher: %v", err)
+	d := cfg.dispatcher
+	if d == nil {
+		d, err = dispatcher.NewDispatcher(ctx, meter)
+		if err != nil {
+			return nil, fmt.Errorf("creating dispatcher: %v", err)
+		}
 	}
 
 	sTimeout := sendTimeout
@@ -123,11 +149,45 @@ func NewServerWithPeerAuth(ctx context.Context, meter metric.Meter, peerAuthCfg 
 		peerAuth:      pa,
 	}
 	s.OnStop(pa.start())
+	if closer, ok := d.(io.Closer); ok {
+		s.OnStop(func() {
+			if err := closer.Close(); err != nil {
+				log.Warnf("close signal message dispatcher: %v", err)
+			}
+		})
+	}
 
 	stopProfiling := profiling.Start(applicationName)
 	s.OnStop(stopProfiling)
 
 	return s, nil
+}
+
+// Dispatcher returns the configured message dispatcher.
+func (s *Server) Dispatcher() MessageDispatcher {
+	return s.dispatcher
+}
+
+// StartDraining marks the Signal server as draining so new peer stream
+// registrations are rejected with Unavailable.
+func (s *Server) StartDraining() {
+	s.draining.Store(true)
+}
+
+// IsDraining reports whether the Signal server is draining.
+func (s *Server) IsDraining() bool {
+	return s.draining.Load()
+}
+
+// DisconnectPeers cancels all currently registered peer streams so they
+// deregister and reconnect to another healthy Signal replica.
+func (s *Server) DisconnectPeers() {
+	s.registry.Peers.Range(func(_, value any) bool {
+		if p, ok := value.(*peer.Peer); ok && p != nil && p.Cancel != nil {
+			p.Cancel()
+		}
+		return true
+	})
 }
 
 // Stop runs the handlers registered with OnStop.
@@ -223,11 +283,17 @@ func (s *Server) ConnectStream(stream proto.SignalExchange_ConnectStreamServer) 
 		log.Debugf("peer stream closing [%s] [streamID %d] ", p.Id, p.StreamID)
 		return nil
 	case <-ctx.Done():
+		if s.draining.Load() {
+			return status.Error(codes.Unavailable, "signal server is draining")
+		}
 		return ErrPeerRegisteredAgain
 	}
 }
 
 func (s *Server) RegisterPeer(stream proto.SignalExchange_ConnectStreamServer, cancel context.CancelFunc) (*peer.Peer, error) {
+	if s.draining.Load() {
+		return nil, status.Error(codes.Unavailable, "signal server is draining")
+	}
 	log.Debugf("registering new peer")
 	start := time.Now()
 	id := metadata.ValueFromIncomingContext(stream.Context(), proto.HeaderId)

@@ -59,22 +59,29 @@ type Status struct {
 
 // Client manages a NATS Core connection with background reconnect and redacted health reporting.
 type Client struct {
-	mu              sync.RWMutex
-	conn            *natsgo.Conn
-	state           ConnectionState
-	connected       bool
-	connectedServer string
-	lastErr         string
-	reconnectCount  uint64
-	closed          bool
-	closedCh        chan struct{}
-	closedOnce      sync.Once
+	mu                sync.RWMutex
+	conn              *natsgo.Conn
+	state             ConnectionState
+	connected         bool
+	connectedServer   string
+	lastErr           string
+	reconnectCount    uint64
+	closed            bool
+	closedCh          chan struct{}
+	closedOnce        sync.Once
+	nextHandlerID     uint64
+	reconnectHandlers []reconnectHandlerEntry
 
 	drainTimeout time.Duration
 	onConnect    func()
 	onReconnect  func()
 	onDisconnect func(err error)
 	onClosed     func()
+}
+
+type reconnectHandlerEntry struct {
+	id uint64
+	fn func()
 }
 
 // ParseEndpoints parses and validates a comma-separated list of explicit NATS endpoint URLs.
@@ -236,6 +243,7 @@ func (c *Client) handleReconnect(nc *natsgo.Conn) {
 	serverURL := redact.URL(nc.ConnectedUrl())
 
 	var cb func()
+	var handlers []func()
 	c.mu.Lock()
 	if !c.closed {
 		c.state = StateConnected
@@ -244,12 +252,56 @@ func (c *Client) handleReconnect(nc *natsgo.Conn) {
 		c.lastErr = ""
 		c.reconnectCount++
 		cb = c.onReconnect
+		if len(c.reconnectHandlers) > 0 {
+			handlers = make([]func(), len(c.reconnectHandlers))
+			for i, entry := range c.reconnectHandlers {
+				handlers[i] = entry.fn
+			}
+		}
 	}
 	c.mu.Unlock()
 
 	log.Infof("NATS client reconnected to %s", serverURL)
 	if cb != nil {
 		cb()
+	}
+	for _, fn := range handlers {
+		fn()
+	}
+}
+
+// RegisterReconnectHandler registers a callback invoked after the NATS client
+// reconnects. The returned function removes the callback and is safe to call
+// multiple times.
+func (c *Client) RegisterReconnectHandler(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return func() {}
+	}
+	c.nextHandlerID++
+	id := c.nextHandlerID
+	c.reconnectHandlers = append(c.reconnectHandlers, reconnectHandlerEntry{
+		id: id,
+		fn: fn,
+	})
+	c.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			for i, entry := range c.reconnectHandlers {
+				if entry.id == id {
+					c.reconnectHandlers = append(c.reconnectHandlers[:i], c.reconnectHandlers[i+1:]...)
+					return
+				}
+			}
+		})
 	}
 }
 
@@ -412,6 +464,7 @@ func (c *Client) Close() error {
 	c.state = StateClosed
 	c.connected = false
 	c.connectedServer = ""
+	c.reconnectHandlers = nil
 	nc := c.conn
 	c.conn = nil
 	c.mu.Unlock()

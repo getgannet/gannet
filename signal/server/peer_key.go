@@ -1,9 +1,10 @@
 package server
 
 import (
-	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	signaldispatcher "github.com/netbirdio/netbird/signal/dispatcher"
 )
 
 // peerKeyEncodedLen is the length of a 32-byte key in padded standard base64.
@@ -22,11 +23,7 @@ var errInvalidPeerKey = status.Error(codes.InvalidArgument, "invalid peer key")
 // non-zero trailing bits; requiring the key to re-encode to the same string
 // refuses those, so one key has exactly one accepted spelling.
 func validatePeerKey(key string) error {
-	if len(key) != peerKeyEncodedLen {
-		return errInvalidPeerKey
-	}
-	k, err := wgtypes.ParseKey(key)
-	if err != nil || k.String() != key {
+	if _, _, err := signaldispatcher.ParsePeerKey(key); err != nil {
 		return errInvalidPeerKey
 	}
 	return nil
