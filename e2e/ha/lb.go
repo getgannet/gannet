@@ -117,7 +117,9 @@ func (lb *h2LoadBalancer) Close() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_ = lb.server.Shutdown(ctx)
+	if err := lb.server.Shutdown(ctx); err != nil {
+		_ = lb.server.Close()
+	}
 	_ = lb.listener.Close()
 	lb.h1Trans.CloseIdleConnections()
 	lb.h2Trans.CloseIdleConnections()

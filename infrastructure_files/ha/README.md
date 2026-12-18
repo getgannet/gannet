@@ -34,13 +34,13 @@ For architecture, prerequisites, cutover steps, rolling upgrades, health probes,
    docker compose up -d
    ```
 
-5. Check internal readiness and dependency health from inside the private network (never expose port `9001` through the public load balancer):
+5. Check internal readiness and dependency health from a helper container on the private `gannet-ha` network (the server images are minimal and do not ship `wget` or `curl`; never expose port `9001` through the public load balancer):
 
    ```bash
-   docker compose exec management-1 wget -qO- http://127.0.0.1:9001/readyz
-   docker compose exec management-1 wget -qO- http://127.0.0.1:9001/healthz/dependencies
-   docker compose exec signal-1 wget -qO- http://127.0.0.1:9001/readyz
-   docker compose exec signal-1 wget -qO- http://127.0.0.1:9001/healthz/dependencies
+   docker run --rm --network ha_gannet-ha curlimages/curl:8.11.1 -s http://management-1:9001/readyz
+   docker run --rm --network ha_gannet-ha curlimages/curl:8.11.1 -s http://management-1:9001/healthz/dependencies
+   docker run --rm --network ha_gannet-ha curlimages/curl:8.11.1 -s http://signal-1:9001/readyz
+   docker run --rm --network ha_gannet-ha curlimages/curl:8.11.1 -s http://signal-1:9001/healthz/dependencies
    ```
 
 ## Production notes

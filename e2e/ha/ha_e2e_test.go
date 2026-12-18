@@ -106,6 +106,7 @@ func TestHA_CoreControlPlaneAndFailureMatrix(t *testing.T) {
 
 		// Missed-hint recovery: block all NATS proxies so hints cannot travel across replicas.
 		cluster.infra.blockAllNATS()
+		t.Cleanup(cluster.infra.unblockAllNATS)
 		waitForCondition(t, 10*time.Second, "replica A NATS disconnected", func() bool {
 			return !cluster.mgmtA.srv.HANATSClient().Status().Connected
 		})
@@ -261,10 +262,13 @@ func TestHA_CoreControlPlaneAndFailureMatrix(t *testing.T) {
 			t.Fatal("timed out waiting for short-deadline job request")
 		}
 
-		// Wait past response_deadline and trigger reaper pass.
-		time.Sleep(350 * time.Millisecond)
-		reaped := cluster.mgmtA.srv.HAJobReaper().ReapOnce(ctx)
-		assert.GreaterOrEqual(t, reaped, int64(1), "reaper must mark expired pending job failed")
+		// Poll past response_deadline while triggering reaper passes so either our
+		// manual pass or the background ha_peer_job_reaper singleton marks the job failed.
+		waitForCondition(t, 5*time.Second, "expired pending job marked failed by reaper", func() bool {
+			_ = cluster.mgmtA.srv.HAJobReaper().ReapOnce(ctx)
+			row, gErr := cluster.mgmtB.srv.Store().GetPeerJobByID(ctx, accountID, shortJob.ID)
+			return gErr == nil && row.Status == types.JobStatusFailed
+		})
 
 		expiredRow, err := cluster.mgmtB.srv.Store().GetPeerJobByID(ctx, accountID, shortJob.ID)
 		require.NoError(t, err)
@@ -423,6 +427,7 @@ func TestHA_CoreControlPlaneAndFailureMatrix(t *testing.T) {
 
 		// 5b. Full NATS outage -> probes stay 200/405, /readyz stays 200, dependency health reports NATS unhealthy without credentials.
 		cluster.infra.blockAllNATS()
+		t.Cleanup(cluster.infra.unblockAllNATS)
 		waitForCondition(t, 10*time.Second, "Management and Signal report NATS unhealthy", func() bool {
 			mc, md, _ := probeDependencies(t, cluster.mgmtA.HealthBaseURL())
 			sc, sd, _ := probeDependencies(t, cluster.sigA.HealthBaseURL())
@@ -588,24 +593,26 @@ func TestHA_CoreControlPlaneAndFailureMatrix(t *testing.T) {
 		streamB := openSyncStream(t, clientB, serverKey, peer2Key, "drain-peer-2")
 		_ = waitSyncUpdate(t, streamB, 10*time.Second)
 
-		// Ensure replica A owns a singleton worker lease so we verify immediate release on drain.
-		drainTask := lease.TaskName("ha_e2e_drain_release_task")
-		workerA, err := haworker.NewSingletonWorker(
-			cluster.mgmtA.srv.HALeaseManager(),
-			haworker.SingletonConfig{
-				TaskName:      drainTask,
-				TTL:           30 * time.Second,
-				RenewInterval: 5 * time.Second,
-				RetryInterval: 100 * time.Millisecond,
-			},
-			func(wCtx context.Context, _ lease.Lease) error {
-				<-wCtx.Done()
-				return wCtx.Err()
-			},
-		)
-		require.NoError(t, err)
-		require.NoError(t, workerA.Start(ctx))
-		waitForCondition(t, 5*time.Second, "replica A acquires drain test lease", workerA.IsLeader)
+		// Locate a real registered singleton worker led by replica A so we verify
+		// BaseServer.Stop() releases its PostgreSQL lease immediately without manual stop.
+		workersA := cluster.mgmtA.srv.HAWorkerRegistry().Workers()
+		workersB := cluster.mgmtB.srv.HAWorkerRegistry().Workers()
+		require.NotEmpty(t, workersA, "replica A must have registered HA singleton workers")
+
+		var ledTask lease.TaskName
+		waitForCondition(t, 5*time.Second, "replica A leads at least one registered singleton worker", func() bool {
+			for taskName, w := range workersA {
+				if w.IsLeader() {
+					ledTask = taskName
+					return true
+				}
+			}
+			return false
+		})
+		require.NotEmpty(t, ledTask)
+		if wB := workersB[ledTask]; wB != nil {
+			assert.False(t, wB.IsLeader(), "replica B must not lead %s while replica A holds the lease", ledTask)
+		}
 
 		// Flip replica A into draining state: /readyz -> 503 while /livez stays 200.
 		readyBefore, _ := httpProbe(t, cluster.mgmtA.HealthBaseURL()+health.ReadyzPath)
@@ -618,9 +625,9 @@ func TestHA_CoreControlPlaneAndFailureMatrix(t *testing.T) {
 		liveDraining, _ := httpProbe(t, cluster.mgmtA.HealthBaseURL()+health.LivezPath)
 		assert.Equal(t, http.StatusOK, liveDraining, "/livez must remain 200 while draining")
 
-		// Remove replica A from LB, stop custom worker + replica A.
+		// Remove replica A from LB and call BaseServer.Stop() directly (which stops
+		// registered HA workers and releases their PostgreSQL leases cleanly).
 		cluster.mgmtLB.RemoveBackend(cluster.mgmtA.Addr())
-		workerA.Stop()
 		cluster.mgmtA.Stop()
 
 		// Stream on replica A closes cleanly.
@@ -630,11 +637,20 @@ func TestHA_CoreControlPlaneAndFailureMatrix(t *testing.T) {
 			t.Fatal("stream on drained replica A did not close")
 		}
 
-		// Replica B immediately acquires the released lease without waiting for the 30s TTL.
-		lB, acquired, err := cluster.mgmtB.srv.HALeaseManager().Acquire(ctx, drainTask, 10*time.Second)
-		require.NoError(t, err)
-		require.True(t, acquired, "replica B must immediately acquire lease released by drained replica A")
-		require.NoError(t, cluster.mgmtB.srv.HALeaseManager().Release(ctx, lB))
+		// Verify replica A's registered worker lease was released immediately by
+		// BaseServer.Stop() (well before the 30s default TTL): either replica B's
+		// registered worker already took over, or replica B can acquire the lease now.
+		wB := workersB[ledTask]
+		if wB == nil || !wB.IsLeader() {
+			lB, acquired, acqErr := cluster.mgmtB.srv.HALeaseManager().Acquire(ctx, ledTask, 5*time.Second)
+			require.NoError(t, acqErr)
+			if acquired {
+				require.NoError(t, cluster.mgmtB.srv.HALeaseManager().Release(ctx, lB))
+			} else {
+				require.NotNil(t, wB)
+				assert.True(t, wB.IsLeader(), "replica B must own or immediately acquire released lease %s", ledTask)
+			}
+		}
 
 		// Replica B continues serving through LB: Peer 1 reconnects via LB and Peer 2 receives updates.
 		lbClient := dialMgmtGRPC(t, cluster.mgmtLB.Addr())
@@ -731,14 +747,9 @@ func TestHA_RedisCompatibilitySmoke(t *testing.T) {
 
 func TestHA_ConcurrentMigrationAndWorkerLeaseFailover(t *testing.T) {
 	ctx := context.Background()
-	freshPGDSN := startStandalonePostgres(t)
-	infra := &haInfra{}
-	// Reuse Valkey and 3-node NATS for two full concurrent Management startups on freshPGDSN.
-	fullInfra := startHAInfra(t)
-	infra.valkeyURL = fullInfra.valkeyURL
-	infra.natsURLs = fullInfra.natsURLs
+	infra := startHAInfra(t)
 
-	configureHAEnv(t, freshPGDSN, false)
+	configureHAEnv(t, infra.pgDSN, false)
 
 	encKey, err := crypt.GenerateKey()
 	require.NoError(t, err)
@@ -746,16 +757,22 @@ func TestHA_ConcurrentMigrationAndWorkerLeaseFailover(t *testing.T) {
 	lb := startH2LoadBalancer(t)
 
 	// Start two full HA Management BaseServer replicas concurrently against a brand-new empty PostgreSQL DB.
+	// Child goroutines use startMgmtReplicaE (no testing.T assertions) and return errors to the main goroutine.
+	dirA := t.TempDir()
+	dirB := t.TempDir()
 	var (
 		repA *mgmtReplica
 		repB *mgmtReplica
+		errA error
+		errB error
 		wg   sync.WaitGroup
 	)
-	startOne := func(name string, dst **mgmtReplica) {
+	startOne := func(name, dataDir string, dst **mgmtReplica, dstErr *error) {
 		defer wg.Done()
-		*dst = startMgmtReplica(t, mgmtReplicaOpts{
+		*dst, *dstErr = startMgmtReplicaE(mgmtReplicaOpts{
 			name:              name,
-			pgDSN:             freshPGDSN,
+			dataDir:           dataDir,
+			pgDSN:             infra.pgDSN,
 			valkeyURL:         infra.valkeyURL,
 			natsURLs:          infra.natsURLs,
 			encKey:            encKey,
@@ -766,10 +783,18 @@ func TestHA_ConcurrentMigrationAndWorkerLeaseFailover(t *testing.T) {
 		})
 	}
 	wg.Add(2)
-	go startOne("concurrent-a", &repA)
-	go startOne("concurrent-b", &repB)
+	go startOne("concurrent-a", dirA, &repA, &errA)
+	go startOne("concurrent-b", dirB, &repB, &errB)
 	wg.Wait()
 
+	if repA != nil {
+		t.Cleanup(repA.Stop)
+	}
+	if repB != nil {
+		t.Cleanup(repB.Stop)
+	}
+	require.NoError(t, errA, "concurrent startup of replica A")
+	require.NoError(t, errB, "concurrent startup of replica B")
 	require.NotNil(t, repA)
 	require.NotNil(t, repB)
 
@@ -780,7 +805,7 @@ func TestHA_ConcurrentMigrationAndWorkerLeaseFailover(t *testing.T) {
 	assert.NotEqual(t, repA.srv.HAInstanceID(), repB.srv.HAInstanceID(), "each replica must have a unique stable haInstanceID")
 
 	// Verify migration ledger recorded all four PostgreSQL stores.
-	checkConn, err := db.OpenPostgresWithoutPool(ctx, freshPGDSN, db.WithMaxOpenConns(2))
+	checkConn, err := db.OpenPostgresWithoutPool(ctx, infra.pgDSN, db.WithMaxOpenConns(2))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = checkConn.Close() })
 

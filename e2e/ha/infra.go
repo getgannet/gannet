@@ -271,31 +271,6 @@ func (in *haInfra) terminateNATSNode(t *testing.T, idx int) {
 	require.NoError(t, node.container.Terminate(context.Background()), "terminate %s", node.name)
 }
 
-func startStandalonePostgres(t *testing.T) string {
-	t.Helper()
-	ctx := context.Background()
-	pgC, err := testcontainerspostgres.Run(
-		ctx,
-		postgresImage,
-		testcontainerspostgres.WithDatabase(testPGDB),
-		testcontainerspostgres.WithUsername(testPGUser),
-		testcontainerspostgres.WithPassword(testPGPass),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(60*time.Second),
-		),
-	)
-	require.NoError(t, err, "start fresh postgres container")
-	t.Cleanup(func() {
-		_ = pgC.Terminate(context.Background())
-	})
-
-	dsn, err := pgC.ConnectionString(ctx, "sslmode=disable")
-	require.NoError(t, err, "fresh postgres connection string")
-	return dsn
-}
-
 func startStandaloneRedis(t *testing.T) string {
 	t.Helper()
 	ctx := context.Background()

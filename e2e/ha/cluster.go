@@ -51,11 +51,14 @@ type mgmtReplica struct {
 	srv     *mgmtserver.BaseServer
 	addr    string
 	reader  *sdkmetric.ManualReader
+	mp      *sdkmetric.MeterProvider
+	cancel  context.CancelFunc
 	stopped atomic.Bool
 }
 
 type mgmtReplicaOpts struct {
 	name              string
+	dataDir           string
 	pgDSN             string
 	valkeyURL         string
 	natsURLs          string
@@ -66,16 +69,14 @@ type mgmtReplicaOpts struct {
 	signalURI         string
 }
 
-func startMgmtReplica(t *testing.T, opts mgmtReplicaOpts) *mgmtReplica {
-	t.Helper()
-
+func startMgmtReplicaE(opts mgmtReplicaOpts) (*mgmtReplica, error) {
 	if opts.reconcileInterval <= 0 {
 		opts.reconcileInterval = 1 * time.Second
 	}
 
 	issuer := opts.lbBaseURL + "/oauth2"
 	cfg := &nbconfig.Config{
-		Datadir:                t.TempDir(),
+		Datadir:                opts.dataDir,
 		DataStoreEncryptionKey: opts.encKey,
 		StoreConfig:            nbconfig.StoreConfig{Engine: types.PostgresStoreEngine},
 		Signal: &nbconfig.Host{
@@ -124,38 +125,69 @@ func startMgmtReplica(t *testing.T, opts mgmtReplicaOpts) *mgmtReplica {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
 
 	appMetrics, err := telemetry.NewAppMetricsWithMeter(ctx, mp.Meter("gannet-ha-e2e-"+opts.name))
-	require.NoError(t, err, "create app metrics for %s", opts.name)
+	if err != nil {
+		cancel()
+		_ = mp.Shutdown(context.Background())
+		return nil, fmt.Errorf("create app metrics for %s: %w", opts.name, err)
+	}
 	mgmtserver.Inject[telemetry.AppMetrics](srv, appMetrics)
 	mgmtserver.Inject[geolocation.Geolocation](srv, &geolocation.Mock{})
 
-	require.NoError(t, srv.Start(ctx), "start management replica %s", opts.name)
+	if err := srv.Start(ctx); err != nil {
+		cancel()
+		_ = mp.Shutdown(context.Background())
+		return nil, fmt.Errorf("start management replica %s: %w", opts.name, err)
+	}
+
+	addr, err := loopbackAddrE(srv.ListenAddr())
+	if err != nil {
+		_ = srv.Stop()
+		cancel()
+		_ = mp.Shutdown(context.Background())
+		return nil, err
+	}
 
 	r := &mgmtReplica{
 		name:   opts.name,
 		srv:    srv,
-		addr:   loopbackAddr(t, srv.ListenAddr()),
+		addr:   addr,
 		reader: reader,
+		mp:     mp,
+		cancel: cancel,
 	}
-	t.Cleanup(r.Stop)
 
-	waitForNATSConnected(t, srv.HANATSClient(), 10*time.Second)
+	if err := waitForNATSConnectedE(srv.HANATSClient(), 10*time.Second); err != nil {
+		r.Stop()
+		return nil, err
+	}
+	return r, nil
+}
+
+func startMgmtReplica(t *testing.T, opts mgmtReplicaOpts) *mgmtReplica {
+	t.Helper()
+	if opts.dataDir == "" {
+		opts.dataDir = t.TempDir()
+	}
+	r, err := startMgmtReplicaE(opts)
+	require.NoError(t, err, "start management replica %s", opts.name)
+	t.Cleanup(r.Stop)
 	return r
 }
 
-func loopbackAddr(t *testing.T, addr string) string {
-	t.Helper()
+func loopbackAddrE(addr string) (string, error) {
 	_, portStr, err := net.SplitHostPort(addr)
-	require.NoError(t, err, "split listener addr %q", addr)
+	if err != nil {
+		return "", fmt.Errorf("split listener addr %q: %w", addr, err)
+	}
 	port, err := strconv.Atoi(portStr)
-	require.NoError(t, err, "parse listener port %q", portStr)
-	return fmt.Sprintf("127.0.0.1:%d", port)
+	if err != nil {
+		return "", fmt.Errorf("parse listener port %q: %w", portStr, err)
+	}
+	return fmt.Sprintf("127.0.0.1:%d", port), nil
 }
 
 func (r *mgmtReplica) Addr() string {
@@ -175,6 +207,12 @@ func (r *mgmtReplica) Stop() {
 		return
 	}
 	_ = r.srv.Stop()
+	if r.cancel != nil {
+		r.cancel()
+	}
+	if r.mp != nil {
+		_ = r.mp.Shutdown(context.Background())
+	}
 }
 
 func (r *mgmtReplica) DialGRPC(t *testing.T) mgmtproto.ManagementServiceClient {
@@ -224,6 +262,12 @@ func startSignalReplica(t *testing.T, name, natsURLs string, peerQueueSize int) 
 		Name:      "gannet-signal-e2e-" + name,
 	})
 	require.NoError(t, err, "connect signal NATS client %s", name)
+	natsOwnedByDispatcher := false
+	t.Cleanup(func() {
+		if !natsOwnedByDispatcher {
+			_ = natsClient.Close()
+		}
+	})
 
 	disp, err := signaldispatcher.NewNATSDispatcher(
 		ctx,
@@ -233,6 +277,13 @@ func startSignalReplica(t *testing.T, name, natsURLs string, peerQueueSize int) 
 		signaldispatcher.WithOwnedCloser(natsClient),
 	)
 	require.NoError(t, err, "create signal NATS dispatcher %s", name)
+	natsOwnedByDispatcher = true
+	dispOwnedByServer := false
+	t.Cleanup(func() {
+		if !dispOwnedByServer {
+			_ = disp.Close()
+		}
+	})
 
 	sigSrv, err := signalserver.NewServerWithOptions(
 		ctx,
@@ -240,12 +291,25 @@ func startSignalReplica(t *testing.T, name, natsURLs string, peerQueueSize int) 
 		signalserver.WithMessageDispatcher(disp),
 	)
 	require.NoError(t, err, "create signal server %s", name)
+	dispOwnedByServer = true
+	srvOwnedByReplica := false
+	t.Cleanup(func() {
+		if !srvOwnedByReplica {
+			sigSrv.Stop()
+		}
+	})
 
 	grpcSrv := grpc.NewServer()
 	signalproto.RegisterSignalExchangeServer(grpcSrv, sigSrv)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err, "listen signal replica %s", name)
+	lnOwnedByReplica := false
+	t.Cleanup(func() {
+		if !lnOwnedByReplica {
+			_ = ln.Close()
+		}
+	})
 
 	//nolint:staticcheck // h2c matches signal/cmd/run.go plain HTTP/2 + HTTP/1.1 handling
 	httpSrv := &http.Server{
@@ -282,6 +346,8 @@ func startSignalReplica(t *testing.T, name, natsURLs string, peerQueueSize int) 
 		addr:       ln.Addr().String(),
 		done:       done,
 	}
+	srvOwnedByReplica = true
+	lnOwnedByReplica = true
 	t.Cleanup(r.Stop)
 
 	waitForNATSConnected(t, natsClient, 10*time.Second)
@@ -437,17 +503,23 @@ func configureHAEnv(t *testing.T, pgDSN string, blockSamePeers bool) {
 	}
 }
 
-func waitForNATSConnected(t *testing.T, client *hanats.Client, timeout time.Duration) {
-	t.Helper()
-	require.NotNil(t, client)
+func waitForNATSConnectedE(client *hanats.Client, timeout time.Duration) error {
+	if client == nil {
+		return errors.New("NATS client is nil")
+	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if client.Status().Connected {
-			return
+			return nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("NATS client did not connect within %s (status=%+v)", timeout, client.Status())
+	return fmt.Errorf("NATS client did not connect within %s (status=%+v)", timeout, client.Status())
+}
+
+func waitForNATSConnected(t *testing.T, client *hanats.Client, timeout time.Duration) {
+	t.Helper()
+	require.NoError(t, waitForNATSConnectedE(client, timeout))
 }
 
 func waitForCondition(t *testing.T, timeout time.Duration, desc string, fn func() bool) {
@@ -585,15 +657,25 @@ func openSyncStream(t *testing.T, client mgmtproto.ManagementServiceClient, serv
 		for {
 			msg, recvErr := stream.Recv()
 			if recvErr != nil {
-				h.errCh <- recvErr
+				select {
+				case h.errCh <- recvErr:
+				default:
+				}
 				return
 			}
 			syncResp := &mgmtproto.SyncResponse{}
 			if decErr := encryption.DecryptMessage(serverPubKey, peerPrivKey, msg.GetBody(), syncResp); decErr != nil {
-				h.errCh <- decErr
+				select {
+				case h.errCh <- decErr:
+				default:
+				}
 				return
 			}
-			h.updates <- syncResp
+			select {
+			case h.updates <- syncResp:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 
@@ -673,15 +755,25 @@ func openJobStream(t *testing.T, client mgmtproto.ManagementServiceClient, serve
 		for {
 			msg, recvErr := stream.Recv()
 			if recvErr != nil {
-				h.errCh <- recvErr
+				select {
+				case h.errCh <- recvErr:
+				default:
+				}
 				return
 			}
 			jobReq := &mgmtproto.JobRequest{}
 			if decErr := encryption.DecryptMessage(serverPubKey, peerPrivKey, msg.GetBody(), jobReq); decErr != nil {
-				h.errCh <- decErr
+				select {
+				case h.errCh <- decErr:
+				default:
+				}
 				return
 			}
-			h.requests <- jobReq
+			select {
+			case h.requests <- jobReq:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 
@@ -725,10 +817,17 @@ func connectSignalPeer(t *testing.T, client signalproto.SignalExchangeClient, pe
 		for {
 			msg, recvErr := stream.Recv()
 			if recvErr != nil {
-				h.errCh <- recvErr
+				select {
+				case h.errCh <- recvErr:
+				default:
+				}
 				return
 			}
-			h.messages <- msg
+			select {
+			case h.messages <- msg:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 

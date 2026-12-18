@@ -38,9 +38,11 @@ services:
   valkey:
     <<: *common
     image: valkey/valkey:8-alpine
+    environment:
+      REDISCLI_AUTH: ${VALKEY_PASSWORD}
     command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD}", "--save", "", "--appendonly", "no"]
     healthcheck:
-      test: ["CMD-SHELL", "valkey-cli -a ${VALKEY_PASSWORD} ping | grep -q PONG"]
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -128,7 +130,7 @@ services:
       NATS_ENDPOINTS: "nats://${NATS_USER}:${NATS_PASSWORD}@nats-1:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-2:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-3:4222"
       NB_SIGNAL_PEER_QUEUE_SIZE: ${NB_SIGNAL_PEER_QUEUE_SIZE}
       NB_SIGNAL_HEALTH_LISTEN_ADDR: "0.0.0.0:9001"
-    command: ["run", "--port", "8080", "--log-file", "console", "--log-level", "info"]
+    command: ["--port", "8080", "--log-file", "console", "--log-level", "info"]
     stop_grace_period: 20s
 
   signal-2:
@@ -146,7 +148,7 @@ services:
       NATS_ENDPOINTS: "nats://${NATS_USER}:${NATS_PASSWORD}@nats-1:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-2:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-3:4222"
       NB_SIGNAL_PEER_QUEUE_SIZE: ${NB_SIGNAL_PEER_QUEUE_SIZE}
       NB_SIGNAL_HEALTH_LISTEN_ADDR: "0.0.0.0:9001"
-    command: ["run", "--port", "8080", "--log-file", "console", "--log-level", "info"]
+    command: ["--port", "8080", "--log-file", "console", "--log-level", "info"]
     stop_grace_period: 20s
 
   lb:
