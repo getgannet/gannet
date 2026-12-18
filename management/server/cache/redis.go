@@ -63,6 +63,11 @@ func (s *redisStore) Close() error {
 	return s.client.Close()
 }
 
+// RedisScripter returns the underlying go-redis Scripter for atomic Lua execution.
+func (s *redisStore) RedisScripter() redis.Scripter {
+	return s.client
+}
+
 func (s *redisStore) SetNX(ctx context.Context, key, value string, ttl time.Duration) (bool, error) {
 	return s.client.SetNX(ctx, key, value, ttl).Result()
 }

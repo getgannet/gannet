@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/eko/gocache/lib/v4/store"
+	"github.com/redis/go-redis/v9"
 )
 
 // RedisStoreEnvVar is the environment variable that determines if a redis store should be used.
@@ -38,6 +39,13 @@ type Store interface {
 // HealthChecker is implemented by cache stores that support live health probes.
 type HealthChecker interface {
 	Ping(ctx context.Context) error
+}
+
+// ScripterProvider is implemented by Redis/Valkey-backed cache stores that support
+// atomic server-side Lua script execution. In-memory cache stores intentionally do
+// not implement this interface.
+type ScripterProvider interface {
+	RedisScripter() redis.Scripter
 }
 
 // NewStore creates a new cache store with the given max timeout and cleanup interval. It checks for the environment Variable RedisStoreEnvVar

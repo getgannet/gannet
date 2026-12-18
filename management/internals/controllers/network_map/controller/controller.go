@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -10,14 +12,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/exp/maps"
 	"golang.org/x/mod/semver"
+	"gorm.io/gorm"
 
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map/controller/cache"
 	"github.com/netbirdio/netbird/management/internals/modules/peers/ephemeral"
 	networkmapdb "github.com/netbirdio/netbird/management/internals/network_map_db"
+	nmsqlite "github.com/netbirdio/netbird/management/internals/network_map_db/sqlite"
 	"github.com/netbirdio/netbird/management/internals/server/config"
 	"github.com/netbirdio/netbird/management/internals/shared/grpc"
 	"github.com/netbirdio/netbird/management/internals/shared/requestbuffer"
@@ -32,6 +37,7 @@ import (
 	"github.com/netbirdio/netbird/shared/management/networkmap"
 	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
 	"github.com/netbirdio/netbird/shared/management/proto"
+	internalStatus "github.com/netbirdio/netbird/shared/management/status"
 	"github.com/netbirdio/netbird/util"
 	"github.com/netbirdio/netbird/version"
 )
@@ -833,6 +839,62 @@ func (c *Controller) OnPeersDeleted(ctx context.Context, accountID string, peerI
 
 func (c *Controller) DisconnectPeers(ctx context.Context, accountId string, peerIDs []string) {
 	c.peersUpdateManager.CloseChannels(ctx, peerIDs)
+}
+
+// ReconcileLocalPeers reloads authoritative network map data for accountID and
+// pushes a fresh map to each locally connected peer in peerIDs, closing channels
+// for locally connected peers whose peer or account no longer exists in the store.
+func (c *Controller) ReconcileLocalPeers(ctx context.Context, accountID string, peerIDs []string) error {
+	if len(peerIDs) == 0 || !c.hasConnectedPeers(peerIDs) {
+		return nil
+	}
+
+	nmData, err := c.getNetworkMapData(ctx, accountID)
+	if err != nil {
+		if isAccountNotFoundError(err) {
+			c.peersUpdateManager.CloseChannels(ctx, peerIDs)
+			return nil
+		}
+		return err
+	}
+
+	peersToUpdate := make([]*nmdata.Peer, 0, len(peerIDs))
+	var deletedPeerIDs []string
+	for _, peerID := range peerIDs {
+		if !c.peersUpdateManager.HasChannel(peerID) {
+			continue
+		}
+		peer, ok := nmData.Peers[peerID]
+		if !ok || peer == nil {
+			deletedPeerIDs = append(deletedPeerIDs, peerID)
+			continue
+		}
+		peersToUpdate = append(peersToUpdate, peer)
+	}
+
+	if len(deletedPeerIDs) > 0 {
+		c.peersUpdateManager.CloseChannels(ctx, deletedPeerIDs)
+	}
+	if len(peersToUpdate) == 0 {
+		return nil
+	}
+
+	return c.sendUpdatesFromData(ctx, accountID, nmData, peersToUpdate,
+		types.UpdateReason{Resource: types.UpdateResourcePeer, Operation: types.UpdateOperationUpdate})
+}
+
+func isAccountNotFoundError(err error) bool {
+	if errors.Is(err, pgx.ErrNoRows) ||
+		errors.Is(err, sql.ErrNoRows) ||
+		errors.Is(err, gorm.ErrRecordNotFound) ||
+		errors.Is(err, networkmapdb.ErrNoRows) ||
+		errors.Is(err, nmsqlite.ErrNoRows) {
+		return true
+	}
+	if errStatus, ok := internalStatus.FromError(err); ok && errStatus.Type() == internalStatus.NotFound {
+		return true
+	}
+	return false
 }
 
 func (c *Controller) TrackEphemeralPeer(ctx context.Context, peer *nbpeer.Peer) {

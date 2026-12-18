@@ -353,6 +353,9 @@ func (s *BaseServer) ManagementGRPCServer() *nbgrpc.Server {
 		if err != nil {
 			log.Fatalf("failed to create management server: %v", err)
 		}
+		if err := s.configureHALoginFilter(srv); err != nil {
+			log.Fatalf("failed to configure HA shared login filter: %v", err)
+		}
 		serviceMgr := s.ServiceManager()
 		srv.SetReverseProxyManager(serviceMgr)
 		if serviceMgr != nil {
