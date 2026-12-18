@@ -87,6 +87,7 @@ type BaseServer struct {
 
 	proxyAuthClose    func()
 	domainCleanupStop func()
+	notificationsStop func()
 
 	// grpcExtensions holds additional gRPC services, interceptors, and shutdown
 	// hooks registered by external modules via RegisterGRPCExtension. Populated
@@ -368,6 +369,9 @@ func (s *BaseServer) Stop() error {
 	hooksCtx, cancelHooks := context.WithDeadline(ctx, deadline.Add(-shutdownIdPReserve))
 	runExtensionShutdownHooks(hooksCtx, s.grpcExtensions)
 	cancelHooks()
+	if s.notificationsStop != nil {
+		s.notificationsStop()
+	}
 	_ = s.Store().Close(ctx)
 	_ = s.EventStore().Close(ctx)
 	if s.update != nil {

@@ -11,6 +11,8 @@ import (
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
 	exitnodesmanager "github.com/netbirdio/netbird/management/internals/modules/exitnodes/manager"
+	"github.com/netbirdio/netbird/management/internals/modules/notifications"
+	notificationsmanager "github.com/netbirdio/netbird/management/internals/modules/notifications/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/peers"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/domain/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/proxy"
@@ -106,6 +108,9 @@ func (s *BaseServer) AccountManager() account.Manager {
 		s.AfterInit(func(s *BaseServer) {
 			accountManager.SetServiceManager(s.ServiceManager())
 			accountManager.AddAccountDeletionHook(s.AgentNetworkManager().RemoveAccountGateway)
+			notifMgr := s.NotificationsManager()
+			accountManager.AddEventHook(notifMgr.NotifyEvent)
+			accountManager.AddAccountDeletionHook(notifMgr.DeleteAccountChannels)
 		})
 
 		return accountManager
@@ -254,5 +259,17 @@ func (s *BaseServer) ReverseProxyDomainManager() *manager.Manager {
 	return Create(s, func() *manager.Manager {
 		m := manager.NewManager(s.Store(), s.ProxyManager(), s.PermissionsManager(), s.AccountManager())
 		return &m
+	})
+}
+
+// NotificationsManager returns the audit notifications manager backed by the shared DB connection.
+func (s *BaseServer) NotificationsManager() notifications.Manager {
+	return Create(s, func() notifications.Manager {
+		repo := notificationsmanager.NewRepository(s.DBConn(), s.fieldEncrypt())
+		cfg := notificationsmanager.ConfigFromEnv(s.Config.SMTP)
+		mgr := notificationsmanager.NewManager(repo, s.PermissionsManager(), s.AccountManager(), cfg)
+		s.notificationsStop = mgr.Close
+		s.OnStop(mgr.Close)
+		return mgr
 	})
 }

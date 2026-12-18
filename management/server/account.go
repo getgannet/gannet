@@ -119,6 +119,9 @@ type DefaultAccountManager struct {
 
 	deletionHooksMu sync.RWMutex
 	deletionHooks   []account.DeletionHook
+
+	eventHooksMu sync.RWMutex
+	eventHooks   []func(*activity.Event)
 }
 
 var _ account.Manager = (*DefaultAccountManager)(nil)
@@ -151,6 +154,30 @@ func (am *DefaultAccountManager) runAccountDeletionHooks(ctx context.Context, ac
 		}
 	}
 	return nil
+}
+
+// AddEventHook registers a listener invoked after an audit activity event is persisted.
+// Panics if hook is nil so startup wiring bugs surface immediately.
+func (am *DefaultAccountManager) AddEventHook(hook func(*activity.Event)) {
+	if hook == nil {
+		panic("nil activity event hook")
+	}
+	am.eventHooksMu.Lock()
+	defer am.eventHooksMu.Unlock()
+	am.eventHooks = append(am.eventHooks, hook)
+}
+
+func (am *DefaultAccountManager) runEventHooks(event *activity.Event) {
+	if event == nil {
+		return
+	}
+	am.eventHooksMu.RLock()
+	hooks := slices.Clone(am.eventHooks)
+	am.eventHooksMu.RUnlock()
+
+	for _, hook := range hooks {
+		hook(event.Copy())
+	}
 }
 
 func isUniqueConstraintError(err error) bool {
