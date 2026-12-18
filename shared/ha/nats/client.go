@@ -59,18 +59,19 @@ type Status struct {
 
 // Client manages a NATS Core connection with background reconnect and redacted health reporting.
 type Client struct {
-	mu                sync.RWMutex
-	conn              *natsgo.Conn
-	state             ConnectionState
-	connected         bool
-	connectedServer   string
-	lastErr           string
-	reconnectCount    uint64
-	closed            bool
-	closedCh          chan struct{}
-	closedOnce        sync.Once
-	nextHandlerID     uint64
-	reconnectHandlers []reconnectHandlerEntry
+	mu                     sync.RWMutex
+	conn                   *natsgo.Conn
+	state                  ConnectionState
+	connected              bool
+	connectedServer        string
+	lastErr                string
+	reconnectCount         uint64
+	closed                 bool
+	closedCh               chan struct{}
+	closedOnce             sync.Once
+	initialConnectDeferred bool
+	nextHandlerID          uint64
+	reconnectHandlers      []reconnectHandlerEntry
 
 	drainTimeout time.Duration
 	onConnect    func()
@@ -181,6 +182,9 @@ func Connect(cfg Config) (*Client, error) {
 	c.mu.Lock()
 	c.conn = nc
 	c.syncStateLocked(nc)
+	if !c.connected {
+		c.initialConnectDeferred = true
+	}
 	c.mu.Unlock()
 
 	log.Infof("NATS client initialized for endpoints %s (state=%s)", redact.URLList(cfg.Endpoints), c.Status().State)
@@ -219,10 +223,22 @@ func (c *Client) syncStateLocked(nc *natsgo.Conn) {
 	}
 }
 
+func (c *Client) snapshotReconnectHandlersLocked() []func() {
+	if len(c.reconnectHandlers) == 0 {
+		return nil
+	}
+	handlers := make([]func(), len(c.reconnectHandlers))
+	for i, entry := range c.reconnectHandlers {
+		handlers[i] = entry.fn
+	}
+	return handlers
+}
+
 func (c *Client) handleConnect(nc *natsgo.Conn) {
 	serverURL := redact.URL(nc.ConnectedUrl())
 
 	var cb func()
+	var handlers []func()
 	c.mu.Lock()
 	if !c.closed {
 		c.state = StateConnected
@@ -230,12 +246,19 @@ func (c *Client) handleConnect(nc *natsgo.Conn) {
 		c.connectedServer = serverURL
 		c.lastErr = ""
 		cb = c.onConnect
+		if c.initialConnectDeferred {
+			c.initialConnectDeferred = false
+			handlers = c.snapshotReconnectHandlersLocked()
+		}
 	}
 	c.mu.Unlock()
 
 	log.Infof("NATS client connected to %s", serverURL)
 	if cb != nil {
 		cb()
+	}
+	for _, fn := range handlers {
+		fn()
 	}
 }
 
@@ -250,14 +273,10 @@ func (c *Client) handleReconnect(nc *natsgo.Conn) {
 		c.connected = true
 		c.connectedServer = serverURL
 		c.lastErr = ""
+		c.initialConnectDeferred = false
 		c.reconnectCount++
 		cb = c.onReconnect
-		if len(c.reconnectHandlers) > 0 {
-			handlers = make([]func(), len(c.reconnectHandlers))
-			for i, entry := range c.reconnectHandlers {
-				handlers[i] = entry.fn
-			}
-		}
+		handlers = c.snapshotReconnectHandlersLocked()
 	}
 	c.mu.Unlock()
 

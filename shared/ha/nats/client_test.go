@@ -349,3 +349,29 @@ func TestClientRegisterReconnectHandler(t *testing.T) {
 	unregAfterClose := client.RegisterReconnectHandler(func() { removedCalls.Add(1) })
 	unregAfterClose()
 }
+
+func TestClientRegisterReconnectHandler_FiresOnDeferredInitialConnect(t *testing.T) {
+	addr := reserveTCPAddr(t)
+
+	client, err := Connect(Config{
+		Endpoints:      "nats://" + addr,
+		Name:           "test-deferred-initial-connect",
+		ReconnectWait:  25 * time.Millisecond,
+		ConnectTimeout: 100 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.False(t, client.Status().Connected, "client must start disconnected when NATS is down")
+
+	var handlerCalls atomic.Int32
+	unreg := client.RegisterReconnectHandler(func() { handlerCalls.Add(1) })
+	defer unreg()
+
+	// Bring NATS online for the first time and verify reconnect handlers fire.
+	srv := startMiniNATSServer(t, addr)
+	t.Cleanup(srv.stop)
+
+	require.Eventually(t, func() bool {
+		return client.Status().Connected && handlerCalls.Load() == 1
+	}, 3*time.Second, 20*time.Millisecond, "deferred initial connect must invoke registered reconnect handlers")
+}

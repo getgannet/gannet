@@ -262,7 +262,16 @@ func (s *Server) recordSendResult(ctx context.Context, route, result string) {
 // ConnectStream connects to the exchange stream
 func (s *Server) ConnectStream(stream proto.SignalExchange_ConnectStreamServer) error {
 	ctx, cancel := context.WithCancel(context.Background())
-	p, err := s.RegisterPeer(stream, cancel)
+	defer cancel()
+	listenCtx, listenCancel := context.WithCancel(stream.Context())
+	defer listenCancel()
+
+	stopPeer := func() {
+		listenCancel()
+		cancel()
+	}
+
+	p, err := s.registerPeer(stream, listenCtx, stopPeer)
 	if err != nil {
 		return err
 	}
@@ -291,6 +300,22 @@ func (s *Server) ConnectStream(stream proto.SignalExchange_ConnectStreamServer) 
 }
 
 func (s *Server) RegisterPeer(stream proto.SignalExchange_ConnectStreamServer, cancel context.CancelFunc) (*peer.Peer, error) {
+	listenCtx, listenCancel := context.WithCancel(stream.Context())
+	stopPeer := func() {
+		listenCancel()
+		if cancel != nil {
+			cancel()
+		}
+	}
+	p, err := s.registerPeer(stream, listenCtx, stopPeer)
+	if err != nil {
+		listenCancel()
+		return nil, err
+	}
+	return p, nil
+}
+
+func (s *Server) registerPeer(stream proto.SignalExchange_ConnectStreamServer, listenCtx context.Context, cancel context.CancelFunc) (*peer.Peer, error) {
 	if s.draining.Load() {
 		return nil, status.Error(codes.Unavailable, "signal server is draining")
 	}
@@ -323,7 +348,7 @@ func (s *Server) RegisterPeer(stream proto.SignalExchange_ConnectStreamServer, c
 		s.metrics.RegistrationFailures.Add(stream.Context(), 1, metric.WithAttributes(attribute.String(labelError, labelErrorAlreadyRegistered)))
 		return nil, err
 	}
-	err = s.dispatcher.ListenForMessages(stream.Context(), p.Id, func(ctx context.Context, msg *proto.EncryptedMessage) {
+	err = s.dispatcher.ListenForMessages(listenCtx, p.Id, func(ctx context.Context, msg *proto.EncryptedMessage) {
 		s.forwardMessageToPeer(ctx, msg)
 	})
 	if err != nil {

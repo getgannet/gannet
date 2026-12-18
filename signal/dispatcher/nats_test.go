@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	gproto "google.golang.org/protobuf/proto"
 
 	hanats "github.com/netbirdio/netbird/shared/ha/nats"
 	"github.com/netbirdio/netbird/shared/signal/proto"
@@ -42,6 +45,7 @@ type fakeBus struct {
 	subs              map[string]map[uint64]func([]byte)
 	publishErr        error
 	subscribeErr      error
+	onSubscribe       func(subject string)
 	publishedCount    atomic.Int64
 	reconnectHandlers map[uint64]func()
 	nextHandlerID     uint64
@@ -87,7 +91,20 @@ func (b *fakeBus) Publish(subject string, data []byte) error {
 	return nil
 }
 
+func (b *fakeBus) setOnSubscribe(fn func(subject string)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.onSubscribe = fn
+}
+
 func (b *fakeBus) Subscribe(subject string, handler func(data []byte)) (Subscription, error) {
+	b.mu.RLock()
+	hook := b.onSubscribe
+	b.mu.RUnlock()
+	if hook != nil {
+		hook(subject)
+	}
+
 	b.mu.Lock()
 	if b.subscribeErr != nil {
 		err := b.subscribeErr
@@ -129,6 +146,19 @@ func (b *fakeBus) RegisterReconnectHandler(fn func()) func() {
 		b.mu.Lock()
 		delete(b.reconnectHandlers, id)
 		b.mu.Unlock()
+	}
+}
+
+func (b *fakeBus) triggerReconnect() {
+	b.mu.RLock()
+	handlers := make([]func(), 0, len(b.reconnectHandlers))
+	for _, fn := range b.reconnectHandlers {
+		handlers = append(handlers, fn)
+	}
+	b.mu.RUnlock()
+
+	for _, fn := range handlers {
+		fn()
 	}
 }
 
@@ -469,6 +499,201 @@ func TestNATSDispatcher_CloseIdempotentAndConcurrentStress(t *testing.T) {
 	assert.ErrorIs(t, err, ErrClosed)
 }
 
+type blockingCloser struct {
+	entered chan struct{}
+	release chan struct{}
+	err     error
+	calls   atomic.Int32
+}
+
+func (c *blockingCloser) Close() error {
+	c.calls.Add(1)
+	close(c.entered)
+	<-c.release
+	return c.err
+}
+
+func TestNATSDispatcher_ConcurrentCloseWaitsAndSharesError(t *testing.T) {
+	bus := newFakeBus()
+	wantErr := errors.New("close failed")
+	closer := &blockingCloser{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		err:     wantErr,
+	}
+
+	d, err := NewNATSDispatcher(context.Background(), nil, bus, WithOwnedCloser(closer))
+	require.NoError(t, err)
+
+	const callers = 4
+	results := make(chan error, callers)
+	for range callers {
+		go func() {
+			results <- d.Close()
+		}()
+	}
+
+	// Wait until the single teardown reaches ownedCloser.Close.
+	select {
+	case <-closer.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ownedCloser.Close")
+	}
+
+	// No concurrent Close caller may return before teardown finishes.
+	select {
+	case err := <-results:
+		t.Fatalf("concurrent Close returned early with err=%v before teardown completed", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(closer.release)
+	for range callers {
+		select {
+		case gotErr := <-results:
+			assert.ErrorIs(t, gotErr, wantErr, "every concurrent Close caller must receive the same teardown error")
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for concurrent Close caller")
+		}
+	}
+	assert.Equal(t, int32(1), closer.calls.Load())
+}
+
+func TestNATSDispatcher_CloseWaitsForInFlightResubscribe(t *testing.T) {
+	bus := newFakeBus()
+	owned := &mockCloser{}
+	d, err := NewNATSDispatcher(context.Background(), nil, bus, WithOwnedCloser(owned))
+	require.NoError(t, err)
+
+	peerKey := testPeerKey(t)
+	require.NoError(t, d.ListenForMessages(context.Background(), peerKey, func(context.Context, *proto.EncryptedMessage) {}))
+
+	inResubscribe := make(chan struct{})
+	releaseResubscribe := make(chan struct{})
+	bus.setOnSubscribe(func(_ string) {
+		close(inResubscribe)
+		<-releaseResubscribe
+	})
+
+	resubDone := make(chan struct{})
+	go func() {
+		defer close(resubDone)
+		bus.triggerReconnect()
+	}()
+
+	select {
+	case <-inResubscribe:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for resubscribeAll to enter Subscribe")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- d.Close()
+	}()
+
+	// Close must wait for resubscribeAll to finish before closing ownedCloser or returning.
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned early (err=%v) while resubscribeAll was still in flight", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	assert.Equal(t, int32(0), owned.calls.Load(), "ownedCloser must not close while resubscribeAll is still using the bus")
+
+	close(releaseResubscribe)
+	select {
+	case err := <-closeDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Close after resubscribeAll unblocked")
+	}
+	<-resubDone
+
+	assert.Equal(t, int32(1), owned.calls.Load())
+	assert.Equal(t, 0, bus.totalSubscriptions(), "resubscribeAll must clean up any subscription created during Close")
+}
+
+func TestNATSDispatcher_ListenForMessagesParentCtxCancelledReturnsNonNilErr(t *testing.T) {
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	bus := newFakeBus()
+	d, err := NewNATSDispatcher(parentCtx, nil, bus)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, d.Close()) })
+
+	parentCancel()
+
+	err = d.ListenForMessages(context.Background(), testPeerKey(t), func(context.Context, *proto.EncryptedMessage) {})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 0, bus.totalSubscriptions())
+}
+
+func TestNATSDispatcher_ReconnectUnsubscribesBeforeResubscribing(t *testing.T) {
+	bus := newFakeBus()
+	d, err := NewNATSDispatcher(context.Background(), nil, bus)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, d.Close()) })
+
+	peerKey := testPeerKey(t)
+	subj, err := PeerSubject(peerKey)
+	require.NoError(t, err)
+	require.NoError(t, d.ListenForMessages(context.Background(), peerKey, func(context.Context, *proto.EncryptedMessage) {}))
+	require.Equal(t, 1, bus.subscriptionCount(subj))
+
+	// When resubscribeAll creates the new subscription, the old subscription must already be unsubscribed.
+	var countDuringResub atomic.Int32
+	countDuringResub.Store(-1)
+	bus.setOnSubscribe(func(s string) {
+		countDuringResub.Store(int32(bus.subscriptionCount(s)))
+	})
+
+	bus.triggerReconnect()
+	assert.Equal(t, int32(0), countDuringResub.Load(), "old subscription must be unsubscribed before new subscription is created")
+	assert.Equal(t, 1, bus.subscriptionCount(subj))
+}
+
+func TestNATSDispatcher_DropsMismatchedDestinationPayload(t *testing.T) {
+	bus := newFakeBus()
+	d, err := NewNATSDispatcher(context.Background(), nil, bus)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, d.Close()) })
+
+	peerA := testPeerKey(t)
+	peerB := testPeerKey(t)
+	sender := testPeerKey(t)
+	subjA, err := PeerSubject(peerA)
+	require.NoError(t, err)
+
+	received := make(chan *proto.EncryptedMessage, 2)
+	require.NoError(t, d.ListenForMessages(context.Background(), peerA, func(_ context.Context, msg *proto.EncryptedMessage) {
+		received <- msg
+	}))
+
+	// Publish a spoofed payload addressed to peerB onto peerA's subject.
+	spoofedBytes, err := gproto.Marshal(&proto.EncryptedMessage{
+		Key:       sender,
+		RemoteKey: peerB,
+		Body:      []byte("spoofed"),
+	})
+	require.NoError(t, err)
+	require.NoError(t, bus.Publish(subjA, spoofedBytes))
+
+	// Follow with a valid payload addressed to peerA.
+	_, err = d.SendMessage(context.Background(), &proto.EncryptedMessage{
+		Key:       sender,
+		RemoteKey: peerA,
+		Body:      []byte("legit"),
+	})
+	require.NoError(t, err)
+
+	select {
+	case got := <-received:
+		assert.Equal(t, peerA, got.RemoteKey)
+		assert.Equal(t, []byte("legit"), got.Body, "spoofed mismatched payload must be dropped before delivery")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for legitimate message")
+	}
+}
+
 func TestClientBus_NoFallbackWhenNATSDisconnected(t *testing.T) {
 	// Reserve an unused port so NATS starts in connecting/disconnected state.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -485,39 +710,81 @@ func TestClientBus_NoFallbackWhenNATSDisconnected(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = natsClient.Close() })
 
-	d, err := NewNATSDispatcher(context.Background(), nil, NewClientBus(natsClient))
+	reader := sdkmetric.NewManualReader()
+	meter := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test")
+	d, err := NewNATSDispatcher(context.Background(), meter, NewClientBus(natsClient))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, d.Close()) })
+
+	peerA := testPeerKey(t)
+	peerB := testPeerKey(t)
+
+	// Register a peer listener while NATS is initially unreachable.
+	received := make(chan *proto.EncryptedMessage, 2)
+	require.NoError(t, d.ListenForMessages(context.Background(), peerB, func(_ context.Context, msg *proto.EncryptedMessage) {
+		received <- msg
+	}))
 
 	// While NATS is unavailable, SendMessage must fail with a transport error
 	// instead of silently falling back to single-node local dispatch.
 	_, err = d.SendMessage(context.Background(), &proto.EncryptedMessage{
-		Key:       testPeerKey(t),
-		RemoteKey: testPeerKey(t),
-		Body:      []byte("cross-node"),
+		Key:       peerA,
+		RemoteKey: peerB,
+		Body:      []byte("cross-node-offline"),
 	})
 	require.ErrorIs(t, err, ErrNATSNotConnected)
 
-	// Once a NATS server starts on addr, the client connects and SendMessage succeeds.
+	// Once a NATS server starts on addr, the deferred initial connect fires
+	// reconnect handlers, resubscribes peerB, and delivers published messages.
 	mini := startMiniNATS(t, addr)
 	t.Cleanup(mini.stop)
 
 	require.Eventually(t, func() bool {
-		return natsClient.Status().Connected
-	}, 3*time.Second, 20*time.Millisecond)
+		if !natsClient.Status().Connected {
+			return false
+		}
+		rm := metricstest.Collect(t, reader)
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name == "dispatcher_reconnect_resubscribes_total" {
+					return true
+				}
+			}
+		}
+		return false
+	}, 3*time.Second, 20*time.Millisecond, "deferred initial connect must resubscribe connected peers")
 
-	_, err = d.SendMessage(context.Background(), &proto.EncryptedMessage{
-		Key:       testPeerKey(t),
-		RemoteKey: testPeerKey(t),
-		Body:      []byte("cross-node"),
-	})
-	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		if _, pubErr := d.SendMessage(context.Background(), &proto.EncryptedMessage{
+			Key:       peerA,
+			RemoteKey: peerB,
+			Body:      []byte("cross-node-online"),
+		}); pubErr != nil {
+			return false
+		}
+		select {
+		case got := <-received:
+			assert.Equal(t, peerA, got.Key)
+			assert.Equal(t, peerB, got.RemoteKey)
+			assert.Equal(t, []byte("cross-node-online"), got.Body)
+			return true
+		case <-time.After(100 * time.Millisecond):
+			return false
+		}
+	}, 3*time.Second, 20*time.Millisecond, "peer subscribed while NATS was down must receive messages once NATS comes online")
+}
+
+type miniNATSSub struct {
+	conn    net.Conn
+	writeMu *sync.Mutex
+	sid     string
 }
 
 type miniNATS struct {
 	listener net.Listener
 	mu       sync.Mutex
-	conns    map[net.Conn]struct{}
+	conns    map[net.Conn]*sync.Mutex
+	subs     map[string]map[string]miniNATSSub // subject -> connKey:sid -> sub
 	closed   bool
 	wg       sync.WaitGroup
 }
@@ -526,7 +793,11 @@ func startMiniNATS(t *testing.T, addr string) *miniNATS {
 	t.Helper()
 	ln, err := net.Listen("tcp", addr)
 	require.NoError(t, err)
-	m := &miniNATS{listener: ln, conns: make(map[net.Conn]struct{})}
+	m := &miniNATS{
+		listener: ln,
+		conns:    make(map[net.Conn]*sync.Mutex),
+		subs:     make(map[string]map[string]miniNATSSub),
+	}
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
@@ -535,32 +806,51 @@ func startMiniNATS(t *testing.T, addr string) *miniNATS {
 			if err != nil {
 				return
 			}
+			writeMu := &sync.Mutex{}
 			m.mu.Lock()
 			if m.closed {
 				m.mu.Unlock()
 				_ = conn.Close()
 				return
 			}
-			m.conns[conn] = struct{}{}
+			m.conns[conn] = writeMu
 			m.mu.Unlock()
 			m.wg.Add(1)
-			go m.serve(conn)
+			go m.serve(conn, writeMu)
 		}
 	}()
 	return m
 }
 
-func (m *miniNATS) serve(conn net.Conn) {
+func (m *miniNATS) writeConn(conn net.Conn, writeMu *sync.Mutex, data []byte) error {
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	_, err := conn.Write(data)
+	return err
+}
+
+func (m *miniNATS) serve(conn net.Conn, writeMu *sync.Mutex) {
 	defer m.wg.Done()
+	connKey := conn.RemoteAddr().String()
 	defer func() {
 		m.mu.Lock()
 		delete(m.conns, conn)
+		for subj, byKey := range m.subs {
+			for k := range byKey {
+				if strings.HasPrefix(k, connKey+"|") {
+					delete(byKey, k)
+				}
+			}
+			if len(byKey) == 0 {
+				delete(m.subs, subj)
+			}
+		}
 		m.mu.Unlock()
 		_ = conn.Close()
 	}()
 	info := fmt.Sprintf("INFO {\"server_id\":\"mini\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"host\":\"127.0.0.1\",\"port\":%d}\r\n",
 		m.listener.Addr().(*net.TCPAddr).Port)
-	if _, err := conn.Write([]byte(info)); err != nil {
+	if err := m.writeConn(conn, writeMu, []byte(info)); err != nil {
 		return
 	}
 	r := bufio.NewReader(conn)
@@ -572,14 +862,69 @@ func (m *miniNATS) serve(conn net.Conn) {
 		trimmed := strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(trimmed, "PING"):
-			if _, err := conn.Write([]byte("PONG\r\n")); err != nil {
+			if err := m.writeConn(conn, writeMu, []byte("PONG\r\n")); err != nil {
 				return
+			}
+		case strings.HasPrefix(trimmed, "SUB "):
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 3 {
+				subj := fields[1]
+				sid := fields[len(fields)-1]
+				m.mu.Lock()
+				if m.subs[subj] == nil {
+					m.subs[subj] = make(map[string]miniNATSSub)
+				}
+				m.subs[subj][connKey+"|"+sid] = miniNATSSub{conn: conn, writeMu: writeMu, sid: sid}
+				m.mu.Unlock()
+			}
+		case strings.HasPrefix(trimmed, "UNSUB "):
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 {
+				sid := fields[1]
+				m.mu.Lock()
+				for subj, byKey := range m.subs {
+					delete(byKey, connKey+"|"+sid)
+					if len(byKey) == 0 {
+						delete(m.subs, subj)
+					}
+				}
+				m.mu.Unlock()
 			}
 		case strings.HasPrefix(trimmed, "PUB "):
-			if _, err := r.ReadString('\n'); err != nil {
+			fields := strings.Fields(trimmed)
+			if len(fields) < 3 {
 				return
 			}
+			subj := fields[1]
+			size, err := strconv.Atoi(fields[len(fields)-1])
+			if err != nil || size < 0 {
+				return
+			}
+			buf := make([]byte, size+2) // payload + \r\n
+			if _, err := io.ReadFull(r, buf); err != nil {
+				return
+			}
+			payload := buf[:size]
+			m.deliver(subj, payload)
 		}
+	}
+}
+
+func (m *miniNATS) deliver(subj string, payload []byte) {
+	m.mu.Lock()
+	targets := make([]miniNATSSub, 0, len(m.subs[subj]))
+	for _, sub := range m.subs[subj] {
+		targets = append(targets, sub)
+	}
+	m.mu.Unlock()
+
+	for _, target := range targets {
+		frame := fmt.Sprintf("MSG %s %s %d\r\n", subj, target.sid, len(payload))
+		msg := make([]byte, 0, len(frame)+len(payload)+2)
+		msg = append(msg, frame...)
+		msg = append(msg, payload...)
+		msg = append(msg, '\r', '\n')
+		_ = m.writeConn(target.conn, target.writeMu, msg)
 	}
 }
 

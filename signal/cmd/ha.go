@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -149,29 +150,40 @@ func drainSignalServer(
 	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), signalDrainTimeout)
 	defer cancel()
 
+	var drainWG sync.WaitGroup
 	for _, hs := range httpServers {
 		if hs == nil {
 			continue
 		}
-		if err := hs.Shutdown(drainCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Warnf("shutdown signal HTTP server: %v", err)
-		}
+		drainWG.Add(1)
+		go func(httpSrv *http.Server) {
+			defer drainWG.Done()
+			if err := httpSrv.Shutdown(drainCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Warnf("shutdown signal HTTP server: %v", err)
+			}
+		}(hs)
 	}
 
 	if grpcServer != nil {
-		stopped := make(chan struct{})
-		go func() {
-			grpcServer.GracefulStop()
-			close(stopped)
-		}()
-		select {
-		case <-stopped:
-		case <-drainCtx.Done():
-			log.Warn("signal gRPC graceful stop timed out, forcing stop")
-			grpcServer.Stop()
-			<-stopped
-		}
+		drainWG.Add(1)
+		go func(gs *grpc.Server) {
+			defer drainWG.Done()
+			stopped := make(chan struct{})
+			go func() {
+				gs.GracefulStop()
+				close(stopped)
+			}()
+			select {
+			case <-stopped:
+			case <-drainCtx.Done():
+				log.Warn("signal gRPC graceful stop timed out, forcing stop")
+				gs.Stop()
+				<-stopped
+			}
+		}(grpcServer)
 	}
+
+	drainWG.Wait()
 
 	for _, ln := range listeners {
 		if ln == nil {

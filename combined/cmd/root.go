@@ -491,17 +491,18 @@ func registerCombinedNATSHealth(h *health.Handler, mgmtNATS, signalNATS *hanats.
 		return
 	}
 	h.RegisterDependency(health.DependencyNATS, func(ctx context.Context) error {
+		var errs []error
 		if mgmtNATS != nil {
 			if err := mgmtNATS.HealthCheck(ctx); err != nil {
-				return fmt.Errorf("management: %w", err)
+				errs = append(errs, fmt.Errorf("management: %w", err))
 			}
 		}
 		if signalNATS != nil {
 			if err := signalNATS.HealthCheck(ctx); err != nil {
-				return fmt.Errorf("signal: %w", err)
+				errs = append(errs, fmt.Errorf("signal: %w", err))
 			}
 		}
-		return nil
+		return errors.Join(errs...)
 	})
 }
 

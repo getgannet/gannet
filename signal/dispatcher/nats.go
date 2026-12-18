@@ -198,14 +198,17 @@ func (ps *peerSubscription) setSub(sub Subscription) bool {
 	return true
 }
 
-func (ps *peerSubscription) replaceSub(newSub Subscription) bool {
+// detachAndUnsubscribe clears and unsubscribes the current subscription without
+// permanently closing ps, so a reconnect can install a fresh subscription with no
+// duplicate-delivery overlap.
+func (ps *peerSubscription) detachAndUnsubscribe() {
 	ps.subMu.Lock()
-	if ps.closed || ps.ctx.Err() != nil {
+	if ps.closed {
 		ps.subMu.Unlock()
-		return false
+		return
 	}
 	oldSub := ps.sub
-	ps.sub = newSub
+	ps.sub = nil
 	ps.subMu.Unlock()
 
 	if oldSub != nil {
@@ -213,7 +216,6 @@ func (ps *peerSubscription) replaceSub(newSub Subscription) bool {
 			log.Debugf("unsubscribe previous NATS peer subscription: %v", redact.Error(err))
 		}
 	}
-	return true
 }
 
 func (ps *peerSubscription) unsubscribe() {
@@ -247,6 +249,8 @@ type NATSDispatcher struct {
 	closed              bool
 	unregisterReconnect func()
 	wg                  sync.WaitGroup
+	closeOnce           sync.Once
+	closeErr            error
 }
 
 // NewNATSDispatcher creates a NATS Core Signal dispatcher backed by bus.
@@ -392,22 +396,19 @@ func (d *NATSDispatcher) ListenForMessages(ctx context.Context, id string, messa
 
 	d.mu.Lock()
 	closed = d.closed
-	if closed || psCtx.Err() != nil {
+	if closed || ctx.Err() != nil || psCtx.Err() != nil {
 		d.mu.Unlock()
 		stopWatch()
 		psCancel()
 		_ = sub.Unsubscribe()
-		if closed {
-			return ErrClosed
-		}
-		return ctx.Err()
+		return listenAbortErr(ctx, psCtx)
 	}
 	if !ps.setSub(sub) {
 		d.mu.Unlock()
 		stopWatch()
 		psCancel()
 		_ = sub.Unsubscribe()
-		return ctx.Err()
+		return listenAbortErr(ctx, psCtx)
 	}
 	prev := d.peers[peerKey]
 	d.peers[peerKey] = ps
@@ -423,6 +424,16 @@ func (d *NATSDispatcher) ListenForMessages(ctx context.Context, id string, messa
 	return nil
 }
 
+func listenAbortErr(ctx, psCtx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := psCtx.Err(); err != nil {
+		return err
+	}
+	return ErrClosed
+}
+
 func (d *NATSDispatcher) makeMessageCallback(ps *peerSubscription) func(data []byte) {
 	return func(data []byte) {
 		if ps.ctx.Err() != nil {
@@ -431,6 +442,10 @@ func (d *NATSDispatcher) makeMessageCallback(ps *peerSubscription) func(data []b
 		var msg proto.EncryptedMessage
 		if err := gproto.Unmarshal(data, &msg); err != nil {
 			log.Debugf("drop malformed NATS signal payload: %v", err)
+			return
+		}
+		if msg.GetRemoteKey() != string(ps.id) {
+			log.Debug("drop NATS signal payload with mismatched destination peer key")
 			return
 		}
 		if ps.enqueue(&msg) {
@@ -479,14 +494,23 @@ func (d *NATSDispatcher) resubscribeAll() {
 		d.mu.RUnlock()
 		return
 	}
+	d.wg.Add(1)
 	peers := make([]*peerSubscription, 0, len(d.peers))
 	for _, ps := range d.peers {
 		peers = append(peers, ps)
 	}
 	d.mu.RUnlock()
+	defer d.wg.Done()
 
 	for _, ps := range peers {
+		if d.ctx.Err() != nil {
+			return
+		}
 		if ps.ctx.Err() != nil {
+			continue
+		}
+		ps.detachAndUnsubscribe()
+		if d.ctx.Err() != nil || ps.ctx.Err() != nil {
 			continue
 		}
 		newSub, err := d.bus.Subscribe(ps.subject, d.makeMessageCallback(ps))
@@ -494,7 +518,7 @@ func (d *NATSDispatcher) resubscribeAll() {
 			log.Warnf("resubscribe signal peer on NATS reconnect: %v", redact.Error(err))
 			continue
 		}
-		if !ps.replaceSub(newSub) {
+		if !ps.setSub(newSub) {
 			_ = newSub.Unsubscribe()
 			continue
 		}
@@ -502,37 +526,37 @@ func (d *NATSDispatcher) resubscribeAll() {
 	}
 }
 
-// Close unsubscribes all active peers, waits for peer delivery loops to exit,
-// removes the reconnect handler, and closes any owned NATS client. Close is idempotent.
+// Close unsubscribes all active peers, waits for peer delivery loops and any
+// in-flight reconnect resubscriptions to exit, removes the reconnect handler,
+// and closes any owned NATS client. Concurrent Close callers all wait until
+// teardown completes and receive the same result.
 func (d *NATSDispatcher) Close() error {
-	d.mu.Lock()
-	if d.closed {
+	d.closeOnce.Do(func() {
+		d.mu.Lock()
+		d.closed = true
+		unreg := d.unregisterReconnect
+		d.unregisterReconnect = nil
+		peers := make([]*peerSubscription, 0, len(d.peers))
+		for _, ps := range d.peers {
+			peers = append(peers, ps)
+		}
+		clear(d.peers)
 		d.mu.Unlock()
-		return nil
-	}
-	d.closed = true
-	unreg := d.unregisterReconnect
-	d.unregisterReconnect = nil
-	peers := make([]*peerSubscription, 0, len(d.peers))
-	for _, ps := range d.peers {
-		peers = append(peers, ps)
-	}
-	clear(d.peers)
-	d.mu.Unlock()
 
-	if unreg != nil {
-		unreg()
-	}
-	d.cancel()
+		if unreg != nil {
+			unreg()
+		}
+		d.cancel()
 
-	for _, ps := range peers {
-		ps.cancel()
-		ps.unsubscribe()
-	}
-	d.wg.Wait()
+		for _, ps := range peers {
+			ps.cancel()
+			ps.unsubscribe()
+		}
+		d.wg.Wait()
 
-	if d.ownedCloser != nil {
-		return d.ownedCloser.Close()
-	}
-	return nil
+		if d.ownedCloser != nil {
+			d.closeErr = d.ownedCloser.Close()
+		}
+	})
+	return d.closeErr
 }
