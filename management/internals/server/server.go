@@ -89,6 +89,7 @@ type BaseServer struct {
 	domainCleanupStop func()
 	notificationsStop func()
 	idpPullStop       func()
+	edrStop           func()
 
 	// grpcExtensions holds additional gRPC services, interceptors, and shutdown
 	// hooks registered by external modules via RegisterGRPCExtension. Populated
@@ -375,6 +376,9 @@ func (s *BaseServer) Stop() error {
 	}
 	if s.idpPullStop != nil {
 		s.idpPullStop()
+	}
+	if s.edrStop != nil {
+		s.edrStop()
 	}
 	_ = s.Store().Close(ctx)
 	_ = s.EventStore().Close(ctx)

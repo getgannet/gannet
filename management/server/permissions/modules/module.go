@@ -23,6 +23,7 @@ const (
 	IdentityProviders Module = "identity_providers"
 	Idp               Module = "idp"
 	Services          Module = "services"
+	Edr               Module = "edr"
 	AgentNetwork      Module = "agent_network"
 
 	// Agent Network submodules. A role may grant one of these directly
@@ -56,6 +57,7 @@ var All = map[Module]struct{}{
 	IdentityProviders: {},
 	Idp:               {},
 	Services:          {},
+	Edr:               {},
 	AgentNetwork:      {},
 
 	AgentNetworkProviders:  {},

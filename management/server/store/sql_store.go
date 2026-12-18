@@ -13,6 +13,7 @@ import (
 
 	nbdns "github.com/netbirdio/netbird/dns"
 	agentNetworkTypes "github.com/netbirdio/netbird/management/internals/modules/agentnetwork/types"
+	"github.com/netbirdio/netbird/management/internals/modules/edr"
 	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
 	"github.com/netbirdio/netbird/management/internals/modules/idppull"
@@ -97,6 +98,7 @@ func NewSqlStore(ctx context.Context, conn *db.Conn, metrics telemetry.AppMetric
 		&scim.Integration{}, &scim.SyncLog{}, &scim.UserMapping{}, &scim.GroupMapping{},
 		&idppull.Integration{}, &idppull.SyncLog{}, &idppull.UserMapping{}, &idppull.GroupMapping{},
 		&notifications.Channel{},
+		&edr.Integration{}, &edr.Device{}, &edr.PeerBypass{},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("auto migratePreAuto: %w", err)
