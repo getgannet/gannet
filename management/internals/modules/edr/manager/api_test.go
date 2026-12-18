@@ -69,6 +69,11 @@ func newAPITestHarness(t *testing.T, vendors VendorRegistry) *apiTestHarness {
 		peerID     = "peer-edr-1"
 	)
 
+	require.NoError(t, sqlStore.GetDB().Create(&types.Account{
+		Id:        accountID,
+		CreatedAt: time.Now().UTC(),
+		Settings:  &types.Settings{},
+	}).Error)
 	require.NoError(t, sqlStore.SaveUsers(ctx, []*types.User{
 		{Id: ownerID, AccountID: accountID, Role: types.UserRoleOwner},
 		{Id: adminID, AccountID: accountID, Role: types.UserRoleAdmin},
@@ -341,4 +346,57 @@ func TestAPI_RBACAndBypassLifecycle(t *testing.T) {
 	// Deleting the integration makes the peer compliant -> bypass returns 400 Bad Request.
 	require.Equal(t, http.StatusOK, h.doRequest(t, http.MethodDelete, "/integrations/edr/intune", h.ownerID, nil).Code)
 	assert.Equal(t, http.StatusBadRequest, h.doRequest(t, http.MethodPost, "/peers/"+h.peerID+"/edr/bypass", h.ownerID, nil).Code)
+}
+
+func TestAPI_RejectsEnablingEDRWhenPeerApprovalIsEnabled(t *testing.T) {
+	h := newAPITestHarness(t, nil)
+	ctx := context.Background()
+
+	// Enable Peer Approval in account settings.
+	require.NoError(t, h.sqlStore.SaveAccountSettings(ctx, h.accountID, &types.Settings{
+		Extra: &types.ExtraSettings{PeerApprovalEnabled: true},
+	}))
+
+	// Creating an enabled EDR integration while Peer Approval is active must be rejected.
+	rr := h.doRequest(t, http.MethodPost, "/integrations/edr/falcon", h.ownerID, map[string]any{
+		"client_id":           "cid",
+		"secret":              "sec",
+		"cloud_id":            "us-1",
+		"groups":              []string{h.groupID},
+		"zta_score_threshold": 50,
+		"enabled":             true,
+	})
+	assert.Equal(t, http.StatusUnprocessableEntity, rr.Code)
+	assert.Contains(t, rr.Body.String(), "peer approval")
+
+	// Creating a disabled EDR integration is allowed, but enabling it via PUT must be rejected.
+	rr = h.doRequest(t, http.MethodPost, "/integrations/edr/falcon", h.ownerID, map[string]any{
+		"client_id":           "cid",
+		"secret":              "sec",
+		"cloud_id":            "us-1",
+		"groups":              []string{h.groupID},
+		"zta_score_threshold": 50,
+		"enabled":             false,
+	})
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	rr = h.doRequest(t, http.MethodPut, "/integrations/edr/falcon", h.ownerID, map[string]any{
+		"cloud_id":            "us-1",
+		"groups":              []string{h.groupID},
+		"zta_score_threshold": 50,
+		"enabled":             true,
+	})
+	assert.Equal(t, http.StatusUnprocessableEntity, rr.Code)
+
+	// Disabling Peer Approval allows enabling the EDR integration.
+	require.NoError(t, h.sqlStore.SaveAccountSettings(ctx, h.accountID, &types.Settings{
+		Extra: &types.ExtraSettings{PeerApprovalEnabled: false},
+	}))
+	rr = h.doRequest(t, http.MethodPut, "/integrations/edr/falcon", h.ownerID, map[string]any{
+		"cloud_id":            "us-1",
+		"groups":              []string{h.groupID},
+		"zta_score_threshold": 50,
+		"enabled":             true,
+	})
+	assert.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 }

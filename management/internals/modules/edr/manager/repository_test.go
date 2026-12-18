@@ -179,3 +179,65 @@ func TestRepository_CRUDDevicesBypassesAndAccountDeletion(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, edr.AccountID("acc-2"), otherGot.AccountID)
 }
+
+func TestRepository_DeleteIntegrationBypassCleanupAndCorruptRowSkip(t *testing.T) {
+	conn, enc := newTestEDRConn(t)
+	repo := NewRepository(conn, enc)
+	ctx := context.Background()
+
+	// Seed active Falcon + disabled Intune + a peer bypass for acc-1.
+	require.NoError(t, repo.CreateIntegration(ctx, &edr.Integration{
+		AccountID:   "acc-1",
+		Vendor:      edr.VendorFalcon,
+		Enabled:     true,
+		Groups:      []edr.GroupID{"grp-1"},
+		CloudID:     "us-1",
+		Credentials: &edr.Credentials{ClientID: "cid", Secret: "sec"},
+	}))
+	require.NoError(t, repo.CreateIntegration(ctx, &edr.Integration{
+		AccountID:   "acc-1",
+		Vendor:      edr.VendorIntune,
+		Enabled:     false,
+		Groups:      []edr.GroupID{"grp-1"},
+		TenantID:    "tid",
+		ClientID:    "cid",
+		Credentials: &edr.Credentials{Secret: "sec"},
+	}))
+	require.NoError(t, repo.CreatePeerBypass(ctx, &edr.PeerBypass{AccountID: "acc-1", PeerID: "peer-1", BypassedBy: "user-1"}))
+
+	// Deleting the disabled Intune integration preserves the active Falcon vendor's peer bypasses.
+	require.NoError(t, repo.DeleteIntegration(ctx, "acc-1", edr.VendorIntune))
+	bypassed, err := repo.IsPeerBypassed(ctx, "acc-1", "peer-1")
+	require.NoError(t, err)
+	assert.True(t, bypassed)
+
+	// Deleting the last enabled integration cleans up account bypasses inside the transaction.
+	require.NoError(t, repo.DeleteIntegration(ctx, "acc-1", edr.VendorFalcon))
+	bypassed, err = repo.IsPeerBypassed(ctx, "acc-1", "peer-1")
+	require.NoError(t, err)
+	assert.False(t, bypassed)
+
+	// ListAllEnabledIntegrations skips an individual corrupt row instead of failing all tenants.
+	require.NoError(t, repo.CreateIntegration(ctx, &edr.Integration{
+		AccountID:   "acc-good",
+		Vendor:      edr.VendorHuntress,
+		Enabled:     true,
+		Groups:      []edr.GroupID{"grp-1"},
+		Credentials: &edr.Credentials{APIKey: "hk", APISecret: "hs"},
+	}))
+	require.NoError(t, repo.CreateIntegration(ctx, &edr.Integration{
+		AccountID:   "acc-corrupt",
+		Vendor:      edr.VendorHuntress,
+		Enabled:     true,
+		Groups:      []edr.GroupID{"grp-1"},
+		Credentials: &edr.Credentials{APIKey: "hk2", APISecret: "hs2"},
+	}))
+	require.NoError(t, conn.DB(nil).Model(&edr.Integration{}).
+		Where("account_id = ?", "acc-corrupt").
+		Update("credentials", "not-valid-ciphertext").Error)
+
+	enabled, err := repo.ListAllEnabledIntegrations(ctx)
+	require.NoError(t, err)
+	require.Len(t, enabled, 1)
+	assert.Equal(t, edr.AccountID("acc-good"), enabled[0].AccountID)
+}

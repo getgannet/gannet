@@ -154,3 +154,152 @@ func TestSyncScheduler_TriggersPeriodicSyncAndStopsCleanly(t *testing.T) {
 	h.mgr.Stop()
 	h.mgr.Stop()
 }
+
+type hookVendorClient struct {
+	fetchFn func(ctx context.Context, integ *edr.Integration) ([]*edr.Device, error)
+}
+
+func (c *hookVendorClient) FetchDevices(ctx context.Context, integ *edr.Integration) ([]*edr.Device, error) {
+	return c.fetchFn(ctx, integ)
+}
+
+func TestManager_SyncNowAbortsIfDeletedDisabledOrEndpointChangedMidSync(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	dev := &edr.Device{
+		DeviceID:     "d-1",
+		SerialNumber: "SN-TEST-001",
+		Compliant:    true,
+		ZtaScore:     -1,
+		LastSeen:     &now,
+		SyncedAt:     now,
+	}
+
+	t.Run("deleted mid-sync does not write orphaned devices", func(t *testing.T) {
+		var h *apiTestHarness
+		client := &hookVendorClient{
+			fetchFn: func(ctx context.Context, _ *edr.Integration) ([]*edr.Device, error) {
+				require.NoError(t, h.mgr.DeleteIntegration(ctx, h.accountID, h.ownerID, edr.VendorIntune))
+				return []*edr.Device{dev}, nil
+			},
+		}
+		h = newAPITestHarness(t, VendorRegistry{edr.VendorIntune: client})
+		_, _, err := h.mgr.CreateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+			Vendor:             edr.VendorIntune,
+			Enabled:            true,
+			Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+			ClientID:           "cid",
+			TenantID:           "tid",
+			LastSyncedInterval: 24,
+			Credentials:        &edr.Credentials{Secret: "sec"},
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, h.mgr.SyncNow(ctx, edr.AccountID(h.accountID), edr.VendorIntune))
+		devices, err := h.repo.ListDevices(ctx, edr.AccountID(h.accountID), edr.VendorIntune)
+		require.NoError(t, err)
+		assert.Empty(t, devices, "mid-sync delete must not leave orphaned devices behind")
+	})
+
+	t.Run("disabled mid-sync skips writing devices", func(t *testing.T) {
+		var h *apiTestHarness
+		client := &hookVendorClient{
+			fetchFn: func(ctx context.Context, _ *edr.Integration) ([]*edr.Device, error) {
+				_, _, err := h.mgr.UpdateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+					Vendor:             edr.VendorIntune,
+					Enabled:            false,
+					Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+					ClientID:           "cid",
+					TenantID:           "tid",
+					LastSyncedInterval: 24,
+				})
+				require.NoError(t, err)
+				return []*edr.Device{dev}, nil
+			},
+		}
+		h = newAPITestHarness(t, VendorRegistry{edr.VendorIntune: client})
+		_, _, err := h.mgr.CreateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+			Vendor:             edr.VendorIntune,
+			Enabled:            true,
+			Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+			ClientID:           "cid",
+			TenantID:           "tid",
+			LastSyncedInterval: 24,
+			Credentials:        &edr.Credentials{Secret: "sec"},
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, h.mgr.SyncNow(ctx, edr.AccountID(h.accountID), edr.VendorIntune))
+		devices, err := h.repo.ListDevices(ctx, edr.AccountID(h.accountID), edr.VendorIntune)
+		require.NoError(t, err)
+		assert.Empty(t, devices)
+	})
+
+	t.Run("endpoint changed mid-sync discards stale fetch", func(t *testing.T) {
+		var h *apiTestHarness
+		client := &hookVendorClient{
+			fetchFn: func(ctx context.Context, _ *edr.Integration) ([]*edr.Device, error) {
+				_, _, err := h.mgr.UpdateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+					Vendor:             edr.VendorFleetDM,
+					Enabled:            true,
+					Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+					APIURL:             "https://fleet-b.example.com",
+					LastSyncedInterval: 24,
+					Credentials:        &edr.Credentials{APIToken: "tok-b"},
+				})
+				require.NoError(t, err)
+				return []*edr.Device{dev}, nil
+			},
+		}
+		h = newAPITestHarness(t, VendorRegistry{edr.VendorFleetDM: client})
+		_, _, err := h.mgr.CreateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+			Vendor:             edr.VendorFleetDM,
+			Enabled:            true,
+			Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+			APIURL:             "https://fleet-a.example.com",
+			LastSyncedInterval: 24,
+			Credentials:        &edr.Credentials{APIToken: "tok-a"},
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, h.mgr.SyncNow(ctx, edr.AccountID(h.accountID), edr.VendorFleetDM))
+		devices, err := h.repo.ListDevices(ctx, edr.AccountID(h.accountID), edr.VendorFleetDM)
+		require.NoError(t, err)
+		assert.Empty(t, devices)
+	})
+}
+
+func TestSyncScheduler_ConcurrentStopWaitsForInFlightSync(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var finished atomic.Bool
+
+	sched := NewSyncScheduler(nil, func(_ context.Context, _ edr.AccountID, _ edr.Vendor) error {
+		close(started)
+		<-release
+		finished.Store(true)
+		return nil
+	}, time.Hour, 1)
+
+	sched.TriggerSync("acc-1", edr.VendorFalcon)
+	<-started
+
+	var stopWG sync.WaitGroup
+	stopDone := make(chan struct{}, 2)
+	for i := 0; i < 2; i++ {
+		stopWG.Add(1)
+		go func() {
+			defer stopWG.Done()
+			sched.Stop()
+			assert.True(t, finished.Load(), "Stop must not return before in-flight sync finishes")
+			stopDone <- struct{}{}
+		}()
+	}
+
+	// Give both Stop callers a moment to enter stopOnce.Do, then release the sync.
+	time.Sleep(30 * time.Millisecond)
+	assert.Empty(t, stopDone, "neither Stop caller may return before sync completes")
+	close(release)
+	stopWG.Wait()
+	assert.Len(t, stopDone, 2)
+}

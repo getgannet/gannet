@@ -23,12 +23,14 @@ const (
 type FalconClient struct {
 	httpClient  *http.Client
 	baseURLHook func(cloudID string) (string, bool)
+	maxPages    int
 }
 
 // NewFalconClient creates a CrowdStrike Falcon API client.
 func NewFalconClient(httpClient *http.Client) *FalconClient {
 	return &FalconClient{
 		httpClient: ensureNoRedirectClient(httpClient),
+		maxPages:   maxVendorPaginationPages,
 	}
 }
 
@@ -154,9 +156,13 @@ func (c *FalconClient) fetchAccessToken(ctx context.Context, baseURL, clientID, 
 }
 
 func (c *FalconClient) listDeviceIDs(ctx context.Context, baseURL, token string) ([]string, error) {
+	maxPages := c.maxPages
+	if maxPages <= 0 {
+		maxPages = maxVendorPaginationPages
+	}
 	var allIDs []string
 	offset := ""
-	for page := 0; page < maxVendorPaginationPages; page++ {
+	for page := 0; page < maxPages; page++ {
 		q := url.Values{"limit": {fmt.Sprintf("%d", falconScrollLimit)}}
 		if offset != "" {
 			q.Set("offset", offset)
@@ -197,11 +203,11 @@ func (c *FalconClient) listDeviceIDs(ctx context.Context, baseURL, token string)
 		allIDs = append(allIDs, pageResp.Resources...)
 		nextOffset := pageResp.Meta.Pagination.Offset
 		if nextOffset == "" || len(pageResp.Resources) == 0 || (pageResp.Meta.Pagination.Total > 0 && len(allIDs) >= pageResp.Meta.Pagination.Total) {
-			break
+			return allIDs, nil
 		}
 		offset = nextOffset
 	}
-	return allIDs, nil
+	return nil, fmt.Errorf("falcon list devices: pagination exceeded %d pages limit", maxPages)
 }
 
 type falconHost struct {

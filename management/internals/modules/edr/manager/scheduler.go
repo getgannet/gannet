@@ -40,6 +40,7 @@ type SyncScheduler struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
+	stopOnce sync.Once
 }
 
 // NewSyncScheduler creates and starts a background SyncScheduler.
@@ -200,26 +201,24 @@ func (s *SyncScheduler) runSync(parentCtx context.Context, key syncKey) {
 }
 
 // Stop cancels the scheduler loop and waits for all in-flight syncs to finish.
-// It is idempotent and safe to call multiple times.
+// It is idempotent and concurrent callers block until shutdown completes.
 func (s *SyncScheduler) Stop() {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
-	if s.stopped {
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.stopped = true
+		cancel := s.cancel
 		s.mu.Unlock()
-		return
-	}
-	s.stopped = true
-	cancel := s.cancel
-	s.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
-	s.wg.Wait()
+		if cancel != nil {
+			cancel()
+		}
+		s.wg.Wait()
 
-	s.mu.Lock()
-	clear(s.inFlight)
-	s.mu.Unlock()
+		s.mu.Lock()
+		clear(s.inFlight)
+		s.mu.Unlock()
+	})
 }

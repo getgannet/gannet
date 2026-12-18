@@ -372,3 +372,171 @@ func TestVendorClients_RefuseRedirectsAndSanitizeURLErrors(t *testing.T) {
 	assert.NotContains(t, sanitized.Error(), "TOP_SECRET_123")
 	assert.NotContains(t, sanitized.Error(), "secret-host.internal")
 }
+
+func TestSafeVendorDialContext_BlocksLoopbackPrivateAndLinkLocal(t *testing.T) {
+	ctx := context.Background()
+
+	strictDial := safeVendorDialContext(time.Second, false)
+	for _, addr := range []string{
+		"localhost:443",
+		"127.0.0.1:443",
+		"[::1]:443",
+		"169.254.169.254:443",
+		"10.0.0.1:443",
+		"192.168.1.1:443",
+		"100.64.0.1:443",
+		"[::ffff:127.0.0.1]:443",
+		"[::ffff:10.0.0.1]:443",
+	} {
+		conn, err := strictDial(ctx, "tcp", addr)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		require.ErrorIs(t, err, errDisallowedVendorIP, "addr=%q must be blocked", addr)
+	}
+
+	// With allowPrivate=true, loopback and link-local remain unconditionally blocked.
+	privateDial := safeVendorDialContext(time.Second, true)
+	for _, addr := range []string{"localhost:443", "127.0.0.1:443", "[::1]:443", "169.254.169.254:443"} {
+		conn, err := privateDial(ctx, "tcp", addr)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		require.ErrorIs(t, err, errDisallowedVendorIP, "addr=%q must remain blocked even with allowPrivate", addr)
+	}
+}
+
+func TestVendorClients_PaginationLimitErrorsInsteadOfTruncating(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("falcon pagination limit", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/oauth2/token" {
+				_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "tok"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resources": []string{"dev-1"},
+				"meta":      map[string]any{"pagination": map[string]any{"offset": "still-more", "total": 999}},
+			})
+		}))
+		defer srv.Close()
+
+		c := NewFalconClient(srv.Client())
+		c.maxPages = 2
+		c.baseURLHook = func(string) (string, bool) { return srv.URL, true }
+		_, err := c.FetchDevices(ctx, &edr.Integration{
+			AccountID:   "acc-1",
+			Vendor:      edr.VendorFalcon,
+			CloudID:     "us-1",
+			Credentials: &edr.Credentials{ClientID: "cid", Secret: "sec"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pagination exceeded 2 pages limit")
+	})
+
+	t.Run("intune pagination limit and path tightening", func(t *testing.T) {
+		var baseURL string
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/tenant-1/oauth2/v2.0/token" {
+				_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "tok"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value":           []map[string]any{},
+				"@odata.nextLink": baseURL + "/v1.0/deviceManagement/managedDevices?skiptoken=more",
+			})
+		}))
+		defer srv.Close()
+		baseURL = srv.URL
+
+		c := NewIntuneClient(srv.Client())
+		c.authBaseURL = srv.URL
+		c.graphBaseURL = srv.URL
+		c.maxPages = 2
+		_, err := c.FetchDevices(ctx, &edr.Integration{
+			AccountID:   "acc-1",
+			Vendor:      edr.VendorIntune,
+			TenantID:    "tenant-1",
+			ClientID:    "cid",
+			Credentials: &edr.Credentials{Secret: "sec"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pagination exceeded 2 pages limit")
+
+		expected, err := url.Parse("https://graph.microsoft.com")
+		require.NoError(t, err)
+		assert.Error(t, validateSameOriginURL("https://graph.microsoft.com/v1.0/users", expected))
+		assert.Error(t, validateSameOriginURL("https://graph.microsoft.com/v1.0/deviceManagement/managedDevices/../../users", expected))
+		assert.Error(t, validateSameOriginURL("https://graph.microsoft.com/v1.0/deviceManagement/managedDevices\r\nX: 1", expected))
+		assert.NoError(t, validateSameOriginURL("https://graph.microsoft.com/beta/deviceManagement/managedDevices?$skiptoken=abc", expected))
+	})
+
+	t.Run("sentinelone pagination limit", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data":       []map[string]any{{"id": "a-1", "lastActiveDate": time.Now().UTC().Format(time.RFC3339)}},
+				"pagination": map[string]string{"nextCursor": "always-more"},
+			})
+		}))
+		defer srv.Close()
+
+		c := NewSentinelOneClient(srv.Client())
+		c.allowCustomURL = true
+		c.maxPages = 2
+		_, err := c.FetchDevices(ctx, &edr.Integration{
+			AccountID:   "acc-1",
+			Vendor:      edr.VendorSentinelOne,
+			APIURL:      srv.URL,
+			Credentials: &edr.Credentials{APIToken: "tok"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pagination exceeded 2 pages limit")
+	})
+
+	t.Run("huntress pagination limit", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"agents":     []map[string]any{{"id": 1, "last_callback_at": time.Now().UTC().Format(time.RFC3339)}},
+				"pagination": map[string]string{"next_page_token": "always-more"},
+			})
+		}))
+		defer srv.Close()
+
+		c := NewHuntressClient(srv.Client())
+		c.baseURL = srv.URL
+		c.maxPages = 2
+		_, err := c.FetchDevices(ctx, &edr.Integration{
+			AccountID:   "acc-1",
+			Vendor:      edr.VendorHuntress,
+			Credentials: &edr.Credentials{APIKey: "hk", APISecret: "hs"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pagination exceeded 2 pages limit")
+	})
+
+	t.Run("fleetdm pagination limit", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hosts": []map[string]any{
+					{"id": 1, "seen_time": time.Now().UTC().Format(time.RFC3339)},
+					{"id": 2, "seen_time": time.Now().UTC().Format(time.RFC3339)},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c := NewFleetDMClient(srv.Client())
+		c.allowCustomURL = true
+		c.maxPages = 2
+		c.perPage = 2
+		_, err := c.FetchDevices(ctx, &edr.Integration{
+			AccountID:   "acc-1",
+			Vendor:      edr.VendorFleetDM,
+			APIURL:      srv.URL,
+			Credentials: &edr.Credentials{APIToken: "tok"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pagination exceeded 2 pages limit")
+	})
+}

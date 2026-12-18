@@ -75,6 +75,11 @@ func (r *sqlRepository) GetActiveIntegration(ctx context.Context, accountID edr.
 }
 
 func (r *sqlRepository) ListAllEnabledIntegrations(ctx context.Context) ([]*edr.Integration, error) {
+	if r.fieldEncrypt == nil {
+		log.WithContext(ctx).Errorf("load enabled EDR integrations: field encryption is required to load EDR credentials")
+		return nil, status.Errorf(status.Internal, "failed to load EDR integrations")
+	}
+
 	var rows []*edr.Integration
 	if err := r.db.WithContext(ctx).
 		Where("enabled = ?", true).
@@ -87,8 +92,8 @@ func (r *sqlRepository) ListAllEnabledIntegrations(ctx context.Context) ([]*edr.
 	result := make([]*edr.Integration, 0, len(rows))
 	for _, row := range rows {
 		if err := r.hydrateIntegration(row); err != nil {
-			log.WithContext(ctx).WithFields(log.Fields{"account_id": row.AccountID, "vendor": row.Vendor}).Errorf("load enabled EDR integration: %v", err)
-			return nil, status.Errorf(status.Internal, "failed to load EDR integration")
+			log.WithContext(ctx).WithFields(log.Fields{"account_id": row.AccountID, "vendor": row.Vendor}).Errorf("skip corrupt EDR integration row: %v", err)
+			continue
 		}
 		result = append(result, row)
 	}
@@ -171,6 +176,15 @@ func (r *sqlRepository) DeleteIntegration(ctx context.Context, accountID edr.Acc
 		}
 		if err := tx.Where("account_id = ? AND vendor = ?", accountID, vendor).Delete(&edr.Device{}).Error; err != nil {
 			return err
+		}
+		var remainingEnabled int64
+		if err := tx.Model(&edr.Integration{}).Where("account_id = ? AND enabled = ?", accountID, true).Count(&remainingEnabled).Error; err != nil {
+			return err
+		}
+		if remainingEnabled == 0 {
+			if err := tx.Where("account_id = ?", accountID).Delete(&edr.PeerBypass{}).Error; err != nil {
+				return err
+			}
 		}
 		return nil
 	})

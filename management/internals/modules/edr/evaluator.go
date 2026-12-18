@@ -62,7 +62,6 @@ type PeerIdentity struct {
 	HardwareUUID string
 	CreatedAt    time.Time
 	Embedded     bool
-	Temporary    bool
 }
 
 // EvaluationResult describes the outcome of evaluating a peer against an EDR integration.
@@ -143,9 +142,15 @@ func (g *GraceTracker) AllowStaleGrace(accountID AccountID, peerID PeerID, grace
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	st := g.getOrCreateLocked(accountID, peerID)
-	if !st.everCompliant && !allowNewPeers {
+	var st *peerGraceState
+	if accountStates, ok := g.states[accountID]; ok {
+		st = accountStates[peerID]
+	}
+	if (st == nil || !st.everCompliant) && !allowNewPeers {
 		return false
+	}
+	if st == nil {
+		st = g.getOrCreateLocked(accountID, peerID)
 	}
 	if st.graceStartedAt == nil {
 		started := now
@@ -201,6 +206,16 @@ func (g *GraceTracker) DeleteAccount(accountID AccountID) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.states, accountID)
+}
+
+// Clear removes all tracked grace state across all accounts.
+func (g *GraceTracker) Clear() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	clear(g.states)
 }
 
 // DeviceIndex provides O(1) lookup of synced EDR devices by hardware UUID or serial number.
@@ -287,7 +302,7 @@ func EvaluatePeer(
 	if integration == nil || !integration.Enabled {
 		return EvaluationResult{Compliant: true}
 	}
-	if peer.Embedded || peer.Temporary {
+	if peer.Embedded {
 		return EvaluationResult{Compliant: true}
 	}
 	if !PeerInTargetGroups(integration, peerGroups) {
@@ -395,16 +410,17 @@ func EvaluateDeviceCompliance(integration *Integration, dev *Device, now time.Ti
 		return false, false, fmt.Sprintf("Unsupported EDR vendor %q", integration.Vendor)
 	}
 
-	// Check device check-in freshness window.
+	// Check device check-in freshness window. Fail closed when LastSeen is missing or zero.
 	intervalHours := integration.LastSyncedInterval
 	if intervalHours <= 0 {
 		intervalHours = DefaultLastSyncedIntervalHours
 	}
-	if dev.LastSeen != nil && !dev.LastSeen.IsZero() {
-		maxAge := time.Duration(intervalHours) * time.Hour
-		if now.Sub(*dev.LastSeen) > maxAge {
-			return false, true, fmt.Sprintf("%s: device last check-in exceeded %dh sync window", vendorName, intervalHours)
-		}
+	if dev.LastSeen == nil || dev.LastSeen.IsZero() {
+		return false, true, fmt.Sprintf("%s: device check-in timestamp is unavailable", vendorName)
+	}
+	maxAge := time.Duration(intervalHours) * time.Hour
+	if now.Sub(*dev.LastSeen) > maxAge {
+		return false, true, fmt.Sprintf("%s: device last check-in exceeded %dh sync window", vendorName, intervalHours)
 	}
 
 	return true, false, ""

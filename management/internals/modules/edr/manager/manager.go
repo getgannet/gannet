@@ -124,6 +124,7 @@ func (m *Impl) Stop() {
 	if m.scheduler != nil {
 		m.scheduler.Stop()
 	}
+	m.grace.Clear()
 	m.mu.Lock()
 	clear(m.lastNonCompliant)
 	m.mu.Unlock()
@@ -171,6 +172,9 @@ func (m *Impl) CreateIntegration(ctx context.Context, accountID, userID string, 
 		return nil, nil, err
 	}
 	if integ.Enabled {
+		if err := m.ensurePeerApprovalDisabled(ctx, accountID); err != nil {
+			return nil, nil, err
+		}
 		if err := m.ensureNoOtherActiveVendor(ctx, edr.AccountID(accountID), integ.Vendor); err != nil {
 			return nil, nil, err
 		}
@@ -236,6 +240,9 @@ func (m *Impl) UpdateIntegration(ctx context.Context, accountID, userID string, 
 		return nil, nil, err
 	}
 	if integ.Enabled {
+		if err := m.ensurePeerApprovalDisabled(ctx, accountID); err != nil {
+			return nil, nil, err
+		}
 		if err := m.ensureNoOtherActiveVendor(ctx, edr.AccountID(accountID), integ.Vendor); err != nil {
 			return nil, nil, err
 		}
@@ -278,10 +285,15 @@ func (m *Impl) DeleteIntegration(ctx context.Context, accountID, userID string, 
 		return err
 	}
 
-	m.grace.DeleteAccount(edr.AccountID(accountID))
-	m.clearAccountComplianceCache(edr.AccountID(accountID))
+	hasActive, activeErr := m.HasActiveIntegration(ctx, accountID)
+	if existing.Enabled || (activeErr == nil && !hasActive) {
+		m.grace.DeleteAccount(edr.AccountID(accountID))
+		m.clearAccountComplianceCache(edr.AccountID(accountID))
+	}
 	m.storeEvent(ctx, userID, fmt.Sprintf("%s:%s", accountID, vendor), accountID, activity.IntegrationDeleted, existing.EventMeta())
-	m.notifyAccountPeersChanged(ctx, accountID)
+	if existing.Enabled {
+		m.notifyAccountPeersChanged(ctx, accountID)
+	}
 	return nil
 }
 
@@ -395,6 +407,19 @@ func (m *Impl) SyncNow(ctx context.Context, accountID edr.AccountID, vendor edr.
 		return fmt.Errorf("fetch %s devices: %w", vendor, err)
 	}
 
+	// Re-check persisted state after the network fetch so a mid-sync delete, disable,
+	// or endpoint/tenant change never writes stale devices or reconciles outdated rules.
+	current, err := m.repo.GetIntegration(ctx, accountID, vendor)
+	if err != nil {
+		if sErr, ok := status.FromError(err); ok && sErr.Type() == status.NotFound {
+			return nil
+		}
+		return err
+	}
+	if !current.Enabled || integrationEndpointChanged(integ, current) {
+		return nil
+	}
+
 	if err := m.repo.ReplaceVendorDevices(ctx, accountID, vendor, devices); err != nil {
 		return fmt.Errorf("store %s devices: %w", vendor, err)
 	}
@@ -403,7 +428,7 @@ func (m *Impl) SyncNow(ctx context.Context, accountID edr.AccountID, vendor edr.
 		return err
 	}
 
-	m.reconcileAccountAfterSync(ctx, integ, devices)
+	m.reconcileAccountAfterSync(ctx, current, devices)
 	return nil
 }
 
@@ -707,6 +732,30 @@ func (m *Impl) validateGroupsExist(ctx context.Context, accountID string, groupI
 		}
 	}
 	return nil
+}
+
+func (m *Impl) ensurePeerApprovalDisabled(ctx context.Context, accountID string) error {
+	if m.store == nil {
+		return nil
+	}
+	settings, err := m.store.GetAccountSettings(ctx, store.LockingStrengthNone, accountID)
+	if err != nil {
+		return status.Errorf(status.Internal, "failed to check account settings")
+	}
+	if settings != nil && settings.Extra != nil && settings.Extra.PeerApprovalEnabled {
+		return status.Errorf(status.InvalidArgument, "cannot enable EDR integration while peer approval is enabled; disable peer approval first")
+	}
+	return nil
+}
+
+func integrationEndpointChanged(before, after *edr.Integration) bool {
+	if before == nil || after == nil {
+		return true
+	}
+	return before.APIURL != after.APIURL ||
+		before.CloudID != after.CloudID ||
+		before.TenantID != after.TenantID ||
+		before.ClientID != after.ClientID
 }
 
 func (m *Impl) ensureNoOtherActiveVendor(ctx context.Context, accountID edr.AccountID, vendor edr.Vendor) error {

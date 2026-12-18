@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -19,6 +21,9 @@ const (
 	maxVendorResponseBytes   = 16 << 20 // 16 MiB
 	maxVendorPaginationPages = 100
 )
+
+// errDisallowedVendorIP indicates the resolved destination IP is blocked by outbound SSRF policy.
+var errDisallowedVendorIP = errors.New("vendor destination IP address is not allowed")
 
 // VendorClient fetches device compliance records from an external EDR/MDM vendor API.
 type VendorClient interface {
@@ -43,10 +48,15 @@ func NewDefaultVendorRegistry(httpClient *http.Client) VendorRegistry {
 }
 
 func newSecureHTTPClient(timeout time.Duration) *http.Client {
+	return newSecureHTTPClientWithPolicy(timeout, edr.AllowPrivateURLsFromEnv())
+}
+
+func newSecureHTTPClientWithPolicy(timeout time.Duration, allowPrivate bool) *http.Client {
 	if timeout <= 0 {
 		timeout = defaultVendorHTTPTimeout
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = safeVendorDialContext(timeout, allowPrivate)
 	transport.TLSClientConfig = &tls.Config{
 		MinVersion: tls.VersionTLS12,
 	}
@@ -57,6 +67,65 @@ func newSecureHTTPClient(timeout time.Duration) *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// safeVendorDialContext resolves host once, verifies every resolved IP against the SSRF policy,
+// and dials the verified IP directly so DNS rebinding cannot redirect to an internal address.
+func safeVendorDialContext(timeout time.Duration, allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: timeout}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("split vendor host and port: %w", err)
+		}
+		if edr.IsLocalhostHost(host) {
+			return nil, errDisallowedVendorIP
+		}
+
+		addrs, err := resolveVendorIPs(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, ip := range addrs {
+			if edr.IsDisallowedIP(ip, allowPrivate) {
+				return nil, errDisallowedVendorIP
+			}
+		}
+
+		var lastErr error
+		for _, ip := range addrs {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("no resolved IP addresses for vendor host")
+	}
+}
+
+func resolveVendorIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	if literal, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{literal.Unmap()}, nil
+	}
+
+	resolved, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve vendor host: %w", err)
+	}
+	if len(resolved) == 0 {
+		return nil, errors.New("vendor host resolved to no IP addresses")
+	}
+
+	normalized := make([]netip.Addr, 0, len(resolved))
+	for _, ip := range resolved {
+		normalized = append(normalized, ip.Unmap())
+	}
+	return normalized, nil
 }
 
 // ensureNoRedirectClient wraps or clones client so redirects are always refused

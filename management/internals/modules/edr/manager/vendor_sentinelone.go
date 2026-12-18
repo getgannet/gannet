@@ -19,12 +19,14 @@ const sentinelOnePageLimit = 100
 type SentinelOneClient struct {
 	httpClient     *http.Client
 	allowCustomURL bool
+	maxPages       int
 }
 
 // NewSentinelOneClient creates a SentinelOne API client.
 func NewSentinelOneClient(httpClient *http.Client) *SentinelOneClient {
 	return &SentinelOneClient{
 		httpClient: ensureNoRedirectClient(httpClient),
+		maxPages:   maxVendorPaginationPages,
 	}
 }
 
@@ -45,11 +47,15 @@ func (c *SentinelOneClient) FetchDevices(ctx context.Context, integration *edr.I
 		return nil, errors.New("sentinelone api_url is required")
 	}
 
+	maxPages := c.maxPages
+	if maxPages <= 0 {
+		maxPages = maxVendorPaginationPages
+	}
 	now := time.Now().UTC()
 	var devices []*edr.Device
 	cursor := ""
 
-	for page := 0; page < maxVendorPaginationPages; page++ {
+	for page := 0; page < maxPages; page++ {
 		q := url.Values{"limit": {fmt.Sprintf("%d", sentinelOnePageLimit)}}
 		if cursor != "" {
 			q.Set("cursor", cursor)
@@ -134,10 +140,10 @@ func (c *SentinelOneClient) FetchDevices(ctx context.Context, integration *edr.I
 		}
 
 		if pageResp.Pagination.NextCursor == "" || len(pageResp.Data) == 0 {
-			break
+			return devices, nil
 		}
 		cursor = pageResp.Pagination.NextCursor
 	}
 
-	return devices, nil
+	return nil, fmt.Errorf("sentinelone list agents: pagination exceeded %d pages limit", maxPages)
 }

@@ -24,6 +24,7 @@ type IntuneClient struct {
 	httpClient   *http.Client
 	authBaseURL  string
 	graphBaseURL string
+	maxPages     int
 }
 
 // NewIntuneClient creates a Microsoft Intune Graph API client.
@@ -32,6 +33,7 @@ func NewIntuneClient(httpClient *http.Client) *IntuneClient {
 		httpClient:   ensureNoRedirectClient(httpClient),
 		authBaseURL:  defaultIntuneAuthBaseURL,
 		graphBaseURL: defaultIntuneGraphBaseURL,
+		maxPages:     maxVendorPaginationPages,
 	}
 }
 
@@ -54,11 +56,15 @@ func (c *IntuneClient) FetchDevices(ctx context.Context, integration *edr.Integr
 		return nil, fmt.Errorf("parse graph base URL: %w", err)
 	}
 
+	maxPages := c.maxPages
+	if maxPages <= 0 {
+		maxPages = maxVendorPaginationPages
+	}
 	nextURL := strings.TrimRight(c.graphBaseURL, "/") + "/v1.0/deviceManagement/managedDevices?$select=id,deviceName,serialNumber,complianceState,lastSyncDateTime,azureADDeviceId"
 	now := time.Now().UTC()
 	var devices []*edr.Device
 
-	for page := 0; page < maxVendorPaginationPages && nextURL != ""; page++ {
+	for page := 0; page < maxPages && nextURL != ""; page++ {
 		if err := validateSameOriginURL(nextURL, expectedGraphURL); err != nil {
 			return nil, fmt.Errorf("intune pagination link rejected: %w", err)
 		}
@@ -124,6 +130,9 @@ func (c *IntuneClient) FetchDevices(ctx context.Context, integration *edr.Integr
 
 		nextURL = strings.TrimSpace(pageResp.NextLink)
 	}
+	if nextURL != "" {
+		return nil, fmt.Errorf("intune managed devices: pagination exceeded %d pages limit", maxPages)
+	}
 
 	return devices, nil
 }
@@ -170,6 +179,9 @@ func (c *IntuneClient) fetchAccessToken(ctx context.Context, tenantID, clientID,
 }
 
 func validateSameOriginURL(rawURL string, expected *url.URL) error {
+	if edr.ContainsControlChars(rawURL) {
+		return errors.New("pagination URL contains invalid control characters")
+	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return errors.New("malformed pagination URL")
@@ -179,6 +191,20 @@ func validateSameOriginURL(rawURL string, expected *url.URL) error {
 	}
 	if parsed.User != nil {
 		return errors.New("pagination URL must not contain userinfo")
+	}
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "." || seg == ".." {
+			return errors.New("pagination URL path must not contain dot segments")
+		}
+	}
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		if seg == "." || seg == ".." {
+			return errors.New("pagination URL path must not contain dot segments")
+		}
+	}
+	if !strings.HasPrefix(parsed.Path, "/v1.0/deviceManagement/managedDevices") &&
+		!strings.HasPrefix(parsed.Path, "/beta/deviceManagement/managedDevices") {
+		return errors.New("pagination URL path does not target managedDevices")
 	}
 	return nil
 }

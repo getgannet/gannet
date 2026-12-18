@@ -5,16 +5,71 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"unicode"
+
+	log "github.com/sirupsen/logrus"
 )
 
-var falconCloudBaseURLs = map[string]string{
-	"us-1":     "https://api.crowdstrike.com",
-	"us-2":     "https://api.us-2.crowdstrike.com",
-	"eu-1":     "https://api.eu-1.crowdstrike.com",
-	"us-gov-1": "https://api.laggar.gcw.crowdstrike.com",
-	"us-gov-2": "https://api.us-gov-2.crowdstrike.mil",
+// EnvAllowPrivateURLs allows FleetDM integrations to target private RFC1918/ULA/CGNAT addresses.
+const EnvAllowPrivateURLs = "NB_EDR_ALLOW_PRIVATE_URLS"
+
+var (
+	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+	falconCloudBaseURLs = map[string]string{
+		"us-1":     "https://api.crowdstrike.com",
+		"us-2":     "https://api.us-2.crowdstrike.com",
+		"eu-1":     "https://api.eu-1.crowdstrike.com",
+		"us-gov-1": "https://api.laggar.gcw.crowdstrike.com",
+		"us-gov-2": "https://api.us-gov-2.crowdstrike.mil",
+	}
+)
+
+// AllowPrivateURLsFromEnv reports whether NB_EDR_ALLOW_PRIVATE_URLS enables private
+// RFC1918/ULA/CGNAT destinations for self-hosted EDR servers.
+func AllowPrivateURLsFromEnv() bool {
+	val := os.Getenv(EnvAllowPrivateURLs)
+	if val == "" {
+		return false
+	}
+	allowed, err := strconv.ParseBool(val)
+	if err != nil {
+		log.Warnf("failed to parse %s: %v", EnvAllowPrivateURLs, err)
+		return false
+	}
+	return allowed
+}
+
+// IsLocalhostHost reports whether host refers to localhost or a *.localhost name.
+func IsLocalhostHost(host string) bool {
+	normalized := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return normalized == "localhost" || strings.HasSuffix(normalized, ".localhost")
+}
+
+// IsDisallowedIP reports whether ip is blocked by the EDR outbound SSRF policy.
+// Invalid, loopback, unspecified, link-local, interface-local, and multicast addresses
+// are unconditionally denied. Private RFC1918/ULA and CGNAT (100.64.0.0/10) addresses
+// are denied unless allowPrivate is true.
+func IsDisallowedIP(ip netip.Addr, allowPrivate bool) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return true
+	}
+	if ip.IsLoopback() ||
+		ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() ||
+		ip.IsMulticast() {
+		return true
+	}
+	if !allowPrivate && (ip.IsPrivate() || cgnatPrefix.Contains(ip)) {
+		return true
+	}
+	return false
 }
 
 // FalconBaseURL returns the official CrowdStrike API base URL for cloudID.
@@ -70,17 +125,27 @@ func ValidateSentinelOneURL(rawURL string) (string, error) {
 	return normalizedBaseURL(u), nil
 }
 
-// ValidateFleetDMURL validates and normalizes a FleetDM server URL.
+// ValidateFleetDMURL validates and normalizes a FleetDM server URL using the
+// environment SSRF policy (NB_EDR_ALLOW_PRIVATE_URLS).
 func ValidateFleetDMURL(rawURL string) (string, error) {
+	return ValidateFleetDMURLWithOptions(rawURL, AllowPrivateURLsFromEnv())
+}
+
+// ValidateFleetDMURLWithOptions validates and normalizes a FleetDM server URL,
+// rejecting localhost, loopback, unspecified, link-local, and multicast targets,
+// and rejecting private/CGNAT literals unless allowPrivate is true.
+func ValidateFleetDMURLWithOptions(rawURL string, allowPrivate bool) (string, error) {
 	u, err := parseStrictHTTPSURL(rawURL, "FleetDM server URL")
 	if err != nil {
 		return "", err
 	}
 	host := strings.ToLower(u.Hostname())
+	if IsLocalhostHost(host) {
+		return "", errors.New("FleetDM server URL cannot target localhost")
+	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		addr = addr.Unmap()
-		if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
-			return "", errors.New("FleetDM server URL cannot target link-local, multicast, or unspecified addresses")
+		if IsDisallowedIP(addr, allowPrivate) {
+			return "", errors.New("FleetDM server URL destination IP address is not allowed")
 		}
 	}
 	return normalizedBaseURL(u), nil

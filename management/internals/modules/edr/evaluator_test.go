@@ -45,7 +45,7 @@ func TestEvaluatePeer_VendorComplianceAndExemptions(t *testing.T) {
 		assert.True(t, res.Compliant)
 	})
 
-	t.Run("embedded and temporary peers are exempt", func(t *testing.T) {
+	t.Run("embedded peers are exempt", func(t *testing.T) {
 		integ := &Integration{
 			AccountID:          "acc-1",
 			Vendor:             VendorIntune,
@@ -56,10 +56,6 @@ func TestEvaluatePeer_VendorComplianceAndExemptions(t *testing.T) {
 		emb := peer
 		emb.Embedded = true
 		assert.True(t, EvaluatePeer(integ, emb, []GroupID{"grp-all"}, NewDeviceIndex(nil), false, NewGraceTracker(), now).Compliant)
-
-		tmp := peer
-		tmp.Temporary = true
-		assert.True(t, EvaluatePeer(integ, tmp, []GroupID{"grp-all"}, NewDeviceIndex(nil), false, NewGraceTracker(), now).Compliant)
 	})
 
 	t.Run("falcon zta score threshold and containment", func(t *testing.T) {
@@ -335,4 +331,57 @@ func TestEvaluatePeer_GracePeriodAndBypass(t *testing.T) {
 
 	res = EvaluatePeer(integWithNewPeers, newPeer, []GroupID{"grp-all"}, NewDeviceIndex(nil), false, grace, base.Add(25*time.Minute))
 	assert.False(t, res.Compliant, "new peer denied after 30m grace expires")
+}
+
+func TestEvaluatePeer_MissingOrZeroLastSeenFailsClosedAndGraceTrackerMemory(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	integ := &Integration{
+		AccountID:          "acc-1",
+		Vendor:             VendorIntune,
+		Enabled:            true,
+		Groups:             []GroupID{"grp-all"},
+		LastSyncedInterval: 24,
+		StaleGraceMinutes:  30,
+		StaleGraceNewPeers: false,
+	}
+	peer := PeerIdentity{
+		ID:           "peer-no-ts",
+		SerialNumber: "SN-NO-TS",
+		CreatedAt:    now.Add(-2 * time.Hour),
+	}
+
+	// Nil LastSeen fails closed as stale.
+	devNil := &Device{
+		Vendor:       VendorIntune,
+		DeviceID:     "d-nil",
+		SerialNumber: "SN-NO-TS",
+		Compliant:    true,
+		LastSeen:     nil,
+	}
+	require.NoError(t, devNil.SetAttributes(DeviceAttributes{ComplianceState: "compliant"}))
+
+	grace := NewGraceTracker()
+	res := EvaluatePeer(integ, peer, []GroupID{"grp-all"}, NewDeviceIndex([]*Device{devNil}), false, grace, now)
+	assert.False(t, res.Compliant)
+	assert.Contains(t, res.Reason, "check-in timestamp is unavailable")
+
+	// Ineligible peer must not allocate an entry in GraceTracker.
+	grace.mu.Lock()
+	assert.Empty(t, grace.states, "ineligible peer must not allocate grace tracker state")
+	grace.mu.Unlock()
+
+	// Zero time LastSeen also fails closed, but receives stale grace when previously compliant.
+	grace.MarkCompliant("acc-1", "peer-no-ts")
+	zero := time.Time{}
+	devZero := *devNil
+	devZero.LastSeen = &zero
+	res = EvaluatePeer(integ, peer, []GroupID{"grp-all"}, NewDeviceIndex([]*Device{&devZero}), false, grace, now)
+	assert.True(t, res.Compliant)
+	assert.True(t, res.InGracePeriod)
+
+	// Clear removes all tracked state.
+	grace.Clear()
+	grace.mu.Lock()
+	assert.Empty(t, grace.states)
+	grace.mu.Unlock()
 }

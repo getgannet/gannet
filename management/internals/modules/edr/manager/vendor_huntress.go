@@ -23,6 +23,7 @@ const (
 type HuntressClient struct {
 	httpClient *http.Client
 	baseURL    string
+	maxPages   int
 }
 
 // NewHuntressClient creates a Huntress API client.
@@ -30,6 +31,7 @@ func NewHuntressClient(httpClient *http.Client) *HuntressClient {
 	return &HuntressClient{
 		httpClient: ensureNoRedirectClient(httpClient),
 		baseURL:    defaultHuntressBaseURL,
+		maxPages:   maxVendorPaginationPages,
 	}
 }
 
@@ -39,12 +41,16 @@ func (c *HuntressClient) FetchDevices(ctx context.Context, integration *edr.Inte
 		return nil, errors.New("huntress integration credentials are required")
 	}
 
+	maxPages := c.maxPages
+	if maxPages <= 0 {
+		maxPages = maxVendorPaginationPages
+	}
 	baseURL := strings.TrimRight(c.baseURL, "/")
 	now := time.Now().UTC()
 	var devices []*edr.Device
 	pageToken := ""
 
-	for page := 0; page < maxVendorPaginationPages; page++ {
+	for page := 0; page < maxPages; page++ {
 		q := url.Values{"limit": {strconv.Itoa(huntressPageLimit)}}
 		if pageToken != "" {
 			q.Set("page_token", pageToken)
@@ -120,10 +126,10 @@ func (c *HuntressClient) FetchDevices(ctx context.Context, integration *edr.Inte
 		}
 
 		if pageResp.Pagination.NextPageToken == "" || len(pageResp.Agents) == 0 {
-			break
+			return devices, nil
 		}
 		pageToken = pageResp.Pagination.NextPageToken
 	}
 
-	return devices, nil
+	return nil, fmt.Errorf("huntress list agents: pagination exceeded %d pages limit", maxPages)
 }

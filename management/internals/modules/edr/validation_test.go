@@ -65,13 +65,15 @@ func TestValidateSentinelOneURL(t *testing.T) {
 }
 
 func TestValidateFleetDMURL(t *testing.T) {
+	t.Setenv(EnvAllowPrivateURLs, "")
+
 	valid := []struct {
 		in   string
 		want string
 	}{
 		{"https://fleet.example.com", "https://fleet.example.com"},
 		{"https://fleet.internal.corp:8443/", "https://fleet.internal.corp:8443"},
-		{"https://10.0.1.50:8080", "https://10.0.1.50:8080"},
+		{"https://1.1.1.1:8443", "https://1.1.1.1:8443"},
 	}
 	for _, tc := range valid {
 		got, err := ValidateFleetDMURL(tc.in)
@@ -79,19 +81,39 @@ func TestValidateFleetDMURL(t *testing.T) {
 		assert.Equal(t, tc.want, got)
 	}
 
-	invalid := []string{
+	invalidDefault := []string{
 		"",
 		"http://fleet.example.com",
 		"https://user:pass@fleet.example.com",
 		"https://fleet.example.com?token=1",
 		"https://fleet.example.com/a/../b",
+		"https://localhost",
+		"https://sub.localhost.",
+		"https://127.0.0.1",
+		"https://[::1]:8443",
+		"https://10.0.1.50:8080",
+		"https://192.168.1.10",
+		"https://100.64.0.1",
+		"https://[fd00::1]",
 		"https://169.254.169.254",
 		"https://0.0.0.0",
 		"https://[fe80::1]",
 	}
-	for _, u := range invalid {
+	for _, u := range invalidDefault {
 		_, err := ValidateFleetDMURL(u)
 		assert.Error(t, err, "expected error for url=%q", u)
+	}
+
+	// Private RFC1918/ULA/CGNAT literals are allowed when NB_EDR_ALLOW_PRIVATE_URLS=true,
+	// while localhost, loopback, unspecified, and link-local remain unconditionally blocked.
+	t.Setenv(EnvAllowPrivateURLs, "true")
+	for _, u := range []string{"https://10.0.1.50:8080", "https://192.168.1.10", "https://100.64.1.2", "https://[fd00::1]"} {
+		_, err := ValidateFleetDMURL(u)
+		assert.NoError(t, err, "expected private url=%q allowed when opted in", u)
+	}
+	for _, u := range []string{"https://localhost", "https://127.0.0.1", "https://[::1]", "https://169.254.169.254", "https://0.0.0.0"} {
+		_, err := ValidateFleetDMURL(u)
+		assert.Error(t, err, "expected url=%q always blocked even when private URLs opted in", u)
 	}
 }
 

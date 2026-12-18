@@ -20,12 +20,16 @@ const fleetDMPerPage = 100
 type FleetDMClient struct {
 	httpClient     *http.Client
 	allowCustomURL bool
+	maxPages       int
+	perPage        int
 }
 
 // NewFleetDMClient creates a FleetDM API client.
 func NewFleetDMClient(httpClient *http.Client) *FleetDMClient {
 	return &FleetDMClient{
 		httpClient: ensureNoRedirectClient(httpClient),
+		maxPages:   maxVendorPaginationPages,
+		perPage:    fleetDMPerPage,
 	}
 }
 
@@ -46,12 +50,20 @@ func (c *FleetDMClient) FetchDevices(ctx context.Context, integration *edr.Integ
 		return nil, errors.New("fleetdm api_url is required")
 	}
 
+	maxPages := c.maxPages
+	if maxPages <= 0 {
+		maxPages = maxVendorPaginationPages
+	}
+	perPage := c.perPage
+	if perPage <= 0 {
+		perPage = fleetDMPerPage
+	}
 	now := time.Now().UTC()
 	var devices []*edr.Device
 
-	for page := 0; page < maxVendorPaginationPages; page++ {
+	for page := 0; page < maxPages; page++ {
 		q := url.Values{
-			"per_page":          {strconv.Itoa(fleetDMPerPage)},
+			"per_page":          {strconv.Itoa(perPage)},
 			"page":              {strconv.Itoa(page)},
 			"populate_policies": {"true"},
 		}
@@ -125,12 +137,12 @@ func (c *FleetDMClient) FetchDevices(ctx context.Context, integration *edr.Integ
 			devices = append(devices, dev)
 		}
 
-		if len(pageResp.Hosts) < fleetDMPerPage {
-			break
+		if len(pageResp.Hosts) < perPage {
+			return devices, nil
 		}
 	}
 
-	return devices, nil
+	return nil, fmt.Errorf("fleetdm list hosts: pagination exceeded %d pages limit", maxPages)
 }
 
 type fleetDMHost struct {
