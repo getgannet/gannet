@@ -21,6 +21,7 @@ const (
 	SetupKeys         Module = "setup_keys"
 	Pats              Module = "pats"
 	IdentityProviders Module = "identity_providers"
+	Idp               Module = "idp"
 	Services          Module = "services"
 	AgentNetwork      Module = "agent_network"
 
@@ -53,6 +54,7 @@ var All = map[Module]struct{}{
 	SetupKeys:         {},
 	Pats:              {},
 	IdentityProviders: {},
+	Idp:               {},
 	Services:          {},
 	AgentNetwork:      {},
 

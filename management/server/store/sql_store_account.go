@@ -22,6 +22,7 @@ import (
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/domain"
 	rpservice "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
+	"github.com/netbirdio/netbird/management/internals/modules/scim"
 	resourceTypes "github.com/netbirdio/netbird/management/server/networks/resources/types"
 	routerTypes "github.com/netbirdio/netbird/management/server/networks/routers/types"
 	networkTypes "github.com/netbirdio/netbird/management/server/networks/types"
@@ -189,6 +190,10 @@ func (s *SqlStore) DeleteAccount(ctx context.Context, account *types.Account) er
 			return err
 		}
 
+		if err := deleteAccountSCIM(tx, account.Id); err != nil {
+			return err
+		}
+
 		result = tx.Delete(&nbpeer.Connection{}, "account_id = ?", account.Id)
 		if result.Error != nil {
 			return result.Error
@@ -217,6 +222,22 @@ func deleteAccountExitNodes(tx *gorm.DB, accountID string) error {
 		return err
 	}
 	return tx.Delete(&exitnodes.ExitNode{}, "account_id = ?", accountID).Error
+}
+
+// deleteAccountSCIM removes the account's SCIM integrations, sync logs, and mappings.
+func deleteAccountSCIM(tx *gorm.DB, accountID string) error {
+	models := []any{
+		&scim.SyncLog{},
+		&scim.UserMapping{},
+		&scim.GroupMapping{},
+		&scim.Integration{},
+	}
+	for _, model := range models {
+		if err := tx.Delete(model, "account_id = ?", accountID).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // deleteAgentNetworkAccountConfig removes the account's agent network configuration. These

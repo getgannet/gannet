@@ -246,6 +246,14 @@ func (s *BaseServer) APIHandler() http.Handler {
 		return apiRouter
 	})
 
+	_ = CreateNamed(s, "http_scim", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		if err := s.registerSCIMEndpoints(apiRouter); err != nil {
+			log.Fatalf("failed to register SCIM endpoints: %v", err)
+		}
+		return apiRouter
+	})
+
 	return s.Router()
 }
 
