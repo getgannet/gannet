@@ -20,6 +20,7 @@ import (
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
 	proxydomain "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/domain"
 	rpservice "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
+	"github.com/netbirdio/netbird/management/internals/modules/scim"
 	resourceTypes "github.com/netbirdio/netbird/management/server/networks/resources/types"
 	routerTypes "github.com/netbirdio/netbird/management/server/networks/routers/types"
 	networkTypes "github.com/netbirdio/netbird/management/server/networks/types"
@@ -1038,5 +1039,105 @@ func TestSqlStore_DeleteAccountRemovesExitNodes(t *testing.T) {
 		var peerAccounts []string
 		require.NoError(t, gormDB.Model(&exitnodes.Peer{}).Pluck("account_id", &peerAccounts).Error)
 		assert.Equal(t, []string{otherAccountID}, peerAccounts, "only the deleted account's exit node peers should be removed")
+	})
+}
+
+func TestSqlStore_DeleteAccountRemovesSCIM(t *testing.T) {
+	runTestForAllEngines(t, "../testdata/extended-store.sql", func(t *testing.T, store Store) {
+		ctx := context.Background()
+		gormDB := store.(*SqlStore).db
+
+		const otherAccountID = "other-scim-account"
+		require.NoError(t, gormDB.Exec("INSERT INTO accounts (id) VALUES (?)", otherAccountID).Error)
+
+		now := time.Now().UTC()
+		deletedInt := &scim.Integration{
+			AccountID:       peerConnectionAccountID,
+			Provider:        scim.ProviderEntra,
+			Enabled:         true,
+			AuthTokenHash:   scim.HashBearerSecret("deleted-account-token"),
+			AuthTokenPrefix: "nbs_del",
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		keptInt := &scim.Integration{
+			AccountID:       otherAccountID,
+			Provider:        scim.ProviderEntra,
+			Enabled:         true,
+			AuthTokenHash:   scim.HashBearerSecret("kept-account-token"),
+			AuthTokenPrefix: "nbs_kep",
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		require.NoError(t, gormDB.Create(deletedInt).Error)
+		require.NoError(t, gormDB.Create(keptInt).Error)
+
+		require.NoError(t, gormDB.Create(&scim.SyncLog{
+			IntegrationID: deletedInt.ID,
+			AccountID:     peerConnectionAccountID,
+			Level:         scim.LogLevelInfo,
+			Message:       "deleted",
+			Timestamp:     now,
+		}).Error)
+		require.NoError(t, gormDB.Create(&scim.SyncLog{
+			IntegrationID: keptInt.ID,
+			AccountID:     otherAccountID,
+			Level:         scim.LogLevelInfo,
+			Message:       "kept",
+			Timestamp:     now,
+		}).Error)
+
+		require.NoError(t, gormDB.Create(&scim.UserMapping{
+			ID:            "scim-u-del",
+			IntegrationID: deletedInt.ID,
+			AccountID:     peerConnectionAccountID,
+			UserID:        "u-del",
+			UserName:      "del@example.com",
+			Active:        true,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}).Error)
+		require.NoError(t, gormDB.Create(&scim.UserMapping{
+			ID:            "scim-u-kept",
+			IntegrationID: keptInt.ID,
+			AccountID:     otherAccountID,
+			UserID:        "u-kept",
+			UserName:      "kept@example.com",
+			Active:        true,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}).Error)
+
+		require.NoError(t, gormDB.Create(&scim.GroupMapping{
+			ID:            "scim-g-del",
+			IntegrationID: deletedInt.ID,
+			AccountID:     peerConnectionAccountID,
+			DisplayName:   "DelGroup",
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}).Error)
+		require.NoError(t, gormDB.Create(&scim.GroupMapping{
+			ID:            "scim-g-kept",
+			IntegrationID: keptInt.ID,
+			AccountID:     otherAccountID,
+			DisplayName:   "KeptGroup",
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}).Error)
+
+		account, err := store.GetAccount(ctx, peerConnectionAccountID)
+		require.NoError(t, err)
+		require.NoError(t, store.DeleteAccount(ctx, account))
+
+		for _, model := range []any{
+			&scim.Integration{},
+			&scim.SyncLog{},
+			&scim.UserMapping{},
+			&scim.GroupMapping{},
+		} {
+			var accounts []string
+			require.NoError(t, gormDB.Model(model).Pluck("account_id", &accounts).Error)
+			assert.Equal(t, []string{otherAccountID}, accounts, "only deleted account's %T rows should be removed", model)
+		}
 	})
 }
