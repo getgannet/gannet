@@ -18,6 +18,7 @@ import (
 	nbdns "github.com/netbirdio/netbird/dns"
 	agentNetworkTypes "github.com/netbirdio/netbird/management/internals/modules/agentnetwork/types"
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
+	"github.com/netbirdio/netbird/management/internals/modules/idppull"
 	proxydomain "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/domain"
 	rpservice "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
 	"github.com/netbirdio/netbird/management/internals/modules/scim"
@@ -1134,6 +1135,114 @@ func TestSqlStore_DeleteAccountRemovesSCIM(t *testing.T) {
 			&scim.SyncLog{},
 			&scim.UserMapping{},
 			&scim.GroupMapping{},
+		} {
+			var accounts []string
+			require.NoError(t, gormDB.Model(model).Pluck("account_id", &accounts).Error)
+			assert.Equal(t, []string{otherAccountID}, accounts, "only deleted account's %T rows should be removed", model)
+		}
+	})
+}
+
+func TestSqlStore_DeleteAccountRemovesIdpPull(t *testing.T) {
+	runTestForAllEngines(t, "../testdata/extended-store.sql", func(t *testing.T, store Store) {
+		ctx := context.Background()
+		gormDB := store.(*SqlStore).db
+
+		const otherAccountID = "other-idppull-account"
+		require.NoError(t, gormDB.Exec("INSERT INTO accounts (id) VALUES (?)", otherAccountID).Error)
+
+		now := time.Now().UTC()
+		deletedInt := &idppull.Integration{
+			AccountID:           peerConnectionAccountID,
+			Provider:            idppull.ProviderAzure,
+			Enabled:             true,
+			SyncInterval:        300,
+			TenantID:            "tenant-del",
+			ClientID:            "client-del",
+			Host:                idppull.AzureHostMicrosoftCom,
+			EncryptedCredential: "enc:v1:del",
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		}
+		keptInt := &idppull.Integration{
+			AccountID:           otherAccountID,
+			Provider:            idppull.ProviderGoogle,
+			Enabled:             true,
+			SyncInterval:        300,
+			CustomerID:          "C0001",
+			EncryptedCredential: "enc:v1:kept",
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		}
+		require.NoError(t, gormDB.Create(deletedInt).Error)
+		require.NoError(t, gormDB.Create(keptInt).Error)
+
+		require.NoError(t, gormDB.Create(&idppull.SyncLog{
+			IntegrationID: deletedInt.ID,
+			AccountID:     peerConnectionAccountID,
+			Level:         idppull.LogLevelInfo,
+			Message:       "deleted",
+			Timestamp:     now,
+		}).Error)
+		require.NoError(t, gormDB.Create(&idppull.SyncLog{
+			IntegrationID: keptInt.ID,
+			AccountID:     otherAccountID,
+			Level:         idppull.LogLevelInfo,
+			Message:       "kept",
+			Timestamp:     now,
+		}).Error)
+
+		require.NoError(t, gormDB.Create(&idppull.UserMapping{
+			ID:            "pull-u-del",
+			IntegrationID: deletedInt.ID,
+			AccountID:     peerConnectionAccountID,
+			ExternalID:    "ext-u-del",
+			UserID:        "u-del",
+			Email:         "del@example.com",
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}).Error)
+		require.NoError(t, gormDB.Create(&idppull.UserMapping{
+			ID:            "pull-u-kept",
+			IntegrationID: keptInt.ID,
+			AccountID:     otherAccountID,
+			ExternalID:    "ext-u-kept",
+			UserID:        "u-kept",
+			Email:         "kept@example.com",
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}).Error)
+
+		require.NoError(t, gormDB.Create(&idppull.GroupMapping{
+			ID:            "pull-g-del",
+			IntegrationID: deletedInt.ID,
+			AccountID:     peerConnectionAccountID,
+			ExternalID:    "ext-g-del",
+			GroupID:       "g-del",
+			DisplayName:   "DelGroup",
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}).Error)
+		require.NoError(t, gormDB.Create(&idppull.GroupMapping{
+			ID:            "pull-g-kept",
+			IntegrationID: keptInt.ID,
+			AccountID:     otherAccountID,
+			ExternalID:    "ext-g-kept",
+			GroupID:       "g-kept",
+			DisplayName:   "KeptGroup",
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}).Error)
+
+		account, err := store.GetAccount(ctx, peerConnectionAccountID)
+		require.NoError(t, err)
+		require.NoError(t, store.DeleteAccount(ctx, account))
+
+		for _, model := range []any{
+			&idppull.Integration{},
+			&idppull.SyncLog{},
+			&idppull.UserMapping{},
+			&idppull.GroupMapping{},
 		} {
 			var accounts []string
 			require.NoError(t, gormDB.Model(model).Pluck("account_id", &accounts).Error)

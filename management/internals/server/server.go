@@ -88,6 +88,7 @@ type BaseServer struct {
 	proxyAuthClose    func()
 	domainCleanupStop func()
 	notificationsStop func()
+	idpPullStop       func()
 	edrStop           func()
 	trafficFlowStop   func()
 
@@ -373,6 +374,9 @@ func (s *BaseServer) Stop() error {
 	cancelHooks()
 	if s.notificationsStop != nil {
 		s.notificationsStop()
+	}
+	if s.idpPullStop != nil {
+		s.idpPullStop()
 	}
 	if s.edrStop != nil {
 		s.edrStop()

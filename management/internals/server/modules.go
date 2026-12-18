@@ -116,6 +116,7 @@ func (s *BaseServer) AccountManager() account.Manager {
 			accountManager.SetServiceManager(s.ServiceManager())
 			accountManager.AddAccountDeletionHook(s.AgentNetworkManager().RemoveAccountGateway)
 			accountManager.AddAccountDeletionHook(s.SCIMManager().OnAccountDeleted)
+			accountManager.AddAccountDeletionHook(s.IdpPullManager().OnAccountDeleted)
 			accountManager.AddAccountDeletionHook(s.EventStreamingManager().DeleteAccountIntegrations)
 			notifMgr := s.NotificationsManager()
 			accountManager.AddEventHook(notifMgr.NotifyEvent)
