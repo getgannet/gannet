@@ -9,6 +9,8 @@ import (
 	"github.com/netbirdio/management-integrations/integrations"
 
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
+	"github.com/netbirdio/netbird/management/internals/modules/edr"
+	edrmanager "github.com/netbirdio/netbird/management/internals/modules/edr/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
 	eventstreamingmanager "github.com/netbirdio/netbird/management/internals/modules/eventstreaming/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
@@ -30,6 +32,7 @@ import (
 	"github.com/netbirdio/netbird/management/server/geolocation"
 	"github.com/netbirdio/netbird/management/server/groups"
 	"github.com/netbirdio/netbird/management/server/idp"
+	"github.com/netbirdio/netbird/management/server/integrations/integrated_validator/validator"
 	"github.com/netbirdio/netbird/management/server/networks"
 	"github.com/netbirdio/netbird/management/server/networks/resources"
 	"github.com/netbirdio/netbird/management/server/networks/routers"
@@ -115,6 +118,15 @@ func (s *BaseServer) AccountManager() account.Manager {
 			notifMgr := s.NotificationsManager()
 			accountManager.AddEventHook(notifMgr.NotifyEvent)
 			accountManager.AddAccountDeletionHook(notifMgr.DeleteAccountChannels)
+
+			edrMgr := s.edrManagerImpl()
+			edrMgr.SetAccountManager(accountManager)
+			if iv, ok := s.IntegratedValidator().(*validator.IntegratedValidatorImpl); ok {
+				iv.SetEDRValidator(edrMgr)
+				edrMgr.SetPeerValidationChangeNotifier(iv.NotifyPeerValidationChanged)
+				edrMgr.SetPeerInvalidationNotifier(iv.NotifyPeersInvalidated)
+			}
+			accountManager.AddAccountDeletionHook(edrMgr.DeleteAccountData)
 		})
 
 		return accountManager
@@ -308,6 +320,21 @@ func (s *BaseServer) NotificationsManager() notifications.Manager {
 		mgr := notificationsmanager.NewManager(repo, s.PermissionsManager(), s.AccountManager(), cfg)
 		s.notificationsStop = mgr.Close
 		s.OnStop(mgr.Close)
+		return mgr
+	})
+}
+
+// EDRManager returns the EDR and MDM integrations manager backed by the shared DB connection.
+func (s *BaseServer) EDRManager() edr.Manager {
+	return s.edrManagerImpl()
+}
+
+func (s *BaseServer) edrManagerImpl() *edrmanager.Impl {
+	return Create(s, func() *edrmanager.Impl {
+		repo := edrmanager.NewRepository(s.DBConn(), s.FieldEncrypt())
+		mgr := edrmanager.NewManager(repo, s.Store(), s.PermissionsManager())
+		s.edrStop = mgr.Stop
+		s.OnStop(mgr.Stop)
 		return mgr
 	})
 }
