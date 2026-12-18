@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -19,6 +20,7 @@ import (
 	"github.com/netbirdio/netbird/management/internals/ha/migrate"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
 	"github.com/netbirdio/netbird/management/internals/shared/db"
+	nbgrpc "github.com/netbirdio/netbird/management/internals/shared/grpc"
 	nbcache "github.com/netbirdio/netbird/management/server/cache"
 	"github.com/netbirdio/netbird/management/server/idp"
 	"github.com/netbirdio/netbird/management/server/telemetry"
@@ -64,6 +66,9 @@ func TestBaseServerStandaloneLeavesHADisabled(t *testing.T) {
 	assert.Nil(t, srv.HALeaseManager())
 	assert.Nil(t, srv.HANATSClient())
 	assert.Nil(t, srv.HAHealthHandler())
+	assert.Nil(t, srv.HAFanoutCoordinator())
+	assert.Nil(t, srv.HAJobRouter())
+	assert.Nil(t, srv.HAJobReaper())
 	assert.NoError(t, srv.initHA(context.Background()))
 	assert.Nil(t, srv.haState)
 }
@@ -169,7 +174,7 @@ func TestBaseServerHAFoundationSharedKeyMigrationsLeasesHealthAndDrain(t *testin
 	require.NoError(t, replica2.initHA(ctx))
 	t.Cleanup(func() { replica2.stopHA(context.Background()) })
 
-	// Verify pinned migration ledger recorded all 3 foundation steps.
+	// Verify pinned migration ledger recorded all 4 HA steps including Slice 3 peer jobs.
 	runner, err := migrate.NewRunner(conn, migrate.StoreManagement)
 	require.NoError(t, err)
 	applied, err := runner.AppliedVersions(ctx)
@@ -177,6 +182,7 @@ func TestBaseServerHAFoundationSharedKeyMigrationsLeasesHealthAndDrain(t *testin
 	assert.Contains(t, applied, migrate.Version("0001_base_schema"))
 	assert.Contains(t, applied, migrate.Version("0002_ha_worker_leases"))
 	assert.Contains(t, applied, migrate.Version("0003_ha_server_key"))
+	assert.Contains(t, applied, migrate.Version("0004_ha_peer_jobs"))
 
 	// Both replicas must share the exact same Management server WireGuard key.
 	key1, ok1 := replica1.haServerKey()
@@ -270,4 +276,96 @@ func TestBaseServerWithHAAuthStoreLock(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, called)
 	assert.Equal(t, string(migrate.StoreAuth), lockedStore, "HA embedded IdP startup must lock StoreAuth")
+}
+
+type testScripterCacheStore struct {
+	nbcache.Store
+	scripter redis.Scripter
+}
+
+func (s *testScripterCacheStore) RedisScripter() redis.Scripter {
+	return s.scripter
+}
+
+func TestBaseServerConfigureHALoginFilterRejectsNonRedisStore(t *testing.T) {
+	ctx := context.Background()
+	memCache, err := nbcache.NewStore(ctx, time.Minute, time.Minute, 10)
+	require.NoError(t, err)
+	appMetrics, err := telemetry.NewAppMetricsWithMeter(ctx, noop.NewMeterProvider().Meter("test"))
+	require.NoError(t, err)
+
+	srv := NewServer(&Config{
+		NbConfig: &nbconfig.Config{
+			HA: nbconfig.HAConfig{Enabled: true},
+		},
+	})
+	Inject[nbcache.Store](srv, memCache)
+	Inject[telemetry.AppMetrics](srv, appMetrics)
+
+	grpcSrv := &nbgrpc.Server{}
+	err = srv.configureHALoginFilter(grpcSrv)
+	require.ErrorContains(t, err, "Redis/Valkey cache store", "HA mode must reject non-Redis cache store for login filter")
+
+	// Providing a ScripterProvider succeeds and wires the shared login filter.
+	redisClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
+	t.Cleanup(func() { _ = redisClient.Close() })
+
+	srvWithRedis := NewServer(&Config{
+		NbConfig: &nbconfig.Config{
+			HA: nbconfig.HAConfig{Enabled: true},
+		},
+	})
+	Inject[nbcache.Store](srvWithRedis, &testScripterCacheStore{Store: memCache, scripter: redisClient})
+	Inject[telemetry.AppMetrics](srvWithRedis, appMetrics)
+
+	require.NoError(t, srvWithRedis.configureHALoginFilter(grpcSrv))
+}
+
+func TestBaseServerHAJobManagerAndWorkerShutdownOrder(t *testing.T) {
+	t.Setenv("NB_ACTIVITY_EVENT_STORE_ENGINE", "postgres")
+	ctx := context.Background()
+	encKey, err := crypt.GenerateKey()
+	require.NoError(t, err)
+
+	conn, err := db.OpenSqliteFile(ctx, t.TempDir(), "ha_slice3_wiring.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	memCache, err := nbcache.NewStore(ctx, time.Minute, time.Minute, 10)
+	require.NoError(t, err)
+	cacheStub := &testHealthCacheStore{Store: memCache}
+	appMetrics, err := telemetry.NewAppMetricsWithMeter(ctx, noop.NewMeterProvider().Meter("test"))
+	require.NoError(t, err)
+
+	srv := NewServer(&Config{
+		NbConfig: &nbconfig.Config{
+			Datadir:                t.TempDir(),
+			DataStoreEncryptionKey: encKey,
+			StoreConfig:            nbconfig.StoreConfig{Engine: types.PostgresStoreEngine},
+			HA: nbconfig.HAConfig{
+				Enabled:       true,
+				NATSEndpoints: "nats://" + closedTCPAddr(t),
+				RedisAddr:     "redis://valkey.internal:6379/0",
+			},
+		},
+	})
+	Inject[*db.Conn](srv, conn)
+	Inject[nbcache.Store](srv, cacheStub)
+	Inject[telemetry.AppMetrics](srv, appMetrics)
+
+	require.NoError(t, srv.initHA(ctx))
+	t.Cleanup(func() { srv.stopHA(context.Background()) })
+
+	jm := srv.JobManager()
+	require.True(t, jm.IsHAEnabled(), "HA mode must wire HA job handler into JobManager")
+	require.NotNil(t, srv.HAJobRouter())
+	require.NotNil(t, srv.HAJobReaper())
+
+	require.NoError(t, srv.HAJobRouter().Start(ctx))
+	require.NoError(t, srv.HAJobReaper().Start(ctx))
+
+	// Stopping HA workers before closing dependencies must be idempotent and clean.
+	srv.stopHAWorkers()
+	srv.stopHAWorkers()
+	srv.stopHA(ctx)
 }

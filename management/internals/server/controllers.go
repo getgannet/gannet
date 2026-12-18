@@ -38,7 +38,9 @@ func (s *BaseServer) PeerLiveness() peerliveness.Controller {
 
 func (s *BaseServer) JobManager() *job.Manager {
 	return Create(s, func() *job.Manager {
-		return job.NewJobManager(s.Metrics(), s.Store(), s.PeersManager())
+		jm := job.NewJobManager(s.Metrics(), s.Store(), s.PeersManager())
+		s.configureHAJobManager(jm)
+		return jm
 	})
 }
 
@@ -128,7 +130,8 @@ func (s *BaseServer) EphemeralManager() ephemeral.Manager {
 
 func (s *BaseServer) NetworkMapController() network_map.Controller {
 	return Create(s, func() network_map.Controller {
-		return nmapcontroller.NewController(context.Background(), s.Store(), s.Metrics(), s.PeersUpdateManager(), s.AccountRequestBuffer(), s.IntegratedValidator(), s.SettingsManager(), s.DNSDomain(), s.EphemeralManager(), s.Config, s.NetworkMapStore())
+		inner := nmapcontroller.NewController(context.Background(), s.Store(), s.Metrics(), s.PeersUpdateManager(), s.AccountRequestBuffer(), s.IntegratedValidator(), s.SettingsManager(), s.DNSDomain(), s.EphemeralManager(), s.Config, s.NetworkMapStore())
+		return s.configureHANetworkMapController(inner)
 	})
 }
 

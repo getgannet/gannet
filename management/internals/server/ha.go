@@ -12,11 +12,18 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"gorm.io/gorm"
 
+	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
+	nmapcontroller "github.com/netbirdio/netbird/management/internals/controllers/network_map/controller"
+	"github.com/netbirdio/netbird/management/internals/ha/fanout"
+	hajobs "github.com/netbirdio/netbird/management/internals/ha/jobs"
 	"github.com/netbirdio/netbird/management/internals/ha/lease"
+	haloginfilter "github.com/netbirdio/netbird/management/internals/ha/loginfilter"
 	"github.com/netbirdio/netbird/management/internals/ha/migrate"
 	"github.com/netbirdio/netbird/management/internals/ha/serverkey"
 	"github.com/netbirdio/netbird/management/internals/shared/db"
+	nbgrpc "github.com/netbirdio/netbird/management/internals/shared/grpc"
 	nbcache "github.com/netbirdio/netbird/management/server/cache"
+	"github.com/netbirdio/netbird/management/server/job"
 	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/shared/ha/health"
 	hanats "github.com/netbirdio/netbird/shared/ha/nats"
@@ -26,15 +33,53 @@ import (
 const haHealthShutdownTimeout = 2 * time.Second
 
 type haRuntime struct {
-	mu            sync.Mutex
-	healthHandler *health.Handler
-	healthServer  *health.Server
-	natsClient    *hanats.Client
-	leaseManager  *lease.Manager
-	serverKey     wgtypes.Key
-	cacheStore    nbcache.Store
-	depsClosed    bool
-	healthStopped bool
+	mu             sync.Mutex
+	healthHandler  *health.Handler
+	healthServer   *health.Server
+	natsClient     *hanats.Client
+	leaseManager   *lease.Manager
+	fanoutCoord    *fanout.Coordinator
+	jobRouter      *hajobs.Router
+	jobReaper      *hajobs.Reaper
+	serverKey      wgtypes.Key
+	cacheStore     nbcache.Store
+	workersStopped bool
+	depsClosed     bool
+	healthStopped  bool
+}
+
+func (s *BaseServer) isHAEnabled() bool {
+	return s.Config != nil && s.Config.HA.Enabled
+}
+
+// HAFanoutCoordinator returns the HA change-hint and reconciliation coordinator when HA is enabled, or nil in standalone mode.
+func (s *BaseServer) HAFanoutCoordinator() *fanout.Coordinator {
+	if s.haState == nil {
+		return nil
+	}
+	s.haState.mu.Lock()
+	defer s.haState.mu.Unlock()
+	return s.haState.fanoutCoord
+}
+
+// HAJobRouter returns the HA cross-replica peer job router when HA is enabled, or nil in standalone mode.
+func (s *BaseServer) HAJobRouter() *hajobs.Router {
+	if s.haState == nil {
+		return nil
+	}
+	s.haState.mu.Lock()
+	defer s.haState.mu.Unlock()
+	return s.haState.jobRouter
+}
+
+// HAJobReaper returns the HA expired peer-job reaper when HA is enabled, or nil in standalone mode.
+func (s *BaseServer) HAJobReaper() *hajobs.Reaper {
+	if s.haState == nil {
+		return nil
+	}
+	s.haState.mu.Lock()
+	defer s.haState.mu.Unlock()
+	return s.haState.jobReaper
 }
 
 // HAInstanceID returns the stable process-lifetime HA instance identifier.
@@ -119,6 +164,11 @@ func haManagementMigrationSteps() []migrate.Step {
 			Apply: func(_ context.Context, tx *gorm.DB) error {
 				return tx.AutoMigrate(&serverkey.Record{})
 			},
+		},
+		{
+			Version:     "0004_ha_peer_jobs",
+			Description: "active-active HA peer job response_deadline and one-active-pending-job constraint",
+			Apply:       hajobs.RunSchemaMigration,
 		},
 	}
 }
@@ -319,6 +369,160 @@ func (s *BaseServer) beginHADrain() {
 	}
 }
 
+func (s *BaseServer) configureHANetworkMapController(inner *nmapcontroller.Controller) network_map.Controller {
+	if !s.isHAEnabled() || s.haState == nil {
+		return inner
+	}
+
+	coord, err := fanout.NewCoordinator(fanout.NewNATSBus(s.haState.natsClient), inner, fanout.Config{
+		InstanceID:        s.haInstanceID,
+		ReconcileInterval: s.Config.HA.EffectiveReconcileInterval(),
+		Meter:             s.Metrics().GetMeter(),
+	})
+	if err != nil {
+		log.Fatalf("create HA fanout coordinator: %v", err)
+	}
+
+	if overflowMgr, ok := s.PeersUpdateManager().(interface {
+		SetOnOverflow(func(context.Context, string))
+	}); ok {
+		overflowMgr.SetOnOverflow(coord.HandleStreamOverflow)
+	}
+
+	s.haState.mu.Lock()
+	s.haState.fanoutCoord = coord
+	s.haState.mu.Unlock()
+
+	return fanout.NewControllerWrapper(inner, coord)
+}
+
+func (s *BaseServer) configureHAJobManager(jm *job.Manager) {
+	if !s.isHAEnabled() || s.haState == nil {
+		return
+	}
+
+	jobStore, err := hajobs.NewStore(s.DBConn())
+	if err != nil {
+		log.Fatalf("create HA job store: %v", err)
+	}
+
+	router, err := hajobs.NewRouter(jobStore, hajobs.NewNATSBus(s.haState.natsClient), jm, s.PeerLiveness(), hajobs.RouterConfig{
+		InstanceID: s.haInstanceID,
+		Meter:      s.Metrics().GetMeter(),
+	})
+	if err != nil {
+		log.Fatalf("create HA job router: %v", err)
+	}
+
+	reaper, err := hajobs.NewReaper(jobStore, hajobs.ReaperConfig{
+		Meter: s.Metrics().GetMeter(),
+	})
+	if err != nil {
+		log.Fatalf("create HA job reaper: %v", err)
+	}
+
+	jm.SetHAHandler(router)
+	if livenessCtrl, ok := s.PeerLiveness().(interface{ SetOnInstanceIDChange(func(string)) }); ok {
+		livenessCtrl.SetOnInstanceIDChange(router.OnInstanceIDChanged)
+	}
+
+	s.haState.mu.Lock()
+	s.haState.jobRouter = router
+	s.haState.jobReaper = reaper
+	s.haState.mu.Unlock()
+}
+
+func (s *BaseServer) configureHALoginFilter(srv *nbgrpc.Server) error {
+	if !s.isHAEnabled() {
+		return nil
+	}
+
+	provider, ok := s.CacheStore().(nbcache.ScripterProvider)
+	if !ok || provider.RedisScripter() == nil {
+		return errors.New("HA mode requires a Redis/Valkey cache store supporting Lua scripts for the shared login filter")
+	}
+
+	sharedFilter, err := haloginfilter.NewSharedFilter(
+		provider.RedisScripter(),
+		haloginfilter.DefaultConfig(),
+		haloginfilter.WithMeter(s.Metrics().GetMeter()),
+	)
+	if err != nil {
+		return fmt.Errorf("create HA shared login filter: %w", err)
+	}
+
+	srv.SetSharedLoginFilter(sharedFilter)
+	return nil
+}
+
+func (s *BaseServer) startHAWorkers(ctx context.Context) error {
+	if !s.isHAEnabled() || s.haState == nil {
+		return nil
+	}
+
+	// Ensure controllers that register HA workers are constructed before starting them.
+	s.NetworkMapController()
+	s.JobManager()
+
+	s.haState.mu.Lock()
+	coord := s.haState.fanoutCoord
+	router := s.haState.jobRouter
+	reaper := s.haState.jobReaper
+	s.haState.mu.Unlock()
+
+	if coord != nil {
+		if err := coord.Start(ctx); err != nil {
+			return fmt.Errorf("start HA fanout coordinator: %w", err)
+		}
+	}
+	if router != nil {
+		if err := router.Start(ctx); err != nil {
+			if coord != nil {
+				coord.Stop()
+			}
+			return fmt.Errorf("start HA job router: %w", err)
+		}
+	}
+	if reaper != nil {
+		if err := reaper.Start(ctx); err != nil {
+			if router != nil {
+				router.Stop()
+			}
+			if coord != nil {
+				coord.Stop()
+			}
+			return fmt.Errorf("start HA job reaper: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *BaseServer) stopHAWorkers() {
+	if s.haState == nil {
+		return
+	}
+	s.haState.mu.Lock()
+	if s.haState.workersStopped {
+		s.haState.mu.Unlock()
+		return
+	}
+	s.haState.workersStopped = true
+	coord := s.haState.fanoutCoord
+	reaper := s.haState.jobReaper
+	router := s.haState.jobRouter
+	s.haState.mu.Unlock()
+
+	if coord != nil {
+		coord.Stop()
+	}
+	if reaper != nil {
+		reaper.Stop()
+	}
+	if router != nil {
+		router.Stop()
+	}
+}
+
 func (s *BaseServer) closeHADependencies() {
 	if s.haState == nil {
 		return
@@ -369,6 +573,7 @@ func (s *BaseServer) stopHAHealth(ctx context.Context) {
 
 func (s *BaseServer) stopHA(ctx context.Context) {
 	s.beginHADrain()
+	s.stopHAWorkers()
 	s.closeHADependencies()
 	s.stopHAHealth(ctx)
 }

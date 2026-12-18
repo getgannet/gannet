@@ -240,6 +240,10 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 		}
 	}
 
+	if err := s.startHAWorkers(srvCtx); err != nil {
+		return fmt.Errorf("start HA workers: %w", err)
+	}
+
 	var compatListener net.Listener
 	if s.mgmtPort != ManagementLegacyPort && !s.disableLegacyManagementPort {
 		// The Management gRPC server was running on port 33073 previously. Old clients that are already connected to it
@@ -386,6 +390,7 @@ func (s *BaseServer) Stop() error {
 	hooksCtx, cancelHooks := context.WithDeadline(ctx, deadline.Add(-shutdownIdPReserve))
 	runExtensionShutdownHooks(hooksCtx, s.grpcExtensions)
 	cancelHooks()
+	s.stopHAWorkers()
 	s.closeHADependencies()
 	_ = s.Store().Close(ctx)
 	_ = s.EventStore().Close(ctx)

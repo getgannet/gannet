@@ -59,6 +59,12 @@ const (
 	defaultSyncLim = 1000
 )
 
+// SharedLoginFilter enforces peer login throttling and bans using shared HA cache state.
+type SharedLoginFilter interface {
+	Check(ctx context.Context, wgPubKey string, metaHash uint64) (bool, error)
+	CheckAndRecord(ctx context.Context, wgPubKey string, metaHash uint64, blockOnDeny bool) (bool, error)
+}
+
 // Server an instance of a Management gRPC API server
 type Server struct {
 	accountManager  account.Manager
@@ -77,7 +83,9 @@ type Server struct {
 	blockPeersWithSameConfig bool
 	integratedPeerValidator  integrated_validator.IntegratedValidator
 
-	loginFilter *loginFilter
+	loginFilter       *loginFilter
+	sharedLoginMu     sync.RWMutex
+	sharedLoginFilter SharedLoginFilter
 
 	networkMapController network_map.Controller
 
@@ -261,17 +269,9 @@ func (s *Server) Sync(req *proto.EncryptedMessage, srv proto.ManagementService_S
 	peerMeta.Certificates = s.verifiedCertificates(ctx, peerKey, syncReq.GetMeta().GetCertificateProofs())
 
 	metahashed := metaHash(peerMeta)
-	if !s.loginFilter.allowLogin(peerKey.String(), metahashed) {
-		if s.appMetrics != nil {
-			s.appMetrics.GRPCMetrics().CountSyncRequestBlocked()
-		}
-		if s.logBlockedPeers {
-			log.WithContext(ctx).Tracef("peer %s with meta hash %d is blocked from syncing", peerKey.String(), metahashed)
-		}
-		if s.blockPeersWithSameConfig {
-			s.syncSem.Add(-1)
-			return mapError(ctx, internalStatus.ErrPeerAlreadyLoggedIn)
-		}
+	if err := s.checkSyncLoginFilter(ctx, peerKey.String(), metahashed); err != nil {
+		s.syncSem.Add(-1)
+		return err
 	}
 
 	if s.appMetrics != nil {
@@ -312,8 +312,10 @@ func (s *Server) Sync(req *proto.EncryptedMessage, srv proto.ManagementService_S
 		log.WithContext(ctx).Tracef("peer system meta has to be provided on sync. Peer %s, remote addr %s", peerKey.String(), realIP)
 	}
 
-	metahash := metaHash(peerMeta)
-	s.loginFilter.addLogin(peerKey.String(), metahash)
+	if !s.isHAEnabled() {
+		metahash := metaHash(peerMeta)
+		s.loginFilter.addLogin(peerKey.String(), metahash)
+	}
 
 	settings, err := s.settingsManager.GetSettings(ctx, accountID, activity.SystemInitiator)
 	if err != nil {
@@ -706,16 +708,8 @@ func (s *Server) Login(ctx context.Context, req *proto.EncryptedMessage) (*proto
 	peerMeta := extractPeerMeta(ctx, loginReq.GetMeta())
 	peerMeta.Certificates = s.verifiedCertificates(ctx, peerKey, loginReq.GetMeta().GetCertificateProofs())
 	metahashed := metaHash(peerMeta)
-	if !s.loginFilter.allowLogin(peerKey.String(), metahashed) {
-		if s.logBlockedPeers {
-			log.WithContext(ctx).Tracef("peer %s with meta hash %d is blocked from login", peerKey.String(), metahashed)
-		}
-		if s.appMetrics != nil {
-			s.appMetrics.GRPCMetrics().CountLoginRequestBlocked()
-		}
-		if s.blockPeersWithSameConfig {
-			return nil, internalStatus.ErrPeerAlreadyLoggedIn
-		}
+	if err := s.checkLoginLoginFilter(ctx, peerKey.String(), metahashed); err != nil {
+		return nil, err
 	}
 
 	if s.appMetrics != nil {

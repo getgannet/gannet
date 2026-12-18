@@ -835,6 +835,44 @@ func (c *Controller) DisconnectPeers(ctx context.Context, accountId string, peer
 	c.peersUpdateManager.CloseChannels(ctx, peerIDs)
 }
 
+// ReconcileLocalPeers reloads authoritative network map data for accountID and
+// pushes a fresh map to each locally connected peer in peerIDs, closing channels
+// for locally connected peers that no longer exist in the account.
+func (c *Controller) ReconcileLocalPeers(ctx context.Context, accountID string, peerIDs []string) error {
+	if len(peerIDs) == 0 || !c.hasConnectedPeers(peerIDs) {
+		return nil
+	}
+
+	nmData, err := c.getNetworkMapData(ctx, accountID)
+	if err != nil {
+		return err
+	}
+
+	peersToUpdate := make([]*nmdata.Peer, 0, len(peerIDs))
+	var deletedPeerIDs []string
+	for _, peerID := range peerIDs {
+		if !c.peersUpdateManager.HasChannel(peerID) {
+			continue
+		}
+		peer, ok := nmData.Peers[peerID]
+		if !ok || peer == nil {
+			deletedPeerIDs = append(deletedPeerIDs, peerID)
+			continue
+		}
+		peersToUpdate = append(peersToUpdate, peer)
+	}
+
+	if len(deletedPeerIDs) > 0 {
+		c.peersUpdateManager.CloseChannels(ctx, deletedPeerIDs)
+	}
+	if len(peersToUpdate) == 0 {
+		return nil
+	}
+
+	return c.sendUpdatesFromData(ctx, accountID, nmData, peersToUpdate,
+		types.UpdateReason{Resource: types.UpdateResourcePeer, Operation: types.UpdateOperationUpdate})
+}
+
 func (c *Controller) TrackEphemeralPeer(ctx context.Context, peer *nbpeer.Peer) {
 	c.EphemeralPeersManager.OnPeerDisconnected(ctx, peer)
 }

@@ -37,14 +37,15 @@ type pendingEnd struct {
 type Controller struct {
 	store peerliveness.Store
 
-	// mu guards id. Connect holds it shared across its store call and registry update,
+	// mu guards id and onInstanceIDChange. Connect holds it shared across its store call and registry update,
 	// re-registration holds it exclusively only to swap the ID and snapshot the registry,
 	// so a connection is never written under an ID that is being replaced.
 	// pendingReRegister is set while the registry has not been written back under the
 	// current ID.
-	mu                sync.RWMutex
-	id                string
-	pendingReRegister bool
+	mu                 sync.RWMutex
+	id                 string
+	pendingReRegister  bool
+	onInstanceIDChange func(string)
 
 	// registryMu guards registry and pending. pending holds the peers whose disconnect or
 	// release failed, keyed by peer so it is bounded by the number of peers.
@@ -84,7 +85,11 @@ func (c *Controller) Start(ctx context.Context) error {
 
 	c.mu.Lock()
 	c.id = id
+	onChange := c.onInstanceIDChange
 	c.mu.Unlock()
+	if onChange != nil {
+		onChange(id)
+	}
 
 	if err := c.sweep(ctx, id); err != nil {
 		log.WithContext(ctx).Errorf("startup sweep of stale instances: %v", err)
@@ -223,6 +228,14 @@ func (c *Controller) InstanceID() string {
 	return c.id
 }
 
+// SetOnInstanceIDChange registers an optional callback invoked whenever this
+// controller registers or re-registers under a new peer-liveness instance ID.
+func (c *Controller) SetOnInstanceIDChange(fn func(string)) {
+	c.mu.Lock()
+	c.onInstanceIDChange = fn
+	c.mu.Unlock()
+}
+
 func (c *Controller) run(ctx context.Context, done chan<- struct{}, lastSweep time.Time) {
 	defer close(done)
 
@@ -285,8 +298,12 @@ func (c *Controller) reRegister(ctx context.Context) error {
 	c.mu.Lock()
 	c.id = newID
 	c.pendingReRegister = true
+	onChange := c.onInstanceIDChange
 	sessions := c.sessions()
 	c.mu.Unlock()
+	if onChange != nil {
+		onChange(newID)
+	}
 
 	return c.writeSessions(ctx, newID, sessions)
 }

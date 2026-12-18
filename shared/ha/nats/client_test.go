@@ -303,6 +303,8 @@ func TestClientCloseIsIdempotent(t *testing.T) {
 	assert.False(t, client.Status().Connected)
 	assert.Nil(t, client.Conn())
 	assert.ErrorIs(t, client.Publish("test.subject", []byte("hi")), ErrClientClosed)
+	_, reqErr := client.RequestWithContext(context.Background(), "test.subject", []byte("hi"))
+	assert.ErrorIs(t, reqErr, ErrClientClosed)
 }
 
 func TestClientRegisterReconnectHandler(t *testing.T) {

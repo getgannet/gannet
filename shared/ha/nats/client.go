@@ -471,6 +471,20 @@ func (c *Client) Subscribe(subject string, cb natsgo.MsgHandler) (*natsgo.Subscr
 	return sub, nil
 }
 
+// RequestWithContext sends a NATS Core request on subject and waits for a reply until
+// ctx expires, redacting any credentials from returned errors.
+func (c *Client) RequestWithContext(ctx context.Context, subject string, data []byte) (*natsgo.Msg, error) {
+	nc := c.Conn()
+	if nc == nil {
+		return nil, ErrClientClosed
+	}
+	msg, err := nc.RequestWithContext(ctx, subject, data)
+	if err != nil {
+		return nil, redact.Error(err)
+	}
+	return msg, nil
+}
+
 // Close drains pending messages when connected and closes the NATS connection.
 // Close is safe to call multiple times and from multiple goroutines.
 func (c *Client) Close() error {
