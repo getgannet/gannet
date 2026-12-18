@@ -39,6 +39,11 @@ jobs:
 
       - name: Test management and shared management
         shell: bash
+        env:
+          # GitHub Actions runners are ephemeral VMs, and concurrent container
+          # startups in management/server/cache occasionally race on Ryuk's
+          # reaper port check ("wait for reaper ...: no port to wait for").
+          TESTCONTAINERS_RYUK_DISABLED: "true"
         run: |
           set -euo pipefail
 
