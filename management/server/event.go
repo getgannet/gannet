@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"time"
 
@@ -67,18 +68,26 @@ func (am *DefaultAccountManager) StoreEvent(ctx context.Context, initiatorID, ta
 		return
 	}
 	eventStore := am.eventStore
+	metaCopy := maps.Clone(meta)
 	save := func(ctx context.Context) {
-		_, err := eventStore.Save(ctx, &activity.Event{
+		event := &activity.Event{
 			Timestamp:   time.Now().UTC(),
 			Activity:    activityID.(activity.Activity),
 			InitiatorID: initiatorID,
 			TargetID:    targetID,
 			AccountID:   accountID,
-			Meta:        meta,
-		})
+			Meta:        metaCopy,
+		}
+		hookEvent := event.Copy()
+		saved, err := eventStore.Save(ctx, event)
 		if err != nil {
 			log.WithContext(ctx).Errorf("received an error while storing an activity event, error: %s", err)
+			return
 		}
+		if saved != nil {
+			hookEvent.ID = saved.ID
+		}
+		am.runEventHooks(hookEvent)
 	}
 	if activityID == activity.CustomDomainValidationExpired {
 		// The domain is already deleted; shutdown must allow its audit write to finish.

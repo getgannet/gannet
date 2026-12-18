@@ -904,9 +904,21 @@ func (s *Server) prepareLoginResponse(ctx context.Context, peer *nbpeer.Peer, ne
 		}
 	}
 
+	var peerGroups []string
+	if s.accountManager != nil && s.accountManager.GetStore() != nil {
+		if groups, gErr := s.accountManager.GetStore().GetPeerGroupIDs(ctx, store.LockingStrengthNone, peer.AccountID, peer.ID); gErr == nil {
+			peerGroups = groups
+		} else {
+			log.WithContext(ctx).Debugf("get peer groups for login flow config: %v", gErr)
+		}
+	}
+
+	nbConfig := toNetbirdConfig(s.config, nil, relayToken, settings.Extra, types.TwinAccountSettings(settings))
+	nbConfig = extendNetBirdConfig(peer.AccountID, peer.ID, peerGroups, nbConfig, settings.Extra)
+
 	// if peer has reached this point then it has logged in
 	loginResp := &proto.LoginResponse{
-		NetbirdConfig: toNetbirdConfig(s.config, nil, relayToken, nil, types.TwinAccountSettings(settings)),
+		NetbirdConfig: nbConfig,
 		PeerConfig:    toPeerConfig(types.TwinPeer(peer), types.TwinNetwork(network), s.networkMapController.GetDNSDomain(settings), types.TwinAccountSettings(settings), s.config.HttpConfig, s.config.DeviceAuthorizationFlow, enableSSH, false),
 		Checks:        toProtocolChecks(ctx, postureChecks),
 	}
@@ -978,6 +990,10 @@ func (s *Server) IsHealthy(ctx context.Context, req *proto.Empty) (*proto.Empty,
 
 // sendInitialSync sends initial proto.SyncResponse to the peer requesting synchronization
 func (s *Server) sendInitialSync(ctx context.Context, peerKey wgtypes.Key, peer *nbpeer.Peer, networkMap *types.NetworkMap, postureChecks []*nmdata.PostureChecks, srv proto.ManagementService_SyncServer, dnsFwdPort int64, settings *types.Settings, onChallengeStamped func()) error {
+	if accountIDFromContext(ctx) == "" && peer != nil && peer.AccountID != "" {
+		//nolint:staticcheck
+		ctx = context.WithValue(ctx, nbContext.AccountIDKey, peer.AccountID)
+	}
 	var err error
 	var turnToken *Token
 
@@ -1023,7 +1039,12 @@ func (s *Server) sendInitialSync(ctx context.Context, peerKey wgtypes.Key, peer 
 		// stops doing duplicate work. Deferred until the client-side
 		// decoder lands and there's a real deployment of capability=3 peers
 		// worth optimizing for.
-		freshPeer, components, freshPostureChecks, freshDnsFwdPort, err := s.networkMapController.GetValidatedPeerWithComponents(ctx, false, peer.AccountID, peer)
+		isRequiresApproval, _, err := s.integratedPeerValidator.IsNotValidPeer(ctx, peer.AccountID, peer, peerGroups, settings.Extra)
+		if err != nil {
+			log.WithContext(ctx).Errorf("failed to validate peer %s on initial sync: %v", peer.ID, err)
+			return status.Errorf(codes.Internal, "failed to build initial sync envelope")
+		}
+		freshPeer, components, freshPostureChecks, freshDnsFwdPort, err := s.networkMapController.GetValidatedPeerWithComponents(ctx, isRequiresApproval, peer.AccountID, peer)
 		if err != nil {
 			log.WithContext(ctx).Errorf("failed to build components for peer %s on initial sync: %v", peer.ID, err)
 			return status.Errorf(codes.Internal, "failed to build initial sync envelope")

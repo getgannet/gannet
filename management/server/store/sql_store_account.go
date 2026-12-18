@@ -19,9 +19,12 @@ import (
 
 	nbdns "github.com/netbirdio/netbird/dns"
 	agentNetworkTypes "github.com/netbirdio/netbird/management/internals/modules/agentnetwork/types"
+	"github.com/netbirdio/netbird/management/internals/modules/edr"
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
+	"github.com/netbirdio/netbird/management/internals/modules/idppull"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/domain"
 	rpservice "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
+	"github.com/netbirdio/netbird/management/internals/modules/scim"
 	resourceTypes "github.com/netbirdio/netbird/management/server/networks/resources/types"
 	routerTypes "github.com/netbirdio/netbird/management/server/networks/routers/types"
 	networkTypes "github.com/netbirdio/netbird/management/server/networks/types"
@@ -189,6 +192,18 @@ func (s *SqlStore) DeleteAccount(ctx context.Context, account *types.Account) er
 			return err
 		}
 
+		if err := deleteAccountEDR(tx, account.Id); err != nil {
+			return err
+		}
+
+		if err := deleteAccountSCIM(tx, account.Id); err != nil {
+			return err
+		}
+
+		if err := deleteAccountIdpPull(tx, account.Id); err != nil {
+			return err
+		}
+
 		result = tx.Delete(&nbpeer.Connection{}, "account_id = ?", account.Id)
 		if result.Error != nil {
 			return result.Error
@@ -217,6 +232,49 @@ func deleteAccountExitNodes(tx *gorm.DB, accountID string) error {
 		return err
 	}
 	return tx.Delete(&exitnodes.ExitNode{}, "account_id = ?", accountID).Error
+}
+
+// deleteAccountEDR removes the account's EDR integrations, cached devices, and peer bypasses.
+func deleteAccountEDR(tx *gorm.DB, accountID string) error {
+	if err := tx.Delete(&edr.PeerBypass{}, "account_id = ?", accountID).Error; err != nil {
+		return err
+	}
+	if err := tx.Delete(&edr.Device{}, "account_id = ?", accountID).Error; err != nil {
+		return err
+	}
+	return tx.Delete(&edr.Integration{}, "account_id = ?", accountID).Error
+}
+
+// deleteAccountSCIM removes the account's SCIM integrations, sync logs, and mappings.
+func deleteAccountSCIM(tx *gorm.DB, accountID string) error {
+	models := []any{
+		&scim.SyncLog{},
+		&scim.UserMapping{},
+		&scim.GroupMapping{},
+		&scim.Integration{},
+	}
+	for _, model := range models {
+		if err := tx.Delete(model, "account_id = ?", accountID).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteAccountIdpPull removes the account's pull-based IdP integrations, sync logs, and mappings.
+func deleteAccountIdpPull(tx *gorm.DB, accountID string) error {
+	models := []any{
+		&idppull.SyncLog{},
+		&idppull.UserMapping{},
+		&idppull.GroupMapping{},
+		&idppull.Integration{},
+	}
+	for _, model := range models {
+		if err := tx.Delete(model, "account_id = ?", accountID).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // deleteAgentNetworkAccountConfig removes the account's agent network configuration. These

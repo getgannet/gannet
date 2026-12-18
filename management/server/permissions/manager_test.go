@@ -137,3 +137,124 @@ func TestGetPermissionsByRoleIncludesSubmodules(t *testing.T) {
 	require.True(t, ok, "permissions map should contain the providers submodule")
 	assert.True(t, providers[operations.Delete], "admin should delete on the providers submodule")
 }
+
+func TestTrafficEventsModulePermissions(t *testing.T) {
+	manager := NewManager(nil)
+	ctx := context.Background()
+	allOperations := []operations.Operation{operations.Read, operations.Create, operations.Update, operations.Delete}
+
+	for _, role := range []types.UserRole{types.UserRoleOwner, types.UserRoleAdmin} {
+		rp := roles.RolesMap[role]
+		for _, op := range allOperations {
+			assert.True(t, manager.ValidateRoleModuleAccess(ctx, "account", rp, modules.TrafficEvents, op),
+				"role %s must have %s on traffic_events", role, op)
+		}
+	}
+
+	auditor := roles.RolesMap[types.UserRoleAuditor]
+	assert.True(t, manager.ValidateRoleModuleAccess(ctx, "account", auditor, modules.TrafficEvents, operations.Read),
+		"auditor must have read on traffic_events")
+	for _, op := range []operations.Operation{operations.Create, operations.Update, operations.Delete} {
+		assert.False(t, manager.ValidateRoleModuleAccess(ctx, "account", auditor, modules.TrafficEvents, op),
+			"auditor must not have %s on traffic_events", op)
+	}
+
+	deniedRoles := []types.UserRole{
+		types.UserRoleUser,
+		types.UserRoleNetworkAdmin,
+		types.UserRoleAgentNetworkAdmin,
+		types.UserRoleUsageViewer,
+		types.UserRoleBillingAdmin,
+	}
+	for _, role := range deniedRoles {
+		rp := roles.RolesMap[role]
+		for _, op := range allOperations {
+			assert.False(t, manager.ValidateRoleModuleAccess(ctx, "account", rp, modules.TrafficEvents, op),
+				"role %s must not have %s on traffic_events", role, op)
+		}
+	}
+
+	auditorPerms, err := manager.GetPermissionsByRole(ctx, types.UserRoleAuditor)
+	require.NoError(t, err)
+	tePerms, ok := auditorPerms[modules.TrafficEvents]
+	require.True(t, ok, "GetPermissionsByRole must include traffic_events")
+	assert.True(t, tePerms[operations.Read])
+	assert.False(t, tePerms[operations.Update])
+}
+
+func TestIdpModulePermissions(t *testing.T) {
+	manager := NewManager(nil)
+	ctx := context.Background()
+
+	cases := []struct {
+		role   types.UserRole
+		read   bool
+		create bool
+		update bool
+		delete bool
+	}{
+		{types.UserRoleOwner, true, true, true, true},
+		{types.UserRoleAdmin, true, true, true, true},
+		{types.UserRoleAuditor, true, false, false, false},
+		{types.UserRoleUser, false, false, false, false},
+		{types.UserRoleNetworkAdmin, false, false, false, false},
+		{types.UserRoleBillingAdmin, false, false, false, false},
+		{types.UserRoleAgentNetworkAdmin, false, false, false, false},
+		{types.UserRoleUsageViewer, false, false, false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(string(tc.role), func(t *testing.T) {
+			perms, err := manager.GetPermissionsByRole(ctx, tc.role)
+			require.NoError(t, err)
+			idpPerms, ok := perms[modules.Idp]
+			require.True(t, ok, "idp module must be present in permissions map")
+			assert.Equal(t, tc.read, idpPerms[operations.Read], "read")
+			assert.Equal(t, tc.create, idpPerms[operations.Create], "create")
+			assert.Equal(t, tc.update, idpPerms[operations.Update], "update")
+			assert.Equal(t, tc.delete, idpPerms[operations.Delete], "delete")
+		})
+	}
+}
+
+func TestEventStreamingPermissionsByRole(t *testing.T) {
+	manager := NewManager(nil)
+	ctx := context.Background()
+	allOperations := []operations.Operation{operations.Read, operations.Create, operations.Update, operations.Delete}
+
+	for _, roleName := range []types.UserRole{types.UserRoleOwner, types.UserRoleAdmin} {
+		perms, err := manager.GetPermissionsByRole(ctx, roleName)
+		require.NoError(t, err)
+		modPerms, ok := perms[modules.EventStreaming]
+		require.True(t, ok, "role %s should expose event_streaming module", roleName)
+		for _, op := range allOperations {
+			assert.True(t, modPerms[op], "role %s should allow %s on event_streaming", roleName, op)
+		}
+	}
+
+	auditorPerms, err := manager.GetPermissionsByRole(ctx, types.UserRoleAuditor)
+	require.NoError(t, err)
+	auditorES, ok := auditorPerms[modules.EventStreaming]
+	require.True(t, ok, "auditor should expose event_streaming module")
+	assert.True(t, auditorES[operations.Read], "auditor should read event_streaming")
+	assert.False(t, auditorES[operations.Create], "auditor must not create event_streaming")
+	assert.False(t, auditorES[operations.Update], "auditor must not update event_streaming")
+	assert.False(t, auditorES[operations.Delete], "auditor must not delete event_streaming")
+
+	deniedRoles := []types.UserRole{
+		types.UserRoleUser,
+		types.UserRoleNetworkAdmin,
+		types.UserRoleBillingAdmin,
+		types.UserRoleAgentNetworkAdmin,
+		types.UserRoleUsageViewer,
+	}
+	for _, roleName := range deniedRoles {
+		perms, err := manager.GetPermissionsByRole(ctx, roleName)
+		require.NoError(t, err)
+		modPerms, ok := perms[modules.EventStreaming]
+		require.True(t, ok, "role %s should expose event_streaming module", roleName)
+		for _, op := range allOperations {
+			assert.False(t, modPerms[op], "role %s must not allow %s on event_streaming", roleName, op)
+		}
+	}
+}

@@ -12,8 +12,6 @@ import (
 	nbversion "github.com/netbirdio/netbird/version"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	integrationsConfig "github.com/netbirdio/management-integrations/integrations/config"
-
 	auth "github.com/netbirdio/netbird/shared/sessionauth"
 
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map/controller/cache"
@@ -172,7 +170,7 @@ func ToSyncResponse(ctx context.Context, config *nbconfig.Config, httpConfig *nb
 	}
 
 	nbConfig := toNetbirdConfig(config, turnCredentials, relayCredentials, extraSettings, settings)
-	extendedConfig := integrationsConfig.ExtendNetBirdConfig(peer.ID, peerGroups, nbConfig, extraSettings)
+	extendedConfig := extendNetBirdConfig(accountIDFromContext(ctx), peer.ID, peerGroups, nbConfig, extraSettings)
 	response.NetbirdConfig = extendedConfig
 
 	remotePeers := make([]*proto.RemotePeerConfig, 0, len(networkMap.Peers)+len(networkMap.OfflinePeers))

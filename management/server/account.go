@@ -119,6 +119,9 @@ type DefaultAccountManager struct {
 
 	deletionHooksMu sync.RWMutex
 	deletionHooks   []account.DeletionHook
+
+	eventHooksMu sync.RWMutex
+	eventHooks   []func(*activity.Event)
 }
 
 var _ account.Manager = (*DefaultAccountManager)(nil)
@@ -163,6 +166,30 @@ func (am *DefaultAccountManager) runAccountDeletionHooks(ctx context.Context, ac
 		}
 	}
 	return nil
+}
+
+// AddEventHook registers a listener invoked after an audit activity event is persisted.
+// Panics if hook is nil so startup wiring bugs surface immediately.
+func (am *DefaultAccountManager) AddEventHook(hook func(*activity.Event)) {
+	if hook == nil {
+		panic("nil activity event hook")
+	}
+	am.eventHooksMu.Lock()
+	defer am.eventHooksMu.Unlock()
+	am.eventHooks = append(am.eventHooks, hook)
+}
+
+func (am *DefaultAccountManager) runEventHooks(event *activity.Event) {
+	if event == nil {
+		return
+	}
+	am.eventHooksMu.RLock()
+	hooks := slices.Clone(am.eventHooks)
+	am.eventHooksMu.RUnlock()
+
+	for _, hook := range hooks {
+		hook(event.Copy())
+	}
 }
 
 func isUniqueConstraintError(err error) bool {
@@ -417,17 +444,20 @@ func (am *DefaultAccountManager) UpdateAccountSettings(ctx context.Context, acco
 		}
 		effectiveOldNetworkRange = prefixFromIPNet(network.Net)
 
-		if oldSettings.Extra != nil && newSettings.Extra != nil &&
-			oldSettings.Extra.PeerApprovalEnabled && !newSettings.Extra.PeerApprovalEnabled {
-			approvedCount, err := transaction.ApproveAccountPeers(ctx, accountID)
-			if err != nil {
-				return fmt.Errorf("failed to approve pending peers: %w", err)
-			}
+		oldPeerApprovalEnabled := oldSettings.Extra != nil && oldSettings.Extra.PeerApprovalEnabled
+		newPeerApprovalEnabled := newSettings.Extra != nil && newSettings.Extra.PeerApprovalEnabled
+		if newSettings.Extra != nil && oldPeerApprovalEnabled != newPeerApprovalEnabled {
+			if oldPeerApprovalEnabled {
+				approvedCount, err := transaction.ApproveAccountPeers(ctx, accountID)
+				if err != nil {
+					return fmt.Errorf("approve pending peers: %w", err)
+				}
 
-			if approvedCount > 0 {
-				log.WithContext(ctx).Debugf("approved %d pending peers in account %s", approvedCount, accountID)
-				updateAccountPeers = true
+				if approvedCount > 0 {
+					log.WithContext(ctx).Debugf("approved %d pending peers in account %s", approvedCount, accountID)
+				}
 			}
+			updateAccountPeers = true
 		}
 
 		if newSettings.NetworkRange.IsValid() && newSettings.NetworkRange != effectiveOldNetworkRange {
@@ -513,6 +543,7 @@ func (am *DefaultAccountManager) UpdateAccountSettings(ctx context.Context, acco
 	am.handleRoutingPeerDNSResolutionSettings(ctx, oldSettings, newSettings, userID, accountID)
 	am.handleLazyConnectionSettings(ctx, oldSettings, newSettings, userID, accountID)
 	am.handlePeerLoginExpirationSettings(ctx, oldSettings, newSettings, userID, accountID)
+	am.handlePeerApprovalSettings(ctx, oldSettings, newSettings, userID, accountID)
 	am.handleGroupsPropagationSettings(ctx, oldSettings, newSettings, userID, accountID)
 	am.handleAutoUpdateVersionSettings(ctx, oldSettings, newSettings, userID, accountID)
 	am.handleAutoUpdateAlwaysSettings(ctx, oldSettings, newSettings, userID, accountID)
@@ -743,6 +774,20 @@ func (am *DefaultAccountManager) handlePeerLoginExpirationSettings(ctx context.C
 		am.peerLoginExpiry.Cancel(ctx, []string{accountID})
 		am.schedulePeerLoginExpiration(ctx, accountID)
 	}
+}
+
+func (am *DefaultAccountManager) handlePeerApprovalSettings(ctx context.Context, oldSettings, newSettings *types.Settings, userID, accountID string) {
+	oldEnabled := oldSettings.Extra != nil && oldSettings.Extra.PeerApprovalEnabled
+	newEnabled := newSettings.Extra != nil && newSettings.Extra.PeerApprovalEnabled
+	if oldEnabled == newEnabled {
+		return
+	}
+
+	event := activity.AccountPeerApprovalEnabled
+	if !newEnabled {
+		event = activity.AccountPeerApprovalDisabled
+	}
+	am.StoreEvent(ctx, userID, accountID, accountID, event, nil)
 }
 
 func (am *DefaultAccountManager) handleGroupsPropagationSettings(ctx context.Context, oldSettings, newSettings *types.Settings, userID, accountID string) {

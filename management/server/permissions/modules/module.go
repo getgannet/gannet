@@ -14,13 +14,17 @@ const (
 	Dns               Module = "dns"
 	Nameservers       Module = "nameservers"
 	Events            Module = "events"
+	TrafficEvents     Module = "traffic_events"
+	EventStreaming    Module = "event_streaming"
 	Policies          Module = "policies"
 	Routes            Module = "routes"
 	Users             Module = "users"
 	SetupKeys         Module = "setup_keys"
 	Pats              Module = "pats"
 	IdentityProviders Module = "identity_providers"
+	Idp               Module = "idp"
 	Services          Module = "services"
+	Edr               Module = "edr"
 	AgentNetwork      Module = "agent_network"
 
 	// Agent Network submodules. A role may grant one of these directly
@@ -45,13 +49,17 @@ var All = map[Module]struct{}{
 	Dns:               {},
 	Nameservers:       {},
 	Events:            {},
+	TrafficEvents:     {},
+	EventStreaming:    {},
 	Policies:          {},
 	Routes:            {},
 	Users:             {},
 	SetupKeys:         {},
 	Pats:              {},
 	IdentityProviders: {},
+	Idp:               {},
 	Services:          {},
+	Edr:               {},
 	AgentNetwork:      {},
 
 	AgentNetworkProviders:  {},

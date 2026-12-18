@@ -3,29 +3,38 @@ package server
 import (
 	"context"
 	"os"
+	"sync"
 
 	log "github.com/sirupsen/logrus"
 
-	"github.com/netbirdio/management-integrations/integrations"
-
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
+	"github.com/netbirdio/netbird/management/internals/modules/edr"
+	edrmanager "github.com/netbirdio/netbird/management/internals/modules/edr/manager"
+	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
+	eventstreamingmanager "github.com/netbirdio/netbird/management/internals/modules/eventstreaming/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
 	exitnodesmanager "github.com/netbirdio/netbird/management/internals/modules/exitnodes/manager"
+	"github.com/netbirdio/netbird/management/internals/modules/notifications"
+	notificationsmanager "github.com/netbirdio/netbird/management/internals/modules/notifications/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/peers"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/domain/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/proxy"
 	proxymanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/proxy/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
 	nbreverseproxy "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service/manager"
+	"github.com/netbirdio/netbird/management/internals/modules/trafficflow"
+	trafficflowmanager "github.com/netbirdio/netbird/management/internals/modules/trafficflow/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/zones"
 	zonesManager "github.com/netbirdio/netbird/management/internals/modules/zones/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/zones/records"
 	recordsManager "github.com/netbirdio/netbird/management/internals/modules/zones/records/manager"
+	nbgrpc "github.com/netbirdio/netbird/management/internals/shared/grpc"
 	"github.com/netbirdio/netbird/management/server"
 	"github.com/netbirdio/netbird/management/server/account"
 	"github.com/netbirdio/netbird/management/server/geolocation"
 	"github.com/netbirdio/netbird/management/server/groups"
 	"github.com/netbirdio/netbird/management/server/idp"
+	"github.com/netbirdio/netbird/management/server/integrations/integrated_validator/validator"
 	"github.com/netbirdio/netbird/management/server/networks"
 	"github.com/netbirdio/netbird/management/server/networks/resources"
 	"github.com/netbirdio/netbird/management/server/networks/routers"
@@ -72,7 +81,7 @@ func (s *BaseServer) UsersManager() users.Manager {
 
 func (s *BaseServer) SettingsManager() settings.Manager {
 	return Create(s, func() settings.Manager {
-		extraSettingsManager := integrations.NewManager(s.EventStore())
+		extraSettingsManager := s.TrafficFlowManager().ExtraSettingsManager()
 
 		idpConfig := settings.IdpConfig{}
 		if s.Config.EmbeddedIdP != nil && s.Config.EmbeddedIdP.Enabled {
@@ -107,6 +116,28 @@ func (s *BaseServer) AccountManager() account.Manager {
 		s.AfterInit(func(s *BaseServer) {
 			accountManager.SetServiceManager(s.ServiceManager())
 			accountManager.AddAccountDeletionHook(s.AgentNetworkManager().RemoveAccountGateway)
+			accountManager.AddAccountDeletionHook(s.SCIMManager().OnAccountDeleted)
+			accountManager.AddAccountDeletionHook(s.IdpPullManager().OnAccountDeleted)
+			accountManager.AddAccountDeletionHook(s.EventStreamingManager().DeleteAccountIntegrations)
+			notifMgr := s.NotificationsManager()
+			accountManager.AddEventHook(notifMgr.NotifyEvent)
+			accountManager.AddAccountDeletionHook(notifMgr.DeleteAccountChannels)
+
+			edrMgr := s.edrManagerImpl()
+			edrMgr.SetAccountManager(accountManager)
+			if iv, ok := s.IntegratedValidator().(*validator.IntegratedValidatorImpl); ok {
+				iv.SetEDRValidator(edrMgr)
+				edrMgr.SetPeerValidationChangeNotifier(iv.NotifyPeerValidationChanged)
+				edrMgr.SetPeerInvalidationNotifier(iv.NotifyPeersInvalidated)
+			}
+			accountManager.AddAccountDeletionHook(edrMgr.DeleteAccountData)
+
+			tfMgr := s.TrafficFlowManager()
+			tfMgr.AddEventHook(forwardTrafficEventToStreaming(s.EventStreamingDispatcher()))
+			accountManager.AddAccountDeletionHook(tfMgr.DeleteAccountData)
+			if secretsMgr, ok := s.SecretsManager().(*nbgrpc.TimeBasedAuthSecretsManager); ok {
+				tfMgr.SetOnFlowSettingsChanged(secretsMgr.PushFlowConfig)
+			}
 		})
 
 		return accountManager
@@ -236,6 +267,41 @@ func (s *BaseServer) ExitNodesManager() exitnodes.Manager {
 	})
 }
 
+// EventStreamingRepository returns the encrypted SQL repository for event streaming integrations.
+func (s *BaseServer) EventStreamingRepository() eventstreaming.Repository {
+	return Create(s, func() eventstreaming.Repository {
+		// Ensure core store migrations have run before queries hit event_streaming_integrations.
+		_ = s.Store()
+		return eventstreaming.NewRepository(s.DBConn(), s.FieldEncrypt())
+	})
+}
+
+// EventStreamingDispatcher returns the bounded async dispatcher that delivers saved audit events.
+func (s *BaseServer) EventStreamingDispatcher() *eventstreaming.Dispatcher {
+	return Create(s, func() *eventstreaming.Dispatcher {
+		dispatcher := eventstreaming.NewDispatcher(s.EventStreamingRepository(), eventstreaming.DispatcherOptions{
+			Meter:             s.Metrics().GetMeter(),
+			ValidationOptions: eventstreaming.DefaultValidationOptions(),
+		})
+		s.eventStreamingStop = dispatcher.Stop
+		s.OnStop(dispatcher.Stop)
+		return dispatcher
+	})
+}
+
+// EventStreamingManager returns the permission-checked manager for event streaming integrations.
+func (s *BaseServer) EventStreamingManager() eventstreaming.Manager {
+	return Create(s, func() eventstreaming.Manager {
+		return eventstreamingmanager.NewManager(
+			s.EventStreamingRepository(),
+			s.EventStreamingDispatcher(),
+			s.AccountManager(),
+			s.PermissionsManager(),
+			eventstreaming.DefaultValidationOptions(),
+		)
+	})
+}
+
 func (s *BaseServer) RecordsManager() records.Manager {
 	return Create(s, func() records.Manager {
 		return recordsManager.NewManager(s.Store(), s.AccountManager(), s.PermissionsManager())
@@ -262,5 +328,52 @@ func (s *BaseServer) ReverseProxyDomainManager() *manager.Manager {
 	return Create(s, func() *manager.Manager {
 		m := manager.NewManager(s.Store(), s.ProxyManager(), s.PermissionsManager(), s.AccountManager())
 		return &m
+	})
+}
+
+// NotificationsManager returns the audit notifications manager backed by the shared DB connection.
+func (s *BaseServer) NotificationsManager() notifications.Manager {
+	return Create(s, func() notifications.Manager {
+		repo := notificationsmanager.NewRepository(s.DBConn(), s.FieldEncrypt())
+		cfg := notificationsmanager.ConfigFromEnv(s.Config.SMTP)
+		mgr := notificationsmanager.NewManager(repo, s.PermissionsManager(), s.AccountManager(), cfg)
+		s.notificationsStop = mgr.Close
+		s.OnStop(mgr.Close)
+		return mgr
+	})
+}
+
+// EDRManager returns the EDR and MDM integrations manager backed by the shared DB connection.
+func (s *BaseServer) EDRManager() edr.Manager {
+	return s.edrManagerImpl()
+}
+
+func (s *BaseServer) edrManagerImpl() *edrmanager.Impl {
+	return Create(s, func() *edrmanager.Impl {
+		repo := edrmanager.NewRepository(s.DBConn(), s.FieldEncrypt())
+		mgr := edrmanager.NewManager(repo, s.Store(), s.PermissionsManager())
+		s.edrStop = mgr.Stop
+		s.OnStop(mgr.Stop)
+		return mgr
+	})
+}
+
+// TrafficFlowManager returns the traffic-flow logging and gRPC receiver manager backed by the shared DB connection.
+func (s *BaseServer) TrafficFlowManager() trafficflow.Manager {
+	return Create(s, func() trafficflow.Manager {
+		repo := trafficflowmanager.NewRepository(s.DBConn())
+		cfg := trafficflowmanager.ConfigFromEnv(s.Config, s.mgmtPort)
+		mgr := trafficflowmanager.NewManager(repo, s.Store(), s.PermissionsManager(), s.GeoLocationManager(), cfg)
+		restore := nbgrpc.SetFlowConfigProvider(mgr)
+		var stopOnce sync.Once
+		stop := func() {
+			stopOnce.Do(func() {
+				restore()
+				mgr.Close()
+			})
+		}
+		s.trafficFlowStop = stop
+		s.OnStop(stop)
+		return mgr
 	})
 }

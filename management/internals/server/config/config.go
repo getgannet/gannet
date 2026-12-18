@@ -59,6 +59,10 @@ type Config struct {
 
 	AgentNetwork AgentNetwork
 
+	SMTP *SMTPConfig
+
+	TrafficFlow *TrafficFlowConfig
+
 	// disable default all-to-all policy
 	DisableDefaultPolicy bool
 
@@ -248,4 +252,29 @@ type ReverseProxy struct {
 	// AccessLogCleanupIntervalHours specifies how often (in hours) to run the cleanup routine.
 	// Defaults to 24 hours if not set or set to 0.
 	AccessLogCleanupIntervalHours int
+}
+
+// SMTPConfig holds optional SMTP settings for email audit notifications.
+// Environment variables (NB_SMTP_HOST, NB_SMTP_PORT, NB_SMTP_USERNAME,
+// NB_SMTP_PASSWORD, NB_SMTP_FROM, NB_SMTP_TLS) take precedence over values here.
+type SMTPConfig struct {
+	Host     string
+	Port     uint16
+	Username string
+	Password string
+	From     string
+	TLS      *bool
+}
+
+// TrafficFlowConfig holds optional settings for traffic-flow event collection and retention.
+// Environment variables (NB_FLOW_RECEIVER_URL, NB_TRAFFIC_EVENTS_RETENTION_DAYS,
+// NB_TRAFFIC_EVENTS_CLEANUP_INTERVAL_HOURS, NB_FLOW_INTERVAL, NB_FLOW_TOKEN_TTL,
+// NB_TRAFFIC_EVENTS_QUEUE_SIZE) take precedence over values here.
+type TrafficFlowConfig struct {
+	ReceiverURL          string
+	RetentionDays        int
+	CleanupIntervalHours int
+	Interval             util.Duration
+	TokenTTL             util.Duration
+	QueueSize            int
 }

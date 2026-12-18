@@ -86,8 +86,13 @@ type BaseServer struct {
 	letsEncryptListenAddress    string
 	autoResolveDomains          bool
 
-	proxyAuthClose    func()
-	domainCleanupStop func()
+	proxyAuthClose     func()
+	domainCleanupStop  func()
+	notificationsStop  func()
+	idpPullStop        func()
+	edrStop            func()
+	trafficFlowStop    func()
+	eventStreamingStop func()
 
 	// grpcExtensions holds additional gRPC services, interceptors, and shutdown
 	// hooks registered by external modules via RegisterGRPCExtension. Populated
@@ -398,6 +403,21 @@ func (s *BaseServer) Stop() error {
 	hooksCtx, cancelHooks := context.WithDeadline(ctx, deadline.Add(-shutdownIdPReserve))
 	runExtensionShutdownHooks(hooksCtx, s.grpcExtensions)
 	cancelHooks()
+	if s.notificationsStop != nil {
+		s.notificationsStop()
+	}
+	if s.idpPullStop != nil {
+		s.idpPullStop()
+	}
+	if s.edrStop != nil {
+		s.edrStop()
+	}
+	if s.trafficFlowStop != nil {
+		s.trafficFlowStop()
+	}
+	if s.eventStreamingStop != nil {
+		s.eventStreamingStop()
+	}
 	s.stopHAWorkers()
 	s.closeHADependencies()
 	_ = s.Store().Close(ctx)
@@ -485,7 +505,8 @@ func (s *BaseServer) handlerFunc(_ context.Context, gRPCHandler *grpc.Server, ht
 		case request.ProtoMajor == 2 && (strings.HasPrefix(request.Header.Get("Content-Type"), "application/grpc") ||
 			strings.HasPrefix(request.Header.Get("Content-Type"), "application/grpc+proto")):
 			gRPCHandler.ServeHTTP(writer, request)
-		case request.URL.Path == wsproxy.ProxyPath+wsproxy.ManagementComponent:
+		case request.URL.Path == wsproxy.ProxyPath+wsproxy.ManagementComponent ||
+			request.URL.Path == wsproxy.ProxyPath+wsproxy.FlowComponent:
 			wsProxy.Handler().ServeHTTP(writer, request)
 		case idpHandler != nil && strings.HasPrefix(request.URL.Path, "/oauth2"):
 			idpHandler.ServeHTTP(writer, request)

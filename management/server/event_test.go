@@ -104,3 +104,37 @@ func TestDefaultAccountManager_GetEvents(t *testing.T) {
 		_ = manager.eventStore.Close(context.Background()) //nolint
 	})
 }
+
+func TestStoreEvent_InvokesEventHooks(t *testing.T) {
+	t.Setenv("NB_EVENT_ACTIVITY_LOG_ENABLED", "true")
+
+	eventStore := &activity.InMemoryEventStore{}
+	manager := &DefaultAccountManager{eventStore: eventStore}
+
+	const total = 10
+	received := make(chan *activity.Event, total)
+	manager.AddEventHook(func(ev *activity.Event) {
+		received <- ev
+	})
+
+	for i := 0; i < total; i++ {
+		manager.StoreEvent(context.Background(), "user-1", "peer-1", "acc-1", activity.PeerAddedByUser, map[string]any{
+			"pending_approval": true,
+		})
+		// Concurrent reads against InMemoryEventStore must remain race-free with event hooks.
+		_, err := eventStore.Get(context.Background(), "acc-1", 0, 50, true)
+		require.NoError(t, err)
+	}
+
+	for i := 0; i < total; i++ {
+		select {
+		case ev := <-received:
+			require.NotNil(t, ev)
+			assert.Equal(t, "acc-1", ev.AccountID)
+			assert.Equal(t, activity.PeerAddedByUser, ev.Activity)
+			assert.Equal(t, true, ev.Meta["pending_approval"])
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for event hook")
+		}
+	}
+}

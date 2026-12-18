@@ -23,13 +23,18 @@ import (
 	"google.golang.org/grpc/keepalive"
 
 	"github.com/netbirdio/netbird/encryption"
+	flowproto "github.com/netbirdio/netbird/flow/proto"
 	"github.com/netbirdio/netbird/formatter/hook"
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
+	edrmanager "github.com/netbirdio/netbird/management/internals/modules/edr/manager"
+	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
+	notificationsmanager "github.com/netbirdio/netbird/management/internals/modules/notifications/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
 	accesslogsmanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs/manager"
 	proxyactivity "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/activity"
 	proxyactivitymanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/activity/manager"
 	rpservice "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
+	trafficflowmanager "github.com/netbirdio/netbird/management/internals/modules/trafficflow/manager"
 	networkmapdb "github.com/netbirdio/netbird/management/internals/network_map_db"
 	networkmapdbfactory "github.com/netbirdio/netbird/management/internals/network_map_db/factory"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
@@ -112,6 +117,21 @@ func (s *BaseServer) DBConn() *db.Conn {
 	})
 }
 
+// FieldEncrypt returns the shared field encryptor built from DataStoreEncryptionKey,
+// or nil when no encryption key is configured.
+func (s *BaseServer) FieldEncrypt() *crypt.FieldEncrypt {
+	return Create(s, func() *crypt.FieldEncrypt {
+		if s.Config.DataStoreEncryptionKey == "" {
+			return nil
+		}
+		fieldEncrypt, err := crypt.NewFieldEncrypt(s.Config.DataStoreEncryptionKey)
+		if err != nil {
+			log.Fatalf("failed to create field encryptor: %v", err)
+		}
+		return fieldEncrypt
+	})
+}
+
 func (s *BaseServer) Store() store.Store {
 	return Create(s, func() store.Store {
 		store, err := store.NewSqlStore(context.Background(), s.DBConn(), s.Metrics(), false)
@@ -119,11 +139,7 @@ func (s *BaseServer) Store() store.Store {
 			log.Fatalf("failed to create store: %v", err)
 		}
 
-		if s.Config.DataStoreEncryptionKey != "" {
-			fieldEncrypt, err := crypt.NewFieldEncrypt(s.Config.DataStoreEncryptionKey)
-			if err != nil {
-				log.Fatalf("failed to create field encryptor: %v", err)
-			}
+		if fieldEncrypt := s.FieldEncrypt(); fieldEncrypt != nil {
 			store.SetFieldEncrypt(fieldEncrypt)
 		}
 
@@ -200,7 +216,7 @@ func (s *BaseServer) EventStore() activity.Store {
 			log.Fatalf("failed to initialize event store: %v", err)
 		}
 
-		return eventStore
+		return eventstreaming.NewHookedStore(eventStore, s.EventStreamingDispatcher())
 	})
 }
 
@@ -222,7 +238,7 @@ func (s *BaseServer) APIHandler() http.Handler {
 			s.GroupsManager(), s.GeoLocationManager(), s.PermissionsManager(), s.SettingsManager(), s.ZonesManager(),
 			s.RecordsManager(), s.NetworkMapController(), s.IdpManager(), s.ServiceManager(), s.ReverseProxyDomainManager(),
 			s.AccessLogsManager(), s.ReverseProxyGRPCServer(), s.Config.ReverseProxy.TrustedHTTPProxies,
-			s.AgentNetworkManager(), nil, s.ExitNodesManager(),
+			s.AgentNetworkManager(), nil, s.ExitNodesManager(), s.EventStreamingManager(),
 		)
 		if err != nil {
 			log.Fatalf("failed to create API handler: %v", err)
@@ -231,11 +247,43 @@ func (s *BaseServer) APIHandler() http.Handler {
 	})
 
 	// A block of its own: a server embedding BaseServer may build the v0 API above itself.
+	_ = CreateNamed(s, "http_notifications", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		notificationsmanager.RegisterEndpoints(apiRouter, s.NotificationsManager())
+		return apiRouter
+	})
+
+	_ = CreateNamed(s, "http_edr", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		edrmanager.RegisterEndpoints(apiRouter, s.EDRManager())
+		return apiRouter
+	})
+
+	_ = CreateNamed(s, "http_traffic_flow", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		trafficflowmanager.RegisterEndpoints(apiRouter, s.TrafficFlowManager())
+		return apiRouter
+	})
+
 	_ = CreateNamed(s, "http_mcp", func() http.Handler {
 		apiRouter := s.ApiRouter()
 		if err := s.registerMCPEndpoints(apiRouter); err != nil {
 			log.Fatalf("failed to register MCP endpoints: %v", err)
 		}
+		return apiRouter
+	})
+
+	_ = CreateNamed(s, "http_scim", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		if err := s.registerSCIMEndpoints(apiRouter); err != nil {
+			log.Fatalf("failed to register SCIM endpoints: %v", err)
+		}
+		return apiRouter
+	})
+
+	_ = CreateNamed(s, "http_idppull", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		s.registerIdpPullEndpoints(apiRouter)
 		return apiRouter
 	})
 
@@ -338,6 +386,9 @@ func (s *BaseServer) GRPCServer() *grpc.Server {
 
 		mgmtProto.RegisterProxyServiceServer(gRPCAPIHandler, s.ReverseProxyGRPCServer())
 		log.Info("ProxyService registered on gRPC server")
+
+		flowproto.RegisterFlowServiceServer(gRPCAPIHandler, s.TrafficFlowManager().GRPCServer())
+		log.Info("FlowService registered on gRPC server")
 
 		// Register services contributed by external modules via the extension seam.
 		registerExtensions(gRPCAPIHandler, s.grpcExtensions)
