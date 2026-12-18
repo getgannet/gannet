@@ -23,6 +23,8 @@ import (
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
 	agentnetworkhandlers "github.com/netbirdio/netbird/management/internals/modules/agentnetwork/handlers"
+	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
+	eventstreamingmanager "github.com/netbirdio/netbird/management/internals/modules/eventstreaming/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
 	exitnodesmanager "github.com/netbirdio/netbird/management/internals/modules/exitnodes/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/zones"
@@ -63,7 +65,7 @@ func NewAPIHandler(ctx context.Context, router *mux.Router, accountManager accou
 	permissionsManager permissions.Manager, settingsManager settings.Manager, zManager zones.Manager, rManager records.Manager,
 	networkMapController network_map.Controller, idpManager idpmanager.Manager, serviceManager service.Manager,
 	reverseProxyDomainManager *manager.Manager, reverseProxyAccessLogsManager accesslogs.Manager, proxyGRPCServer *nbgrpc.ProxyServiceServer,
-	trustedHTTPProxies []netip.Prefix, agentNetworkManager agentnetwork.Manager, proxyTokenRevocationGuard proxytoken.RevocationGuard, exitNodesManager exitnodes.Manager) (http.Handler, error) {
+	trustedHTTPProxies []netip.Prefix, agentNetworkManager agentnetwork.Manager, proxyTokenRevocationGuard proxytoken.RevocationGuard, exitNodesManager exitnodes.Manager, eventStreamingManager eventstreaming.Manager) (http.Handler, error) {
 
 	// Register bypass paths for unauthenticated endpoints
 	if err := bypass.AddBypassPath("/api/instance"); err != nil {
@@ -107,6 +109,9 @@ func NewAPIHandler(ctx context.Context, router *mux.Router, accountManager accou
 	recordsManager.RegisterEndpoints(router, rManager)
 	if exitNodesManager != nil {
 		exitnodesmanager.RegisterEndpoints(router, exitNodesManager)
+	}
+	if eventStreamingManager != nil {
+		eventstreamingmanager.RegisterEndpoints(router, eventStreamingManager)
 	}
 	idp.AddEndpoints(accountManager, router)
 	if agentNetworkManager != nil {
