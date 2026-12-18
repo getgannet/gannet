@@ -57,23 +57,25 @@ func NewSqlStore(ctx context.Context, dataDir string, encryptionKey string) (*St
 }
 
 // NewSqlStoreWithHA creates a new activity Store. When haEnabled is true, it
-// requires PostgreSQL and runs schema migrations through the pinned transactional runner.
+// requires PostgreSQL (before touching disk) and runs schema migrations through
+// the pinned migration runner.
 func NewSqlStoreWithHA(ctx context.Context, dataDir string, encryptionKey string, haEnabled bool) (*Store, error) {
 	fieldEncrypt, err := crypt.NewFieldEncrypt(encryptionKey)
 	if err != nil {
 		return nil, err
 	}
 
-	gormDB, engine, err := initDatabase(ctx, dataDir)
+	engine := resolveStoreEngine()
+	if haEnabled && engine != types.PostgresStoreEngine {
+		return nil, fmt.Errorf("HA mode requires postgres for activity store, got %q", engine)
+	}
+
+	gormDB, err := initDatabase(ctx, dataDir, engine)
 	if err != nil {
 		return nil, fmt.Errorf("initialize database: %w", err)
 	}
 
 	if haEnabled {
-		if engine != types.PostgresStoreEngine {
-			closeGormDB(gormDB)
-			return nil, fmt.Errorf("HA mode requires postgres for activity store, got %q", engine)
-		}
 		if err := runHAMigrations(ctx, gormDB, fieldEncrypt); err != nil {
 			closeGormDB(gormDB)
 			return nil, fmt.Errorf("events HA migration: %w", err)
@@ -104,8 +106,9 @@ func runHAMigrations(ctx context.Context, gormDB *gorm.DB, fieldEncrypt *crypt.F
 	}
 	return runner.Run(ctx, []hamigrate.Step{
 		{
-			Version:     "0001_activity_base_schema",
-			Description: "activity events and deleted users schema",
+			Version:          "0001_activity_base_schema",
+			Description:      "activity events and deleted users schema",
+			NonTransactional: true,
 			Apply: func(mCtx context.Context, tx *gorm.DB) error {
 				if err := migrate(mCtx, fieldEncrypt, tx); err != nil {
 					return err
@@ -284,13 +287,15 @@ func (store *Store) Close(_ context.Context) error {
 	return nil
 }
 
-func initDatabase(ctx context.Context, dataDir string) (*gorm.DB, types.Engine, error) {
-	var dialector gorm.Dialector
-	var storeEngine = types.SqliteStoreEngine
-
-	if engine, ok := os.LookupEnv(storeEngineEnv); ok {
-		storeEngine = types.Engine(engine)
+func resolveStoreEngine() types.Engine {
+	if engine, ok := os.LookupEnv(storeEngineEnv); ok && engine != "" {
+		return types.Engine(engine)
 	}
+	return types.SqliteStoreEngine
+}
+
+func initDatabase(ctx context.Context, dataDir string, storeEngine types.Engine) (*gorm.DB, error) {
+	var dialector gorm.Dialector
 
 	switch storeEngine {
 	case types.SqliteStoreEngine:
@@ -306,25 +311,25 @@ func initDatabase(ctx context.Context, dataDir string) (*gorm.DB, types.Engine, 
 	case types.PostgresStoreEngine:
 		dsn, ok := os.LookupEnv(postgresDsnEnv)
 		if !ok {
-			return nil, "", fmt.Errorf("%s environment variable not set", postgresDsnEnv)
+			return nil, fmt.Errorf("%s environment variable not set", postgresDsnEnv)
 		}
 		dialector = postgres.Open(dsn)
 	default:
-		return nil, "", fmt.Errorf("unsupported store engine: %s", storeEngine)
+		return nil, fmt.Errorf("unsupported store engine: %s", storeEngine)
 	}
 	log.WithContext(ctx).Infof("using %s as activity event store engine", storeEngine)
 
 	gormDB, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
-		return nil, "", fmt.Errorf("open db connection: %w", err)
+		return nil, fmt.Errorf("open db connection: %w", err)
 	}
 
 	configured, err := configureConnectionPool(gormDB, storeEngine)
 	if err != nil {
 		closeGormDB(gormDB)
-		return nil, "", err
+		return nil, err
 	}
-	return configured, storeEngine, nil
+	return configured, nil
 }
 
 func configureConnectionPool(db *gorm.DB, storeEngine types.Engine) (*gorm.DB, error) {

@@ -226,3 +226,119 @@ func TestRunnerValidationAndConcurrentStartup(t *testing.T) {
 	}
 	assert.Equal(t, int32(1), appliedCount.Load(), "concurrent replicas must apply version exactly once")
 }
+
+func TestRunnerNonTransactionalStepRunsOutsideTransaction(t *testing.T) {
+	ctx := context.Background()
+	conn := openTestConn(t)
+
+	runner, err := NewRunner(conn, StoreManagement)
+	require.NoError(t, err)
+
+	// SQLite rejects VACUUM inside an active transaction, mirroring PostgreSQL's
+	// rejection of CREATE INDEX CONCURRENTLY inside BEGIN ... COMMIT.
+	err = runner.Run(ctx, []Step{
+		{
+			Version:     "0001_tx_vacuum_must_fail",
+			Description: "transactional step runs inside an active transaction",
+			Apply: func(_ context.Context, tx *gorm.DB) error {
+				return tx.Exec("VACUUM").Error
+			},
+		},
+	})
+	require.ErrorContains(t, err, "VACUUM", "transactional step must execute inside a SQL transaction")
+
+	// Marking the step NonTransactional runs it on the pinned connection outside
+	// any transaction, records it in schema_migrations, and still runs subsequent
+	// transactional steps + bootstrap atomically.
+	var nonTxCalls atomic.Int32
+	var failTxStep atomic.Bool
+	failTxStep.Store(true)
+
+	steps := []Step{
+		{
+			Version:          "0001_non_tx_base",
+			Description:      "non-transactional base step (VACUUM / CONCURRENTLY safe)",
+			NonTransactional: true,
+			Apply: func(_ context.Context, db *gorm.DB) error {
+				nonTxCalls.Add(1)
+				if err := db.AutoMigrate(&sampleTable{}); err != nil {
+					return err
+				}
+				return db.Exec("VACUUM").Error
+			},
+		},
+		{
+			Version:     "0002_tx_insert",
+			Description: "transactional write after non-tx step",
+			Apply: func(_ context.Context, tx *gorm.DB) error {
+				return tx.Create(&sampleTable{ID: 10, Name: "tx-row"}).Error
+			},
+		},
+		{
+			Version:     "0003_tx_gate",
+			Description: "fails on first run to prove transactional batch rollback",
+			Apply: func(_ context.Context, _ *gorm.DB) error {
+				if failTxStep.Load() {
+					return errors.New("tx batch failed")
+				}
+				return nil
+			},
+		},
+	}
+
+	err = runner.RunWithBootstrap(ctx, steps, func(_ context.Context, tx *gorm.DB) error {
+		return tx.Create(&sampleTable{ID: 11, Name: "boot-row"}).Error
+	})
+	require.ErrorContains(t, err, "tx batch failed")
+	assert.Equal(t, int32(1), nonTxCalls.Load())
+
+	// Non-transactional step 0001 is recorded; transactional steps 0002/0003 rolled back.
+	applied, err := runner.AppliedVersions(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, applied, Version("0001_non_tx_base"))
+	assert.NotContains(t, applied, Version("0002_tx_insert"))
+	assert.NotContains(t, applied, Version("0003_tx_gate"))
+
+	var count int64
+	require.NoError(t, conn.DB(nil).Model(&sampleTable{}).Count(&count).Error)
+	assert.Equal(t, int64(0), count, "rolled-back transactional writes must not persist")
+
+	// Retry skips already-recorded 0001 and commits 0002, 0003, and bootstrap atomically.
+	failTxStep.Store(false)
+	require.NoError(t, runner.RunWithBootstrap(ctx, steps, func(_ context.Context, tx *gorm.DB) error {
+		return tx.Create(&sampleTable{ID: 11, Name: "boot-row"}).Error
+	}))
+	assert.Equal(t, int32(1), nonTxCalls.Load(), "completed non-transactional step must be skipped on replay")
+
+	require.NoError(t, conn.DB(nil).Model(&sampleTable{}).Count(&count).Error)
+	assert.Equal(t, int64(2), count)
+}
+
+func TestWithSessionLockSerializesConcurrentCallers(t *testing.T) {
+	ctx := context.Background()
+	conn := openTestConn(t)
+
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := WithSessionLock(ctx, conn, StoreAuth, func(context.Context) error {
+				cur := active.Add(1)
+				for {
+					prev := maxActive.Load()
+					if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				active.Add(-1)
+				return nil
+			})
+			assert.NoError(t, err)
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, int32(1), maxActive.Load(), "session lock must serialize concurrent callers")
+}

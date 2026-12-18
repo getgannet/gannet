@@ -171,6 +171,12 @@ func TestParseEndpoints(t *testing.T) {
 			wantErr:       true,
 			forbiddenText: "bad%zzpass",
 		},
+		{
+			name:          "unescaped slash in password rejected and redacted",
+			raw:           "nats://svc:p/ssword@nats-1:4222",
+			wantErr:       true,
+			forbiddenText: "p/ssword",
+		},
 	}
 
 	for _, tt := range tests {

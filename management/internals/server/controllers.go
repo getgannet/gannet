@@ -62,6 +62,8 @@ func (s *BaseServer) SecretsManager() grpc.SecretsManager {
 		opts := []grpc.SecretsManagerOption{grpc.WithPeerAuth(s.Config.PeerAuth)}
 		if sharedKey, ok := s.haServerKey(); ok {
 			opts = append(opts, grpc.WithWGKey(sharedKey))
+		} else if s.Config != nil && s.Config.HA.Enabled {
+			log.Fatalf("HA mode requires bootstrapped shared server WireGuard key before creating secrets manager")
 		}
 		secretsManager, err := grpc.NewTimeBasedAuthSecretsManager(s.PeersUpdateManager(), s.Config.TURNConfig, s.Config.Relay, s.SettingsManager(), s.GroupsManager(), opts...)
 		if err != nil {

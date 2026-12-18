@@ -82,12 +82,29 @@ func (s *BaseServer) haServerKey() (wgtypes.Key, bool) {
 	return s.haState.serverKey, true
 }
 
+// withHAAuthStoreLock serializes embedded IdP (Dex) startup and internal SQL
+// schema migration across HA replicas using a PostgreSQL session advisory lock.
+func (s *BaseServer) withHAAuthStoreLock(ctx context.Context, fn func(context.Context) error) error {
+	if s.Config == nil || !s.Config.HA.Enabled || s.Config.EmbeddedIdP == nil || !s.Config.EmbeddedIdP.Enabled {
+		return fn(ctx)
+	}
+	if s.haAuthLockFn != nil {
+		return s.haAuthLockFn(ctx, string(migrate.StoreAuth), fn)
+	}
+	dsn := s.Config.EmbeddedIdP.Storage.Config.DSN
+	if dsn == "" {
+		return errors.New("HA mode requires a postgres DSN for embedded IdP storage")
+	}
+	return migrate.WithPostgresSessionLock(ctx, dsn, migrate.StoreAuth, fn)
+}
+
 func haManagementMigrationSteps() []migrate.Step {
 	return []migrate.Step{
 		{
-			Version:     "0001_base_schema",
-			Description: "management base schema pre-auto, models, and post-auto migrations",
-			Apply:       store.RunBaseSchemaMigrations,
+			Version:          "0001_base_schema",
+			Description:      "management base schema pre-auto, models, and post-auto migrations",
+			NonTransactional: true,
+			Apply:            store.RunBaseSchemaMigrations,
 		},
 		{
 			Version:     "0002_ha_worker_leases",

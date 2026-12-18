@@ -20,6 +20,7 @@ import (
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
 	"github.com/netbirdio/netbird/management/internals/shared/db"
 	nbcache "github.com/netbirdio/netbird/management/server/cache"
+	"github.com/netbirdio/netbird/management/server/idp"
 	"github.com/netbirdio/netbird/management/server/telemetry"
 	"github.com/netbirdio/netbird/management/server/types"
 	"github.com/netbirdio/netbird/shared/ha/health"
@@ -89,6 +90,7 @@ func TestBaseServerHAInitRejectsInvalidConfigAndUnreachableCache(t *testing.T) {
 	})
 
 	t.Run("fails startup when mandatory cache store is unreachable", func(t *testing.T) {
+		t.Setenv("NB_ACTIVITY_EVENT_STORE_ENGINE", "postgres")
 		conn, err := db.OpenSqliteFile(context.Background(), t.TempDir(), "ha_cache_fail.db")
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = conn.Close() })
@@ -117,6 +119,7 @@ func TestBaseServerHAInitRejectsInvalidConfigAndUnreachableCache(t *testing.T) {
 }
 
 func TestBaseServerHAFoundationSharedKeyMigrationsLeasesHealthAndDrain(t *testing.T) {
+	t.Setenv("NB_ACTIVITY_EVENT_STORE_ENGINE", "postgres")
 	ctx := context.Background()
 	encKey, err := crypt.GenerateKey()
 	require.NoError(t, err)
@@ -237,4 +240,34 @@ func TestBaseServerHAFoundationSharedKeyMigrationsLeasesHealthAndDrain(t *testin
 	replica1.stopHA(ctx)
 	replica1.stopHA(ctx)
 	assert.True(t, cacheStub.closed.Load())
+}
+
+func TestBaseServerWithHAAuthStoreLock(t *testing.T) {
+	var lockedStore string
+	var called bool
+
+	srv := NewServer(&Config{
+		NbConfig: &nbconfig.Config{
+			EmbeddedIdP: &idp.EmbeddedIdPConfig{
+				Enabled: true,
+				Storage: idp.EmbeddedStorageConfig{
+					Type:   "postgres",
+					Config: idp.EmbeddedStorageTypeConfig{DSN: "postgres://pg:5432/auth"},
+				},
+			},
+			HA: nbconfig.HAConfig{Enabled: true},
+		},
+	})
+	srv.haAuthLockFn = func(ctx context.Context, storeName string, fn func(context.Context) error) error {
+		lockedStore = storeName
+		return fn(ctx)
+	}
+
+	err := srv.withHAAuthStoreLock(context.Background(), func(context.Context) error {
+		called = true
+		return nil
+	})
+	require.NoError(t, err)
+	assert.True(t, called)
+	assert.Equal(t, string(migrate.StoreAuth), lockedStore, "HA embedded IdP startup must lock StoreAuth")
 }

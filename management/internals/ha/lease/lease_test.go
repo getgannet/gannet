@@ -78,6 +78,11 @@ func TestAcquireContentionRenewExpiryTakeoverAndFencing(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok, "replica B must not acquire active lease")
 
+	// Even replica A itself must not steal its own unexpired active lease.
+	_, ok, err = mgrA.Acquire(ctx, task, ttl)
+	require.NoError(t, err)
+	assert.False(t, ok, "same instance must not steal its own unexpired active lease")
+
 	// Fencing check passes for A inside a transaction.
 	require.NoError(t, conn.RunInTx(ctx, func(tx *db.Tx) error {
 		return mgrA.VerifyFencing(ctx, tx, leaseA)
@@ -274,4 +279,140 @@ func TestConcurrentAcquireGrantsSingleWinner(t *testing.T) {
 	wg.Wait()
 
 	assert.Equal(t, int32(1), winners.Load(), "exactly one replica must acquire the lease")
+}
+
+func TestRunConfigRejectsInvalidRenewPlusSafetyMargin(t *testing.T) {
+	conn := openLeaseTestConn(t)
+	mgr, err := NewManager(conn, NewInstanceID())
+	require.NoError(t, err)
+
+	err = mgr.AcquireAndRun(context.Background(), RunConfig{
+		TaskName:      "bad_config",
+		TTL:           100 * time.Millisecond,
+		RenewInterval: 60 * time.Millisecond,
+		SafetyMargin:  50 * time.Millisecond,
+	}, func(context.Context, Lease) error { return nil })
+	require.ErrorContains(t, err, "renew interval plus safety margin must be less than TTL")
+}
+
+func TestClockSkewBetweenDBAndLocalHost(t *testing.T) {
+	t.Run("DB clock 10 minutes behind local clock does not false-cancel", func(t *testing.T) {
+		conn := openLeaseTestConn(t)
+		mgr, err := NewManager(conn, NewInstanceID(), WithDBClock(func() time.Time {
+			return time.Now().UTC().Add(-10 * time.Minute)
+		}))
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var renewalsObserved atomic.Int32
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- mgr.AcquireAndRun(ctx, RunConfig{
+				TaskName:      "skew_behind_task",
+				TTL:           300 * time.Millisecond,
+				RenewInterval: 60 * time.Millisecond,
+				SafetyMargin:  60 * time.Millisecond,
+			}, func(workCtx context.Context, _ Lease) error {
+				select {
+				case <-workCtx.Done():
+					return workCtx.Err()
+				case <-time.After(180 * time.Millisecond):
+					renewalsObserved.Add(1)
+					return nil
+				}
+			})
+		}()
+
+		err = <-errCh
+		require.NoError(t, err, "worker must stay healthy and renew even when DB clock lags host clock by 10m")
+		assert.Equal(t, int32(1), renewalsObserved.Load())
+	})
+
+	t.Run("DB clock 10 minutes ahead of local clock still cancels before real TTL expiry on outage", func(t *testing.T) {
+		conn, err := db.OpenSqliteFile(context.Background(), t.TempDir(), "skew_ahead.db")
+		require.NoError(t, err)
+		require.NoError(t, conn.AutoMigrate(&WorkerLease{}))
+
+		mgr, err := NewManager(conn, NewInstanceID(), WithDBClock(func() time.Time {
+			return time.Now().UTC().Add(10 * time.Minute)
+		}))
+		require.NoError(t, err)
+
+		const ttl = 240 * time.Millisecond
+		started := make(chan time.Time, 1)
+		var cancelledAt atomic.Int64
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- mgr.AcquireAndRun(context.Background(), RunConfig{
+				TaskName:      "skew_ahead_task",
+				TTL:           ttl,
+				RenewInterval: 50 * time.Millisecond,
+				SafetyMargin:  60 * time.Millisecond,
+			}, func(workCtx context.Context, _ Lease) error {
+				started <- time.Now()
+				<-workCtx.Done()
+				cancelledAt.Store(time.Now().UnixNano())
+				return workCtx.Err()
+			})
+		}()
+
+		startAt := <-started
+		require.NoError(t, conn.Close())
+
+		err = <-errCh
+		assert.ErrorIs(t, err, ErrLeaseLost)
+		elapsed := time.Unix(0, cancelledAt.Load()).Sub(startAt)
+		assert.Less(t, elapsed, ttl, "worker must cancel before real TTL expiry even when DB clock is 10m ahead")
+	})
+}
+
+func TestRunWithLeaseRetriesTransientDBAcquireErrors(t *testing.T) {
+	conn, err := db.OpenSqliteFile(context.Background(), t.TempDir(), "retry_acquire.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	// Intentionally omit WorkerLease table initially so Acquire fails with a DB error,
+	// then create the table while RunWithLease is retrying to simulate DB recovery.
+	mgr, err := NewManager(conn, NewInstanceID())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		_ = conn.AutoMigrate(&WorkerLease{})
+	}()
+
+	ran := make(chan struct{})
+	err = mgr.RunWithLease(ctx, RunConfig{
+		TaskName:      "transient_retry_task",
+		TTL:           time.Second,
+		RenewInterval: 100 * time.Millisecond,
+		RetryInterval: 25 * time.Millisecond,
+	}, func(_ context.Context, _ Lease) error {
+		close(ran)
+		return nil
+	})
+	require.NoError(t, err, "RunWithLease must recover from transient Acquire DB errors")
+	<-ran
+}
+
+func TestAcquireAndRunCleansUpRenewerOnWorkPanic(t *testing.T) {
+	conn := openLeaseTestConn(t)
+	mgr, err := NewManager(conn, NewInstanceID())
+	require.NoError(t, err)
+
+	assert.PanicsWithValue(t, "worker boom", func() {
+		_ = mgr.AcquireAndRun(context.Background(), RunConfig{
+			TaskName:      "panic_task",
+			TTL:           time.Second,
+			RenewInterval: 50 * time.Millisecond,
+		}, func(context.Context, Lease) error {
+			panic("worker boom")
+		})
+	})
 }

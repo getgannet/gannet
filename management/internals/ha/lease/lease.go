@@ -29,6 +29,13 @@ var (
 	ErrLeaseNotAcquired = errors.New("worker lease currently held by another instance")
 )
 
+type acquireError struct {
+	err error
+}
+
+func (e *acquireError) Error() string { return e.err.Error() }
+func (e *acquireError) Unwrap() error { return e.err }
+
 // InstanceID is a process-lifetime stable HA replica identifier used for worker
 // lease ownership and HA coordination. It is distinct from the peer-liveness
 // registration epoch, which rotates after a heartbeat lapse.
@@ -66,16 +73,31 @@ type Lease struct {
 	OwnerID      InstanceID
 	FencingToken FencingToken
 	ExpiresAt    time.Time
+
+	// localExpiresAt bounds the lease expiry using the local monotonic clock
+	// captured before the DB write so wall-clock skew between PostgreSQL and
+	// this process cannot delay pre-expiry cancellation or cause false churn.
+	localExpiresAt time.Time
 }
 
 // Option customizes a Manager.
 type Option func(*Manager)
 
-// WithClock overrides the clock used for lease timestamps. Primarily for unit tests;
-// when unset on PostgreSQL, the database server clock is used.
+// WithClock overrides both local and database clocks used for lease timestamps.
+// Primarily for deterministic unit tests; when unset on PostgreSQL, the database
+// server clock (clock_timestamp) is used for DB rows and the local monotonic
+// clock is used for pre-expiry cancellation.
 func WithClock(clock func() time.Time) Option {
 	return func(m *Manager) {
 		m.clock = clock
+	}
+}
+
+// WithDBClock overrides only the database clock while keeping the local monotonic
+// clock intact. Used to test resilience against DB-vs-host wall-clock skew.
+func WithDBClock(clock func() time.Time) Option {
+	return func(m *Manager) {
+		m.dbClock = clock
 	}
 }
 
@@ -84,6 +106,7 @@ type Manager struct {
 	conn    *db.Conn
 	ownerID InstanceID
 	clock   func() time.Time
+	dbClock func() time.Time
 }
 
 // NewManager creates a Lease Manager bound to conn and a stable haInstanceID.
@@ -112,8 +135,8 @@ func (m *Manager) OwnerID() InstanceID {
 }
 
 // Acquire attempts to acquire or take over an expired lease for task with the given TTL.
-// It returns (lease, true, nil) when acquired, or (Lease{}, false, nil) when held by
-// another replica.
+// It returns (lease, true, nil) when acquired, or (Lease{}, false, nil) when an
+// unexpired lease is already held (even by the same instance).
 func (m *Manager) Acquire(ctx context.Context, task TaskName, ttl time.Duration) (Lease, bool, error) {
 	if task == "" {
 		return Lease{}, false, errors.New("task name is required")
@@ -121,6 +144,11 @@ func (m *Manager) Acquire(ctx context.Context, task TaskName, ttl time.Duration)
 	if ttl <= 0 {
 		return Lease{}, false, errors.New("lease TTL must be positive")
 	}
+
+	// Capture local monotonic time before the transaction starts so localExpiresAt
+	// is conservatively <= the database expiry even with network RTT or clock skew.
+	localBefore := m.localNow()
+	localExpiresAt := localBefore.Add(ttl)
 
 	var granted Lease
 	var acquired bool
@@ -149,10 +177,11 @@ func (m *Manager) Acquire(ctx context.Context, task TaskName, ttl time.Duration)
 		}
 		if res.RowsAffected == 1 {
 			granted = Lease{
-				TaskName:     task,
-				OwnerID:      m.ownerID,
-				FencingToken: 1,
-				ExpiresAt:    expiresAt,
+				TaskName:       task,
+				OwnerID:        m.ownerID,
+				FencingToken:   1,
+				ExpiresAt:      expiresAt,
+				localExpiresAt: localExpiresAt,
 			}
 			acquired = true
 			return nil
@@ -168,10 +197,17 @@ func (m *Manager) Acquire(ctx context.Context, task TaskName, ttl time.Duration)
 			return fmt.Errorf("select worker lease %s: %w", task, err)
 		}
 
-		if existing.OwnerID != "" && existing.OwnerID != string(m.ownerID) && existing.ExpiresAt.After(now) {
+		// Read clock_timestamp() after acquiring FOR UPDATE so lock wait time is accounted for.
+		now, err = m.currentTime(gormTx)
+		if err != nil {
+			return fmt.Errorf("read current time after lock: %w", err)
+		}
+
+		if existing.OwnerID != "" && existing.ExpiresAt.After(now) {
 			return nil
 		}
 
+		expiresAt = now.Add(ttl)
 		nextToken := existing.FencingToken + 1
 		updateRes := gormTx.Model(&WorkerLease{}).
 			Where("task_name = ?", string(task)).
@@ -186,10 +222,11 @@ func (m *Manager) Acquire(ctx context.Context, task TaskName, ttl time.Duration)
 		}
 
 		granted = Lease{
-			TaskName:     task,
-			OwnerID:      m.ownerID,
-			FencingToken: FencingToken(nextToken),
-			ExpiresAt:    expiresAt,
+			TaskName:       task,
+			OwnerID:        m.ownerID,
+			FencingToken:   FencingToken(nextToken),
+			ExpiresAt:      expiresAt,
+			localExpiresAt: localExpiresAt,
 		}
 		acquired = true
 		return nil
@@ -212,6 +249,9 @@ func (m *Manager) Renew(ctx context.Context, lease Lease, ttl time.Duration) (Le
 	if ttl <= 0 {
 		return Lease{}, errors.New("lease TTL must be positive")
 	}
+
+	localBefore := m.localNow()
+	localExpiresAt := localBefore.Add(ttl)
 
 	var renewed Lease
 	err := m.conn.RunInTx(ctx, func(tx *db.Tx) error {
@@ -237,10 +277,11 @@ func (m *Manager) Renew(ctx context.Context, lease Lease, ttl time.Duration) (Le
 		}
 
 		renewed = Lease{
-			TaskName:     lease.TaskName,
-			OwnerID:      m.ownerID,
-			FencingToken: lease.FencingToken,
-			ExpiresAt:    expiresAt,
+			TaskName:       lease.TaskName,
+			OwnerID:        m.ownerID,
+			FencingToken:   lease.FencingToken,
+			ExpiresAt:      expiresAt,
+			localExpiresAt: localExpiresAt,
 		}
 		return nil
 	})
@@ -355,6 +396,9 @@ func (c RunConfig) normalize() (RunConfig, error) {
 	if c.SafetyMargin >= c.TTL {
 		return RunConfig{}, errors.New("safety margin must be less than TTL")
 	}
+	if c.RenewInterval+c.SafetyMargin >= c.TTL {
+		return RunConfig{}, errors.New("renew interval plus safety margin must be less than TTL")
+	}
 	if c.ReleaseTimeout <= 0 {
 		c.ReleaseTimeout = defaultReleaseTimeout
 	}
@@ -365,6 +409,15 @@ func (c RunConfig) normalize() (RunConfig, error) {
 // background, cancels work's context strictly before lease expiry if renewal fails,
 // and releases the lease on clean exit.
 func (m *Manager) AcquireAndRun(ctx context.Context, cfg RunConfig, work func(ctx context.Context, lease Lease) error) error {
+	err := m.acquireAndRun(ctx, cfg, work)
+	var acqErr *acquireError
+	if errors.As(err, &acqErr) {
+		return acqErr.err
+	}
+	return err
+}
+
+func (m *Manager) acquireAndRun(ctx context.Context, cfg RunConfig, work func(ctx context.Context, lease Lease) error) error {
 	if work == nil {
 		return errors.New("worker function is required")
 	}
@@ -375,27 +428,34 @@ func (m *Manager) AcquireAndRun(ctx context.Context, cfg RunConfig, work func(ct
 
 	held, acquired, err := m.Acquire(ctx, norm.TaskName, norm.TTL)
 	if err != nil {
-		return err
+		return &acquireError{err: err}
 	}
 	if !acquired {
 		return ErrLeaseNotAcquired
 	}
 
 	workCtx, cancelWork := context.WithCancel(ctx)
+	renewLoopCtx, cancelRenew := context.WithCancel(ctx)
 	workDone := make(chan struct{})
 	renewDone := make(chan struct{})
 	var leaseLost atomic.Bool
 
 	go func(initialLease Lease) {
 		defer close(renewDone)
-		m.renewLoop(ctx, norm, initialLease, workDone, cancelWork, &leaseLost)
+		m.renewLoop(renewLoopCtx, norm, initialLease, workDone, cancelWork, &leaseLost)
 	}(held)
 
-	workErr := work(workCtx, held)
-
-	close(workDone)
-	<-renewDone
-	cancelWork()
+	// Always stop and join renewLoop (even if work panics) and cancel any slow
+	// in-flight Renew DB call immediately when work returns.
+	workErr := func() error {
+		defer func() {
+			close(workDone)
+			cancelRenew()
+			<-renewDone
+			cancelWork()
+		}()
+		return work(workCtx, held)
+	}()
 
 	if !leaseLost.Load() {
 		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), norm.ReleaseTimeout)
@@ -415,7 +475,8 @@ func (m *Manager) AcquireAndRun(ctx context.Context, cfg RunConfig, work func(ct
 }
 
 // RunWithLease repeatedly contends for the named lease until ctx is cancelled or
-// work returns a non-context error while holding a valid lease.
+// work returns a non-context error while holding a valid lease. Transient database
+// errors during Acquire are logged and retried so a failover does not kill the worker.
 func (m *Manager) RunWithLease(ctx context.Context, cfg RunConfig, work func(ctx context.Context, lease Lease) error) error {
 	if work == nil {
 		return errors.New("worker function is required")
@@ -430,14 +491,21 @@ func (m *Manager) RunWithLease(ctx context.Context, cfg RunConfig, work func(ctx
 			return ctx.Err()
 		}
 
-		err := m.AcquireAndRun(ctx, norm, work)
+		err := m.acquireAndRun(ctx, norm, work)
 		if err == nil {
 			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !errors.Is(err, ErrLeaseNotAcquired) && !errors.Is(err, ErrLeaseLost) {
+
+		var acqErr *acquireError
+		switch {
+		case errors.As(err, &acqErr):
+			log.WithContext(ctx).Warnf("transient error acquiring worker lease %s: %v", norm.TaskName, acqErr.err)
+		case errors.Is(err, ErrLeaseNotAcquired), errors.Is(err, ErrLeaseLost):
+			// Expected contention or leadership loss; retry after RetryInterval.
+		default:
 			return err
 		}
 
@@ -462,7 +530,7 @@ func (m *Manager) renewLoop(
 	renewTimer := time.NewTimer(cfg.RenewInterval)
 	defer renewTimer.Stop()
 
-	expiryTimer := time.NewTimer(m.timeUntilSafetyDeadline(current.ExpiresAt, cfg.SafetyMargin))
+	expiryTimer := time.NewTimer(m.timeUntilSafetyDeadline(current, cfg.SafetyMargin))
 	defer expiryTimer.Stop()
 
 	for {
@@ -478,12 +546,8 @@ func (m *Manager) renewLoop(
 			log.WithContext(parentCtx).Warnf("worker lease %s approaching expiry without renewal, cancelling worker", cfg.TaskName)
 			return
 		case <-renewTimer.C:
-			renewDeadline := current.ExpiresAt.Add(-cfg.SafetyMargin)
-			renewTimeout := time.Until(renewDeadline)
-			if m.clock != nil {
-				renewTimeout = renewDeadline.Sub(m.clock().UTC())
-			}
-			if renewTimeout <= 0 {
+			renewTimeout := m.timeUntilSafetyDeadline(current, cfg.SafetyMargin)
+			if renewTimeout <= time.Nanosecond {
 				leaseLost.Store(true)
 				cancelWork()
 				return
@@ -495,9 +559,13 @@ func (m *Manager) renewLoop(
 
 			if err == nil {
 				current = updated
-				expiryTimer.Reset(m.timeUntilSafetyDeadline(current.ExpiresAt, cfg.SafetyMargin))
+				expiryTimer.Reset(m.timeUntilSafetyDeadline(current, cfg.SafetyMargin))
 				renewTimer.Reset(cfg.RenewInterval)
 				continue
+			}
+
+			if parentCtx.Err() != nil {
+				return
 			}
 
 			if errors.Is(err, ErrLeaseLost) {
@@ -514,12 +582,26 @@ func (m *Manager) renewLoop(
 	}
 }
 
-func (m *Manager) timeUntilSafetyDeadline(expiresAt time.Time, safetyMargin time.Duration) time.Duration {
-	now := time.Now().UTC()
+func (m *Manager) localNow() time.Time {
 	if m.clock != nil {
-		now = m.clock().UTC()
+		return m.clock().UTC()
 	}
-	wait := expiresAt.Add(-safetyMargin).Sub(now)
+	return time.Now()
+}
+
+func (m *Manager) timeUntilSafetyDeadline(l Lease, safetyMargin time.Duration) time.Duration {
+	ref := l.localExpiresAt
+	if ref.IsZero() {
+		ref = l.ExpiresAt
+	}
+	deadline := ref.Add(-safetyMargin)
+
+	var wait time.Duration
+	if m.clock != nil {
+		wait = deadline.Sub(m.clock().UTC())
+	} else {
+		wait = time.Until(deadline)
+	}
 	if wait <= 0 {
 		return time.Nanosecond
 	}
@@ -527,12 +609,15 @@ func (m *Manager) timeUntilSafetyDeadline(expiresAt time.Time, safetyMargin time
 }
 
 func (m *Manager) currentTime(gormDB *gorm.DB) (time.Time, error) {
+	if m.dbClock != nil {
+		return m.dbClock().UTC(), nil
+	}
 	if m.clock != nil {
 		return m.clock().UTC(), nil
 	}
 	if m.conn.Engine() == db.PostgresStoreEngine {
 		var now time.Time
-		if err := gormDB.Raw("SELECT CURRENT_TIMESTAMP").Scan(&now).Error; err != nil {
+		if err := gormDB.Raw("SELECT clock_timestamp()").Scan(&now).Error; err != nil {
 			return time.Time{}, err
 		}
 		return now.UTC(), nil

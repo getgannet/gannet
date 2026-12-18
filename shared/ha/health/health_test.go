@@ -122,6 +122,10 @@ func TestHandlerMethodNotAllowed(t *testing.T) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
 		assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+
+		headRec := httptest.NewRecorder()
+		h.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, path, nil))
+		assert.Empty(t, headRec.Body.Bytes(), "HEAD %s must not write a response body", path)
 	}
 }
 

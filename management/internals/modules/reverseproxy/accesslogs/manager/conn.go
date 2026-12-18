@@ -61,8 +61,9 @@ func OpenConnWithHA(ctx context.Context, dataDir string, mainEngine db.Engine, h
 		}
 		err = runner.Run(ctx, []migrate.Step{
 			{
-				Version:     "0001_access_logs_base_schema",
-				Description: "reverse proxy access logs table",
+				Version:          "0001_access_logs_base_schema",
+				Description:      "reverse proxy access logs table",
+				NonTransactional: true,
 				Apply: func(_ context.Context, tx *gorm.DB) error {
 					return tx.AutoMigrate(&accesslogs.AccessLogEntry{})
 				},

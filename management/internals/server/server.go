@@ -107,6 +107,7 @@ type BaseServer struct {
 
 	haInstanceID lease.InstanceID
 	haState      *haRuntime
+	haAuthLockFn func(ctx context.Context, storeName string, fn func(context.Context) error) error
 
 	lifecycle.StopHandlers
 }

@@ -75,10 +75,34 @@ func TestURL(t *testing.T) {
 			forbidden: []string{"user", "p#ssword"},
 		},
 		{
+			name:      "unescaped slash in password",
+			input:     "nats://user:p/ssword@nats-1.internal:4222",
+			want:      "nats://nats-1.internal:4222",
+			forbidden: []string{"user", "p/ssword"},
+		},
+		{
+			name:      "unescaped question mark in password",
+			input:     "nats://user:p?ssword@nats-1.internal:4222",
+			want:      "nats://nats-1.internal:4222",
+			forbidden: []string{"user", "p?ssword"},
+		},
+		{
 			name:      "bare host with userinfo",
 			input:     "user:secret@valkey.internal:6379",
 			want:      "valkey.internal:6379",
 			forbidden: []string{"user", "secret"},
+		},
+		{
+			name:      "bare host with userinfo and sensitive query param",
+			input:     "user:secret@valkey.internal:6379?password=querysecret",
+			want:      "valkey.internal:6379?password=redacted",
+			forbidden: []string{"user", "secret", "querysecret"},
+		},
+		{
+			name:      "key value dsn without scheme delegates to String",
+			input:     "host=pg.internal user=alice@corp password=dsnsecret dbname=gannet",
+			want:      "host=pg.internal user=alice@corp password=<redacted> dbname=gannet",
+			forbidden: []string{"dsnsecret"},
 		},
 	}
 
@@ -117,9 +141,35 @@ func TestStringAndError(t *testing.T) {
 	assert.Contains(t, sanitized.Error(), "nats://nats-1:4222")
 	assert.Contains(t, sanitized.Error(), "redis://valkey:6379/0")
 
-	dsnErr := errors.New("connect host=pg.internal user=gannet password=topsecret dbname=gannet")
-	assert.NotContains(t, ErrorString(dsnErr), "topsecret")
-	assert.Contains(t, ErrorString(dsnErr), "host=pg.internal")
+	t.Run("sensitive query parameters in arbitrary text", func(t *testing.T) {
+		msg := String("connect redis://valkey:6379/0?password=qsecret&token=tok999&timeout=2s failed")
+		assert.NotContains(t, msg, "qsecret")
+		assert.NotContains(t, msg, "tok999")
+		assert.Contains(t, msg, "password=redacted")
+		assert.Contains(t, msg, "token=redacted")
+		assert.Contains(t, msg, "timeout=2s")
+	})
+
+	t.Run("userinfo containing quotes in arbitrary text", func(t *testing.T) {
+		msg := String(`dial nats://user:p"a'ss@nats-1:4222 failed`)
+		assert.NotContains(t, msg, `p"a'ss`)
+		assert.NotContains(t, msg, "user")
+		assert.Contains(t, msg, "nats://nats-1:4222")
+	})
+
+	t.Run("libpq dsn passwords with escaped quotes and spaces", func(t *testing.T) {
+		quoted := String(`host=pg.internal user=gannet password='p\'a''ss secretval' dbname=gannet`)
+		assert.NotContains(t, quoted, "secretval")
+		assert.NotContains(t, quoted, "p\\'a")
+		assert.Contains(t, quoted, "password=<redacted>")
+		assert.Contains(t, quoted, "dbname=gannet")
+
+		escapedSpace := String(`host=pg.internal user=gannet password=my\ secret\ tokenval dbname=gannet`)
+		assert.NotContains(t, escapedSpace, "secret")
+		assert.NotContains(t, escapedSpace, "tokenval")
+		assert.Contains(t, escapedSpace, "password=<redacted>")
+		assert.Contains(t, escapedSpace, "dbname=gannet")
+	})
 
 	assert.Nil(t, Error(nil))
 	assert.Empty(t, ErrorString(nil))

@@ -100,9 +100,16 @@ func (c *Config) ValidateHA(envRedisAddr string) error {
 		if authStorage != "postgres" {
 			return fmt.Errorf("HA mode requires postgres for embedded IdP storage, got %q", c.EmbeddedIdP.Storage.Type)
 		}
+		if strings.TrimSpace(c.EmbeddedIdP.Storage.Config.DSN) == "" {
+			return errors.New("HA mode requires a postgres DSN for embedded IdP storage")
+		}
 	}
 
-	if actEngine := strings.ToLower(strings.TrimSpace(os.Getenv(envActivityStoreEngine))); actEngine != "" && actEngine != string(types.PostgresStoreEngine) {
+	actEngine := strings.ToLower(strings.TrimSpace(os.Getenv(envActivityStoreEngine)))
+	if actEngine != string(types.PostgresStoreEngine) {
+		if actEngine == "" {
+			actEngine = string(types.SqliteStoreEngine)
+		}
 		return fmt.Errorf("HA mode requires postgres for activity store (%s), got %q", envActivityStoreEngine, actEngine)
 	}
 

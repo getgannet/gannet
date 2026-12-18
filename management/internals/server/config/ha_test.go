@@ -25,6 +25,7 @@ func TestHAConfigStandaloneDefault(t *testing.T) {
 }
 
 func TestHAConfigJSONUnmarshal(t *testing.T) {
+	t.Setenv(envActivityStoreEngine, "postgres")
 	raw := `{
 		"StoreConfig": {"Engine": "postgres"},
 		"ha": {
@@ -168,6 +169,7 @@ func TestConfigValidateHADurableStores(t *testing.T) {
 	}
 
 	t.Run("rejects sqlite embedded IdP storage", func(t *testing.T) {
+		t.Setenv(envActivityStoreEngine, "postgres")
 		cfg := baseCfg()
 		cfg.EmbeddedIdP = &idp.EmbeddedIdPConfig{
 			Enabled: true,
@@ -176,13 +178,32 @@ func TestConfigValidateHADurableStores(t *testing.T) {
 		require.ErrorContains(t, cfg.ValidateHA(""), "embedded IdP storage")
 	})
 
-	t.Run("accepts postgres embedded IdP storage", func(t *testing.T) {
+	t.Run("rejects postgres embedded IdP storage without DSN", func(t *testing.T) {
+		t.Setenv(envActivityStoreEngine, "postgres")
 		cfg := baseCfg()
 		cfg.EmbeddedIdP = &idp.EmbeddedIdPConfig{
 			Enabled: true,
 			Storage: idp.EmbeddedStorageConfig{Type: "postgres"},
 		}
+		require.ErrorContains(t, cfg.ValidateHA(""), "postgres DSN for embedded IdP storage")
+	})
+
+	t.Run("accepts postgres embedded IdP storage", func(t *testing.T) {
+		t.Setenv(envActivityStoreEngine, "postgres")
+		cfg := baseCfg()
+		cfg.EmbeddedIdP = &idp.EmbeddedIdPConfig{
+			Enabled: true,
+			Storage: idp.EmbeddedStorageConfig{
+				Type:   "postgres",
+				Config: idp.EmbeddedStorageTypeConfig{DSN: "postgres://pg:5432/auth"},
+			},
+		}
 		require.NoError(t, cfg.ValidateHA(""))
+	})
+
+	t.Run("rejects unset activity store env var in HA mode", func(t *testing.T) {
+		t.Setenv(envActivityStoreEngine, "")
+		require.ErrorContains(t, baseCfg().ValidateHA(""), "activity store")
 	})
 
 	t.Run("rejects sqlite activity store env override", func(t *testing.T) {
@@ -191,6 +212,7 @@ func TestConfigValidateHADurableStores(t *testing.T) {
 	})
 
 	t.Run("rejects sqlite access log store env override", func(t *testing.T) {
+		t.Setenv(envActivityStoreEngine, "postgres")
 		t.Setenv(envAccessLogStoreEngine, "sqlite")
 		require.ErrorContains(t, baseCfg().ValidateHA(""), "access log store")
 	})

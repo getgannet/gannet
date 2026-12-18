@@ -143,7 +143,7 @@ func (h *Handler) handleLivez(w http.ResponseWriter, r *http.Request) {
 	if !allowProbeMethod(w, r) {
 		return
 	}
-	writeJSON(w, http.StatusOK, ProbeResponse{Status: "ok"})
+	writeJSON(w, r.Method, http.StatusOK, ProbeResponse{Status: "ok"})
 }
 
 func (h *Handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
@@ -155,7 +155,7 @@ func (h *Handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	if state == ReadinessReady {
 		statusCode = http.StatusOK
 	}
-	writeJSON(w, statusCode, ProbeResponse{Status: string(state)})
+	writeJSON(w, r.Method, statusCode, ProbeResponse{Status: string(state)})
 }
 
 func (h *Handler) handleDependencies(w http.ResponseWriter, r *http.Request) {
@@ -198,7 +198,7 @@ func (h *Handler) handleDependencies(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, statusCode, DependenciesResponse{
+	writeJSON(w, r.Method, statusCode, DependenciesResponse{
 		Status:       overall,
 		Dependencies: results,
 	})
@@ -224,9 +224,12 @@ func allowProbeMethod(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-func writeJSON(w http.ResponseWriter, statusCode int, body any) {
+func writeJSON(w http.ResponseWriter, method string, statusCode int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
+	if method == http.MethodHead {
+		return
+	}
 	if err := json.NewEncoder(w).Encode(body); err != nil {
 		log.Debugf("encode health probe response: %v", err)
 	}

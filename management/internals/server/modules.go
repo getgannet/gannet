@@ -127,7 +127,12 @@ func (s *BaseServer) IdpManager() idp.Manager {
 		// Legacy IdpManager won't be used anymore even if configured.
 		embeddedEnabled := s.Config.EmbeddedIdP != nil && s.Config.EmbeddedIdP.Enabled
 		if embeddedEnabled {
-			embeddedMgr, err := idp.NewEmbeddedIdPManager(context.Background(), s.Config.EmbeddedIdP, s.Metrics())
+			var embeddedMgr *idp.EmbeddedIdPManager
+			err := s.withHAAuthStoreLock(context.Background(), func(lockCtx context.Context) error {
+				var createErr error
+				embeddedMgr, createErr = idp.NewEmbeddedIdPManager(lockCtx, s.Config.EmbeddedIdP, s.Metrics())
+				return createErr
+			})
 			if err != nil {
 				log.Fatalf("failed to create embedded IDP service: %v", err)
 			}

@@ -35,6 +35,7 @@ import (
 	relayServer "github.com/netbirdio/netbird/relay/server"
 	"github.com/netbirdio/netbird/relay/server/listener"
 	"github.com/netbirdio/netbird/relay/server/listener/ws"
+	"github.com/netbirdio/netbird/shared/ha/redact"
 	syncgrpc "github.com/netbirdio/netbird/shared/management/grpc"
 	sharedMetrics "github.com/netbirdio/netbird/shared/metrics"
 	"github.com/netbirdio/netbird/shared/peerauth"
@@ -825,10 +826,13 @@ func logEnvVars() {
 			key, _, _ := strings.Cut(env, "=")
 			value := os.Getenv(key)
 			keyLower := strings.ToLower(key)
-			if strings.Contains(keyLower, "secret") || strings.Contains(keyLower, "key") || strings.Contains(keyLower, "password") {
+			switch {
+			case strings.Contains(keyLower, "secret") || strings.Contains(keyLower, "key") || strings.Contains(keyLower, "password"):
 				value = maskSecret(value)
-			} else if strings.Contains(keyLower, "dsn") {
+			case strings.Contains(keyLower, "dsn"):
 				value = maskDSNPassword(value)
+			default:
+				value = redact.String(value)
 			}
 			log.Debugf("  %s=%s", key, value)
 			found = true

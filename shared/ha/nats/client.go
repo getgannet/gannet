@@ -104,6 +104,10 @@ func validateEndpointURL(raw string) error {
 	if err != nil {
 		return fmt.Errorf("invalid NATS endpoint %q: %s", redact.URL(raw), redact.ErrorString(err))
 	}
+	if strings.Contains(parsed.Path, "@") || strings.Contains(parsed.RawPath, "@") ||
+		strings.Contains(parsed.RawQuery, "@") || strings.Contains(parsed.Fragment, "@") {
+		return fmt.Errorf("invalid NATS endpoint %q: unescaped credentials or '@' in path/query/fragment", redact.URL(raw))
+	}
 	switch strings.ToLower(parsed.Scheme) {
 	case "nats", "tls", "ws", "wss":
 	default:
@@ -211,14 +215,15 @@ func (c *Client) syncStateLocked(nc *natsgo.Conn) {
 func (c *Client) handleConnect(nc *natsgo.Conn) {
 	serverURL := redact.URL(nc.ConnectedUrl())
 
+	var cb func()
 	c.mu.Lock()
 	if !c.closed {
 		c.state = StateConnected
 		c.connected = true
 		c.connectedServer = serverURL
 		c.lastErr = ""
+		cb = c.onConnect
 	}
-	cb := c.onConnect
 	c.mu.Unlock()
 
 	log.Infof("NATS client connected to %s", serverURL)
@@ -230,6 +235,7 @@ func (c *Client) handleConnect(nc *natsgo.Conn) {
 func (c *Client) handleReconnect(nc *natsgo.Conn) {
 	serverURL := redact.URL(nc.ConnectedUrl())
 
+	var cb func()
 	c.mu.Lock()
 	if !c.closed {
 		c.state = StateConnected
@@ -237,8 +243,8 @@ func (c *Client) handleReconnect(nc *natsgo.Conn) {
 		c.connectedServer = serverURL
 		c.lastErr = ""
 		c.reconnectCount++
+		cb = c.onReconnect
 	}
-	cb := c.onReconnect
 	c.mu.Unlock()
 
 	log.Infof("NATS client reconnected to %s", serverURL)
@@ -250,6 +256,7 @@ func (c *Client) handleReconnect(nc *natsgo.Conn) {
 func (c *Client) handleDisconnect(_ *natsgo.Conn, err error) {
 	redactedErr := redact.Error(err)
 
+	var cb func(error)
 	c.mu.Lock()
 	if !c.closed {
 		c.state = StateReconnecting
@@ -258,8 +265,8 @@ func (c *Client) handleDisconnect(_ *natsgo.Conn, err error) {
 		if redactedErr != nil {
 			c.lastErr = redactedErr.Error()
 		}
+		cb = c.onDisconnect
 	}
-	cb := c.onDisconnect
 	c.mu.Unlock()
 
 	if redactedErr != nil {
@@ -288,11 +295,14 @@ func (c *Client) handleAsyncError(_ *natsgo.Conn, _ *natsgo.Subscription, err er
 }
 
 func (c *Client) handleClosed(_ *natsgo.Conn) {
+	var cb func()
 	c.mu.Lock()
+	if !c.closed {
+		cb = c.onClosed
+	}
 	c.state = StateClosed
 	c.connected = false
 	c.connectedServer = ""
-	cb := c.onClosed
 	c.mu.Unlock()
 
 	c.closedOnce.Do(func() {

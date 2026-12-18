@@ -188,6 +188,7 @@ func TestLoadMgmtConfigHAValidation(t *testing.T) {
 
 	t.Run("HA enabled valid config loads cleanly", func(t *testing.T) {
 		t.Setenv("NB_CACHE_REDIS_ADDRESS", "")
+		t.Setenv("NB_ACTIVITY_EVENT_STORE_ENGINE", "postgres")
 		tmpFile, err := createConfig(`{
 			"DataStoreEncryptionKey": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
 			"StoreConfig": {"Engine": "postgres"},
