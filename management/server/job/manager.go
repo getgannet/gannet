@@ -2,6 +2,7 @@ package job
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -15,20 +16,32 @@ import (
 	"github.com/netbirdio/netbird/shared/management/proto"
 )
 
+// ErrNoLocalJobChannel is returned by DeliverLocalJob when the target peer does
+// not currently have an open job gRPC stream on this Management replica.
+var ErrNoLocalJobChannel = errors.New("peer has no local job channel")
+
 type Event struct {
 	PeerID   string
 	Request  *proto.JobRequest
 	Response *proto.JobResponse
 }
 
+// HAHandler coordinates durable peer job creation, cross-replica NATS routing,
+// and authoritative response completion when active-active HA is enabled.
+type HAHandler interface {
+	CreateAndRouteJob(ctx context.Context, accountID, peerID string, job *types.Job, responseWait time.Duration) error
+	HandleResponse(ctx context.Context, peerID string, job *types.Job) error
+}
+
 type Manager struct {
 	mu           *sync.RWMutex
 	jobChannels  map[string]*Channel // per-peer job streams
-	pending      map[string]*Event   // jobID → event
+	pending      map[string]*Event   // jobID -> event (transport context in HA mode)
 	responseWait time.Duration
 	metrics      telemetry.AppMetrics
 	Store        store.Store
 	peersManager peers.Manager
+	haHandler    HAHandler
 }
 
 func NewJobManager(metrics telemetry.AppMetrics, store store.Store, peersManager peers.Manager) *Manager {
@@ -91,8 +104,92 @@ func (jm *Manager) SendJob(ctx context.Context, accountID, peerID string, req *p
 	return nil
 }
 
+// SetHAHandler attaches the active-active HA job handler. When nil, Manager runs
+// in standalone mode with process-local preconditions.
+func (jm *Manager) SetHAHandler(h HAHandler) {
+	jm.mu.Lock()
+	jm.haHandler = h
+	jm.mu.Unlock()
+}
+
+// IsHAEnabled reports whether an HA job handler is configured.
+func (jm *Manager) IsHAEnabled() bool {
+	jm.mu.RLock()
+	defer jm.mu.RUnlock()
+	return jm.haHandler != nil
+}
+
+// CreateAndRouteHAJob delegates durable job creation and cross-replica dispatch to the HA handler.
+func (jm *Manager) CreateAndRouteHAJob(ctx context.Context, accountID, peerID string, job *types.Job) error {
+	jm.mu.RLock()
+	h := jm.haHandler
+	responseWait := jm.responseWait
+	jm.mu.RUnlock()
+	if h == nil {
+		return fmt.Errorf("HA job handler is not configured")
+	}
+	return h.CreateAndRouteJob(ctx, accountID, peerID, job, responseWait)
+}
+
+// DeliverLocalJob enqueues a job onto this replica's local job stream for peerID using a
+// bounded enqueue timeout so NATS dispatch handlers never block indefinitely.
+func (jm *Manager) DeliverLocalJob(ctx context.Context, accountID, peerID string, req *proto.JobRequest, enqueueTimeout time.Duration) error {
+	jm.mu.RLock()
+	ch, ok := jm.jobChannels[peerID]
+	jm.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrNoLocalJobChannel, peerID)
+	}
+
+	event := &Event{
+		PeerID:  peerID,
+		Request: req,
+	}
+
+	jm.mu.Lock()
+	// PostgreSQL enforces at most one active pending job per peer in HA mode; prune any
+	// stale local transport entry for peerID (for example after reaper expiration).
+	for existingID, existingEv := range jm.pending {
+		if existingEv.PeerID == peerID {
+			delete(jm.pending, existingID)
+		}
+	}
+	jm.pending[string(req.ID)] = event
+	jm.mu.Unlock()
+
+	if err := ch.AddEvent(ctx, enqueueTimeout, event); err != nil {
+		jm.mu.Lock()
+		delete(jm.pending, string(req.ID))
+		jm.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
 // HandleResponse marks a job as finished and moves it to completed
 func (jm *Manager) HandleResponse(ctx context.Context, resp *proto.JobResponse, peerKey string) error {
+	jm.mu.RLock()
+	haHandler := jm.haHandler
+	jm.mu.RUnlock()
+
+	if haHandler != nil {
+		var job types.Job
+		if err := job.ApplyResponse(resp); err != nil {
+			return fmt.Errorf("invalid job response: %w", err)
+		}
+		peerID, err := jm.peersManager.GetPeerID(ctx, peerKey)
+		if err != nil {
+			return fmt.Errorf("get peer ID: %w", err)
+		}
+		if err := haHandler.HandleResponse(ctx, peerID, &job); err != nil {
+			return fmt.Errorf("complete HA job %s: %w", job.ID, err)
+		}
+		jm.mu.Lock()
+		delete(jm.pending, job.ID)
+		jm.mu.Unlock()
+		return nil
+	}
+
 	jm.mu.Lock()
 	defer jm.mu.Unlock()
 

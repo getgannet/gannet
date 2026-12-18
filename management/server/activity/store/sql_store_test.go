@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -93,4 +95,18 @@ func TestNewSqlStore(t *testing.T) {
 
 	assert.Len(t, result, 5)
 	assert.True(t, result[0].Timestamp.After(result[len(result)-1].Timestamp))
+}
+
+func TestNewSqlStoreWithHARejectsNonPostgresBeforeOpeningSQLite(t *testing.T) {
+	t.Setenv(storeEngineEnv, "")
+	dataDir := t.TempDir()
+	key, err := crypt.GenerateKey()
+	require.NoError(t, err)
+
+	st, err := NewSqlStoreWithHA(context.Background(), dataDir, key, true)
+	require.ErrorContains(t, err, "HA mode requires postgres for activity store")
+	assert.Nil(t, st)
+
+	_, statErr := os.Stat(filepath.Join(dataDir, eventSinkDB))
+	assert.True(t, os.IsNotExist(statErr), "SQLite file must not be created when HA rejects non-postgres engine")
 }

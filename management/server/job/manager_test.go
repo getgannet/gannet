@@ -10,6 +10,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/netbirdio/netbird/management/server/store"
+	"github.com/netbirdio/netbird/shared/management/proto"
 )
 
 func TestCloseChannel_OwnSession(t *testing.T) {
@@ -75,4 +76,24 @@ func TestCreateJobChannel_ReplacesSessionAndDropsItsPendingJobs(t *testing.T) {
 	assert.True(t, jm.IsPeerConnected("peer-1"))
 	assert.False(t, jm.IsPeerHasPendingJobs("peer-1"), "jobs of the replaced stream must be dropped")
 	assert.Contains(t, jm.pending, "job-2", "jobs of other peers must be kept")
+}
+
+func TestDeliverLocalJob_PrunesStalePendingEntriesAndErrorsWithoutChannel(t *testing.T) {
+	ctx := context.Background()
+	jm := NewJobManager(nil, nil, nil)
+
+	// Missing channel returns ErrNoLocalJobChannel.
+	err := jm.DeliverLocalJob(ctx, "account-1", "peer-missing", &proto.JobRequest{ID: []byte("job-x")}, time.Second)
+	require.ErrorIs(t, err, ErrNoLocalJobChannel)
+
+	ch := NewChannel()
+	jm.jobChannels["peer-1"] = ch
+	jm.pending["job-expired"] = &Event{PeerID: "peer-1"}
+	jm.pending["job-other-peer"] = &Event{PeerID: "peer-2"}
+
+	require.NoError(t, jm.DeliverLocalJob(ctx, "account-1", "peer-1", &proto.JobRequest{ID: []byte("job-new")}, time.Second))
+
+	assert.NotContains(t, jm.pending, "job-expired", "stale pending entry for same peer must be pruned")
+	assert.Contains(t, jm.pending, "job-new")
+	assert.Contains(t, jm.pending, "job-other-peer", "other peers' pending entries must not be pruned")
 }

@@ -1,4 +1,4 @@
-.PHONY: lint lint-all lint-install setup-hooks test-unit test-privileged
+.PHONY: lint lint-all lint-install setup-hooks test-unit test-privileged test-ha-e2e
 GOLANGCI_LINT := $(shell pwd)/bin/golangci-lint
 
 # Install golangci-lint locally if needed
@@ -37,3 +37,11 @@ test-unit:
 #   PRIV_RUN=TestNftablesManager PRIV_PKGS=./client/firewall/nftables/... make test-privileged
 test-privileged:
 	@go test -tags 'devcert privileged' -timeout 30m -run TestRunPrivilegedSuiteInDocker -v ./client/testutil/privileged/...
+
+# Active-active HA end-to-end suite: starts disposable PostgreSQL, Valkey, Redis,
+# and a three-node NATS JetStream cluster via Docker, then runs multi-replica
+# Management and Signal failure-matrix tests with the race detector enabled.
+# Narrow the run with HA_E2E_RUN, e.g.:
+#   HA_E2E_RUN=TestHA_RedisCompatibilitySmoke make test-ha-e2e
+test-ha-e2e:
+	@TESTCONTAINERS_RYUK_DISABLED=true go test -race -tags 'devcert hae2e' -timeout 20m -v $(if $(HA_E2E_RUN),-run '$(HA_E2E_RUN)',) ./e2e/ha/...

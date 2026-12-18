@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -1214,4 +1215,85 @@ metricsPort = 9191
 	assert.ErrorContains(t, err, "failed to parse config file:", "Legacy parse errors were prefixed with 'failed to parse config file:'")
 	assert.ErrorContains(t, err, "cannot unmarshal !!seq into cmd.CombinedConfig",
 		"Legacy yaml.v3 rejected the TOML table header '[server]' as a sequence at the document root")
+}
+
+func TestCombinedConfigHAValidation(t *testing.T) {
+	clearCombinedConfigEnvironment(t)
+
+	validYAML := `server:
+  exposedAddress: "https://netbird.example.com"
+  authSecret: "shared-secret"
+  dataDir: "/tmp/netbird"
+  store:
+    engine: "postgres"
+    dsn: "postgres://gannet:pgpass@pg:5432/gannet"
+    encryptionKey: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+  activityStore:
+    engine: "postgres"
+    dsn: "postgres://gannet:pgpass@pg:5432/activity"
+  accessLogStore:
+    engine: "postgres"
+    dsn: "postgres://gannet:pgpass@pg:5432/accesslogs"
+  authStore:
+    engine: "postgres"
+    dsn: "postgres://gannet:pgpass@pg:5432/auth"
+  ha:
+    enabled: true
+    natsEndpoints: "nats://svc:natssecret@nats-1:4222,nats://svc:natssecret@nats-2:4222"
+    redisAddr: "redis://:valkeysecret@valkey:6379/0"
+    reconcileInterval: 20s
+`
+
+	t.Run("valid HA config passes and maps to management config", func(t *testing.T) {
+		path := writeCombinedConfig(t, "ha_valid.yaml", validYAML)
+		cfg, err := LoadConfig(path)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate())
+
+		mgmtCfg, err := cfg.ToManagementConfig()
+		require.NoError(t, err)
+		assert.True(t, mgmtCfg.HA.Enabled)
+		assert.Equal(t, 20*time.Second, mgmtCfg.HA.EffectiveReconcileInterval())
+		assert.Equal(t, "redis://:valkeysecret@valkey:6379/0", mgmtCfg.HA.RedisAddr)
+	})
+
+	t.Run("rejects sqlite activity store in HA mode", func(t *testing.T) {
+		path := writeCombinedConfig(t, "ha_sqlite_activity.yaml", strings.Replace(validYAML, `activityStore:
+    engine: "postgres"`, `activityStore:
+    engine: "sqlite"`, 1))
+		cfg, err := LoadConfig(path)
+		require.NoError(t, err)
+		require.ErrorContains(t, cfg.Validate(), "activityStore.engine must be postgres")
+	})
+
+	t.Run("rejects zero reconcileInterval in HA mode", func(t *testing.T) {
+		path := writeCombinedConfig(t, "ha_zero_reconcile.yaml", strings.Replace(validYAML, "reconcileInterval: 20s", "reconcileInterval: 0s", 1))
+		cfg, err := LoadConfig(path)
+		require.NoError(t, err)
+		require.ErrorContains(t, cfg.Validate(), "reconcileInterval must be greater than 0")
+	})
+
+	t.Run("reference HA management-config.yaml.example loads and validates", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "infrastructure_files", "ha", "management-config.yaml.example"))
+		require.NoError(t, err)
+
+		// Replace secret placeholders with valid 32-byte base64 values for validation.
+		rendered := strings.ReplaceAll(string(raw), "CHANGE_ME_BASE64_32BYTE_STORE_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+		rendered = strings.ReplaceAll(rendered, "CHANGE_ME_BASE64_32BYTE_COOKIE_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+
+		path := writeCombinedConfig(t, "ha_reference_example.yaml", rendered)
+		cfg, err := LoadConfig(path)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate())
+
+		assert.False(t, cfg.Signal.Enabled, "external signalUri should disable embedded Signal on Management replicas")
+		assert.False(t, cfg.Relay.Enabled, "external relays should disable embedded Relay on Management replicas")
+		assert.True(t, cfg.Management.Enabled)
+
+		mgmtCfg, err := cfg.ToManagementConfig()
+		require.NoError(t, err)
+		assert.True(t, mgmtCfg.HA.Enabled)
+		assert.Equal(t, 30*time.Second, mgmtCfg.HA.EffectiveReconcileInterval())
+		assert.Equal(t, "0.0.0.0:9001", mgmtCfg.HA.HealthListenAddr)
+	})
 }

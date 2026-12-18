@@ -73,6 +73,9 @@ type Config struct {
 	HighestSupportedSyncMessageVersion *int
 
 	PerAccountHighestSupportedSyncMessageVersion map[string]int
+
+	// HA configures active-active high availability for Management.
+	HA HAConfig `json:"ha"`
 }
 
 // GetAuthAudiences returns the audience from the http config and device authorization flow config

@@ -2,8 +2,10 @@ package cache_test
 
 import (
 	"context"
+	"net"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/netbirdio/netbird/management/server/cache"
@@ -52,4 +54,33 @@ func assertGetDelMisses(ctx context.Context, t *testing.T, cacheStore cache.Stor
 	require.NoError(t, err, "GetDel on a missing key should not error")
 	require.False(t, found, "GetDel should not find key %q, got value %q", key, value)
 	require.Empty(t, value, "GetDel should return an empty value when not found")
+}
+
+func TestNewRequiredRedisStoreNeverFallsBackToMemory(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("empty address fails", func(t *testing.T) {
+		st, err := cache.NewRequiredRedisStore(ctx, "", 10)
+		require.Error(t, err)
+		assert.Nil(t, st)
+	})
+
+	t.Run("invalid url redacts credentials", func(t *testing.T) {
+		st, err := cache.NewRequiredRedisStore(ctx, "http://user:topsecret@valkey:6379/0", 10)
+		require.Error(t, err)
+		assert.Nil(t, st)
+		assert.NotContains(t, err.Error(), "topsecret")
+	})
+
+	t.Run("unreachable endpoint fails and redacts credentials", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		closedAddr := ln.Addr().String()
+		require.NoError(t, ln.Close())
+
+		st, err := cache.NewRequiredRedisStore(ctx, "redis://default:valkeysecret@"+closedAddr+"/0", 10)
+		require.Error(t, err)
+		assert.Nil(t, st)
+		assert.NotContains(t, err.Error(), "valkeysecret")
+	})
 }

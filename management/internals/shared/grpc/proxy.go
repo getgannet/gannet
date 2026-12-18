@@ -227,8 +227,30 @@ func enforceAccountScope(ctx context.Context, requestAccountID string) error {
 	return nil
 }
 
+// ProxyServiceOption customizes ProxyServiceServer construction.
+type ProxyServiceOption func(*proxyServiceOptions)
+
+type proxyServiceOptions struct {
+	disableStaleProxyCleanup bool
+}
+
+// WithDisableStaleProxyCleanup suppresses the internal stale-proxy cleanup
+// goroutine so HA mode can run stale-proxy cleanup under a singleton lease.
+func WithDisableStaleProxyCleanup() ProxyServiceOption {
+	return func(o *proxyServiceOptions) {
+		o.disableStaleProxyCleanup = true
+	}
+}
+
 // NewProxyServiceServer creates a new proxy service server.
-func NewProxyServiceServer(accessLogMgr accesslogs.Manager, tokenStore *OneTimeTokenStore, singleUseStore *SingleUseStore, oidcConfig ProxyOIDCConfig, peersManager peers.Manager, usersManager users.Manager, idpManager idp.Manager, proxyMgr proxy.Manager, tokenChecker ProxyTokenChecker) *ProxyServiceServer {
+func NewProxyServiceServer(accessLogMgr accesslogs.Manager, tokenStore *OneTimeTokenStore, singleUseStore *SingleUseStore, oidcConfig ProxyOIDCConfig, peersManager peers.Manager, usersManager users.Manager, idpManager idp.Manager, proxyMgr proxy.Manager, tokenChecker ProxyTokenChecker, opts ...ProxyServiceOption) *ProxyServiceServer {
+	var options proxyServiceOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &ProxyServiceServer{
 		accessLogManager:  accessLogMgr,
@@ -243,7 +265,9 @@ func NewProxyServiceServer(accessLogMgr accesslogs.Manager, tokenStore *OneTimeT
 		snapshotBatchSize: snapshotBatchSizeFromEnv(),
 		cancel:            cancel,
 	}
-	go s.cleanupStaleProxies(ctx)
+	if !options.disableStaleProxyCleanup {
+		go s.cleanupStaleProxies(ctx)
+	}
 	return s
 }
 

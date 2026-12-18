@@ -1,0 +1,64 @@
+# Reference Gannet Management configuration for active-active HA.
+# Copy to management-config.yaml and replace every CHANGE_ME_* value before use.
+# All Management replicas must receive the exact same secrets and HA endpoints.
+
+server:
+  listenAddress: ":8080"
+  metricsPort: 9090
+  healthcheckAddress: ":9000"
+  logLevel: "info"
+  logFile: "console"
+  exposedAddress: "https://management.example.com:443"
+  dataDir: "/var/lib/gannet"
+
+  # Shared secret for Relay authentication (identical across all Management replicas and Relays).
+  authSecret: "CHANGE_ME_RELAY_AUTH_SECRET"
+
+  # Point clients at the Signal load balancer URL so Management runs without embedded Signal.
+  signalUri: "https://signal.example.com:443"
+
+  # External STUN and Relay endpoints (Relays scale independently with their own addresses).
+  stuns:
+    - uri: "stun:stun.example.com:3478"
+  relays:
+    addresses:
+      - "rels://relay-1.example.com:33080"
+    credentialsTTL: "24h"
+    secret: "CHANGE_ME_RELAY_AUTH_SECRET"
+
+  auth:
+    issuer: "https://management.example.com/oauth2"
+    # Identical 32-byte key (raw or base64) across all Management replicas.
+    sessionCookieEncryptionKey: "CHANGE_ME_BASE64_32BYTE_COOKIE_KEY"
+
+  # All durable Management stores must use PostgreSQL in HA mode. SQLite is rejected.
+  # Production deployments should use an operator-managed HA PostgreSQL endpoint with TLS.
+  store:
+    engine: "postgres"
+    dsn: "postgres://gannet:CHANGE_ME_POSTGRES_PASSWORD@postgres:5432/gannet?sslmode=disable"
+    # Identical 32-byte base64 key across all replicas (openssl rand -base64 32).
+    encryptionKey: "CHANGE_ME_BASE64_32BYTE_STORE_KEY"
+
+  activityStore:
+    engine: "postgres"
+    dsn: "postgres://gannet:CHANGE_ME_POSTGRES_PASSWORD@postgres:5432/gannet?sslmode=disable"
+
+  accessLogStore:
+    engine: "postgres"
+    dsn: "postgres://gannet:CHANGE_ME_POSTGRES_PASSWORD@postgres:5432/gannet?sslmode=disable"
+
+  authStore:
+    engine: "postgres"
+    dsn: "postgres://gannet:CHANGE_ME_POSTGRES_PASSWORD@postgres:5432/gannet?sslmode=disable"
+
+  # Active-active HA settings (disabled by default when omitted).
+  ha:
+    enabled: true
+    natsEndpoints: "nats://gannet:CHANGE_ME_NATS_PASSWORD@nats-1:4222,nats://gannet:CHANGE_ME_NATS_PASSWORD@nats-2:4222,nats://gannet:CHANGE_ME_NATS_PASSWORD@nats-3:4222"
+    # Valkey is the reference cache store; Redis 7+ is supported through the same setting.
+    redisAddr: "redis://:CHANGE_ME_VALKEY_PASSWORD@valkey:6379/0"
+    # Periodic PostgreSQL reconciliation interval for missed NATS change hints.
+    reconcileInterval: 30s
+    # Internal-only health listener (/livez, /readyz, /healthz/dependencies).
+    # Do not expose this port through the public load balancer.
+    healthListenAddr: "0.0.0.0:9001"

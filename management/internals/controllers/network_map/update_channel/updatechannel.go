@@ -16,8 +16,11 @@ const channelBufferSize = 100
 type PeersUpdateManager struct {
 	// peerChannels is an update channel indexed by Peer.ID
 	peerChannels map[string]chan *network_map.UpdateMessage
-	// channelsMux keeps the mutex to access peerChannels
+	// channelsMux keeps the mutex to access peerChannels and onOverflow
 	channelsMux *sync.RWMutex
+	// onOverflow is an optional callback invoked outside channelsMux when a
+	// peer's bounded update channel drops an update because it is full.
+	onOverflow func(ctx context.Context, peerID string)
 	// metrics provides method to collect application metrics
 	metrics telemetry.AppMetrics
 }
@@ -33,20 +36,21 @@ func NewPeersUpdateManager(metrics telemetry.AppMetrics) *PeersUpdateManager {
 	}
 }
 
+// SetOnOverflow installs an optional callback invoked when SendUpdate drops an
+// update because the peer's channel is full. Passing nil clears the callback.
+func (p *PeersUpdateManager) SetOnOverflow(fn func(ctx context.Context, peerID string)) {
+	p.channelsMux.Lock()
+	p.onOverflow = fn
+	p.channelsMux.Unlock()
+}
+
 // SendUpdate sends update message to the peer's channel
 func (p *PeersUpdateManager) SendUpdate(ctx context.Context, peerID string, update *network_map.UpdateMessage) {
 	start := time.Now()
 	var found, dropped bool
 
 	p.channelsMux.RLock()
-
-	defer func() {
-		p.channelsMux.RUnlock()
-		if p.metrics != nil {
-			p.metrics.UpdateChannelMetrics().CountSendUpdateDuration(time.Since(start), found, dropped)
-		}
-	}()
-
+	onOverflow := p.onOverflow
 	if channel, ok := p.peerChannels[peerID]; ok {
 		found = true
 		select {
@@ -58,6 +62,14 @@ func (p *PeersUpdateManager) SendUpdate(ctx context.Context, peerID string, upda
 		}
 	} else {
 		log.WithContext(ctx).Debugf("peer %s has no channel", peerID)
+	}
+	p.channelsMux.RUnlock()
+
+	if p.metrics != nil {
+		p.metrics.UpdateChannelMetrics().CountSendUpdateDuration(time.Since(start), found, dropped)
+	}
+	if dropped && onOverflow != nil {
+		onOverflow(ctx, peerID)
 	}
 }
 

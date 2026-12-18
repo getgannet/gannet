@@ -472,6 +472,21 @@ func (am *DefaultAccountManager) CreatePeerJob(ctx context.Context, accountID, p
 		return status.Errorf(status.PreconditionFailed, "peer version %s does not meet the minimum required version %s for remote jobs", p.Meta.WtVersion, remoteJobsMinVer)
 	}
 
+	if am.jobManager.IsHAEnabled() {
+		if _, err := job.ToStreamJobRequest(); err != nil {
+			return status.Errorf(status.BadRequest, "invalid job request %v", err)
+		}
+		if err := am.jobManager.CreateAndRouteHAJob(ctx, accountID, peerID, job); err != nil {
+			return err
+		}
+		jobMeta := map[string]any{
+			"for_peer_name": p.Name,
+			"job_type":      job.Workload.Type,
+		}
+		am.StoreEvent(ctx, userID, p.ID, accountID, activity.JobCreatedByUser, jobMeta)
+		return nil
+	}
+
 	if !am.jobManager.IsPeerConnected(peerID) {
 		return status.Errorf(status.BadRequest, "peer not connected")
 	}

@@ -117,6 +117,11 @@ func (m *Manager) StartExposeReaper(ctx context.Context) {
 	m.exposeReaper.StartExposeReaper(ctx)
 }
 
+// RunExposeReaper runs the expired ephemeral service reaper synchronously until ctx is cancelled.
+func (m *Manager) RunExposeReaper(ctx context.Context) {
+	m.exposeReaper.RunExposeReaper(ctx)
+}
+
 // GetClusters returns every proxy cluster visible to the account
 // (shared + its own BYOP), regardless of whether any proxy in the
 // cluster is currently heartbeating. Each cluster is enriched with the

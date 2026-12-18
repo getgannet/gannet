@@ -87,9 +87,17 @@ func (s *BaseServer) Metrics() telemetry.AppMetrics {
 }
 
 // CacheStore returns a shared cache store backed by Redis or in-memory depending on the environment.
+// In HA mode, the Redis/Valkey cache store is mandatory and never falls back to memory.
 // All consumers should reuse this store to avoid creating multiple Redis connections.
 func (s *BaseServer) CacheStore() nbcache.Store {
 	return Create(s, func() nbcache.Store {
+		if s.Config != nil && s.Config.HA.Enabled {
+			cs, err := nbcache.NewRequiredRedisStore(context.Background(), s.Config.HA.RedisAddr, nbcache.DefaultStoreMaxConn)
+			if err != nil {
+				log.Fatalf("failed to create mandatory HA cache store: %v", err)
+			}
+			return cs
+		}
 		cs, err := nbcache.NewStore(context.Background(), nbcache.DefaultStoreMaxTimeout, nbcache.DefaultStoreCleanupInterval, nbcache.DefaultStoreMaxConn)
 		if err != nil {
 			log.Fatalf("failed to create shared cache store: %v", err)
@@ -190,8 +198,12 @@ func (s *BaseServer) NetworkMapReplicaPool() *pgxpool.Pool {
 func (s *BaseServer) EventStore() activity.Store {
 	return Create(s, func() activity.Store {
 		var err error
+		haEnabled := s.Config != nil && s.Config.HA.Enabled
 		key := s.Config.DataStoreEncryptionKey
 		if key == "" {
+			if haEnabled {
+				log.Fatalf("HA mode requires DataStoreEncryptionKey for activity event store")
+			}
 			log.Debugf("generate new activity store encryption key")
 			key, err = crypt.GenerateKey()
 			if err != nil {
@@ -199,7 +211,7 @@ func (s *BaseServer) EventStore() activity.Store {
 			}
 		}
 
-		eventStore, err := activitystore.NewSqlStore(context.Background(), s.Config.Datadir, key)
+		eventStore, err := activitystore.NewSqlStoreWithHA(context.Background(), s.Config.Datadir, key, haEnabled)
 		if err != nil {
 			log.Fatalf("failed to initialize event store: %v", err)
 		}
@@ -392,9 +404,12 @@ func (s *BaseServer) ManagementGRPCServer() *nbgrpc.Server {
 		if err != nil {
 			log.Fatalf("failed to create management server: %v", err)
 		}
+		if err := s.configureHALoginFilter(srv); err != nil {
+			log.Fatalf("failed to configure HA shared login filter: %v", err)
+		}
 		serviceMgr := s.ServiceManager()
 		srv.SetReverseProxyManager(serviceMgr)
-		if serviceMgr != nil {
+		if serviceMgr != nil && !s.isHAEnabled() {
 			serviceMgr.StartExposeReaper(context.Background())
 		}
 		return srv
@@ -403,7 +418,12 @@ func (s *BaseServer) ManagementGRPCServer() *nbgrpc.Server {
 
 func (s *BaseServer) ReverseProxyGRPCServer() *nbgrpc.ProxyServiceServer {
 	return Create(s, func() *nbgrpc.ProxyServiceServer {
-		proxyService := nbgrpc.NewProxyServiceServer(s.AccessLogsManager(), s.ProxyTokenStore(), s.SingleUseStore(), s.proxyOIDCConfig(), s.PeersManager(), s.UsersManager(), s.IdpManager(), s.ProxyManager(), s.Store())
+		var opts []nbgrpc.ProxyServiceOption
+		if s.isHAEnabled() {
+			opts = append(opts, nbgrpc.WithDisableStaleProxyCleanup())
+		}
+		proxyService := nbgrpc.NewProxyServiceServer(s.AccessLogsManager(), s.ProxyTokenStore(), s.SingleUseStore(), s.proxyOIDCConfig(), s.PeersManager(), s.UsersManager(), s.IdpManager(), s.ProxyManager(), s.Store(), opts...)
+		s.OnStop(proxyService.Close)
 		s.AfterInit(func(s *BaseServer) {
 			proxyService.SetServiceManager(s.ServiceManager())
 			proxyService.SetActivityManager(s.ProxyActivityManager())
@@ -475,7 +495,8 @@ func (s *BaseServer) ProxyActivityManager() proxyactivity.Manager {
 
 func (s *BaseServer) AccessLogDBConn() *db.Conn {
 	return CreateNamed(s, "accesslogs", func() *db.Conn {
-		conn, err := accesslogsmanager.OpenConn(context.Background(), s.Config.Datadir, s.DBConn().Engine())
+		haEnabled := s.Config != nil && s.Config.HA.Enabled
+		conn, err := accesslogsmanager.OpenConnWithHA(context.Background(), s.Config.Datadir, s.DBConn().Engine(), haEnabled)
 		if err != nil {
 			log.Fatalf("failed to open access log database connection: %v", err)
 		}
@@ -491,12 +512,14 @@ func (s *BaseServer) AccessLogDBConn() *db.Conn {
 func (s *BaseServer) AccessLogsManager() accesslogs.Manager {
 	return Create(s, func() accesslogs.Manager {
 		accessLogManager := accesslogsmanager.NewManager(accesslogsmanager.NewRepository(s.AccessLogDBConn()), s.Store(), s.PermissionsManager(), s.GeoLocationManager())
-		accessLogManager.StartPeriodicCleanup(
-			context.Background(),
-			s.Config.ReverseProxy.AccessLogRetentionDays,
-			s.Config.ReverseProxy.AccessLogCleanupIntervalHours,
-		)
-		s.OnStop(accessLogManager.StopPeriodicCleanup)
+		if !s.isHAEnabled() {
+			accessLogManager.StartPeriodicCleanup(
+				context.Background(),
+				s.Config.ReverseProxy.AccessLogRetentionDays,
+				s.Config.ReverseProxy.AccessLogCleanupIntervalHours,
+			)
+			s.OnStop(accessLogManager.StopPeriodicCleanup)
+		}
 		return accessLogManager
 	})
 }

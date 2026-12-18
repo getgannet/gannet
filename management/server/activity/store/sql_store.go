@@ -16,6 +16,8 @@ import (
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 
+	hamigrate "github.com/netbirdio/netbird/management/internals/ha/migrate"
+	"github.com/netbirdio/netbird/management/internals/shared/db"
 	"github.com/netbirdio/netbird/management/server/activity"
 	"github.com/netbirdio/netbird/management/server/types"
 	"github.com/netbirdio/netbird/util/crypt"
@@ -51,30 +53,76 @@ type Store struct {
 
 // NewSqlStore creates a new Store with an event table if not exists.
 func NewSqlStore(ctx context.Context, dataDir string, encryptionKey string) (*Store, error) {
+	return NewSqlStoreWithHA(ctx, dataDir, encryptionKey, false)
+}
+
+// NewSqlStoreWithHA creates a new activity Store. When haEnabled is true, it
+// requires PostgreSQL (before touching disk) and runs schema migrations through
+// the pinned migration runner.
+func NewSqlStoreWithHA(ctx context.Context, dataDir string, encryptionKey string, haEnabled bool) (*Store, error) {
 	fieldEncrypt, err := crypt.NewFieldEncrypt(encryptionKey)
 	if err != nil {
-
 		return nil, err
 	}
 
-	db, err := initDatabase(ctx, dataDir)
+	engine := resolveStoreEngine()
+	if haEnabled && engine != types.PostgresStoreEngine {
+		return nil, fmt.Errorf("HA mode requires postgres for activity store, got %q", engine)
+	}
+
+	gormDB, err := initDatabase(ctx, dataDir, engine)
 	if err != nil {
 		return nil, fmt.Errorf("initialize database: %w", err)
 	}
 
-	if err = migrate(ctx, fieldEncrypt, db); err != nil {
-		return nil, fmt.Errorf("events database migration: %w", err)
-	}
+	if haEnabled {
+		if err := runHAMigrations(ctx, gormDB, fieldEncrypt); err != nil {
+			closeGormDB(gormDB)
+			return nil, fmt.Errorf("events HA migration: %w", err)
+		}
+	} else {
+		if err = migrate(ctx, fieldEncrypt, gormDB); err != nil {
+			closeGormDB(gormDB)
+			return nil, fmt.Errorf("events database migration: %w", err)
+		}
 
-	err = db.AutoMigrate(&activity.Event{}, &activity.DeletedUser{})
-	if err != nil {
-		return nil, fmt.Errorf("events auto migrate: %w", err)
+		err = gormDB.AutoMigrate(&activity.Event{}, &activity.DeletedUser{})
+		if err != nil {
+			closeGormDB(gormDB)
+			return nil, fmt.Errorf("events auto migrate: %w", err)
+		}
 	}
 
 	return &Store{
-		db:           db,
+		db:           gormDB,
 		fieldEncrypt: fieldEncrypt,
 	}, nil
+}
+
+func runHAMigrations(ctx context.Context, gormDB *gorm.DB, fieldEncrypt *crypt.FieldEncrypt) error {
+	runner, err := hamigrate.NewRunnerFromDB(gormDB, db.PostgresStoreEngine, hamigrate.StoreActivity)
+	if err != nil {
+		return err
+	}
+	return runner.Run(ctx, []hamigrate.Step{
+		{
+			Version:          "0001_activity_base_schema",
+			Description:      "activity events and deleted users schema",
+			NonTransactional: true,
+			Apply: func(mCtx context.Context, tx *gorm.DB) error {
+				if err := migrate(mCtx, fieldEncrypt, tx); err != nil {
+					return err
+				}
+				return tx.AutoMigrate(&activity.Event{}, &activity.DeletedUser{})
+			},
+		},
+	})
+}
+
+func closeGormDB(gormDB *gorm.DB) {
+	if sqlDB, err := gormDB.DB(); err == nil {
+		_ = sqlDB.Close()
+	}
 }
 
 func (store *Store) processResult(ctx context.Context, events []*eventWithNames) ([]*activity.Event, error) {
@@ -239,13 +287,15 @@ func (store *Store) Close(_ context.Context) error {
 	return nil
 }
 
-func initDatabase(ctx context.Context, dataDir string) (*gorm.DB, error) {
-	var dialector gorm.Dialector
-	var storeEngine = types.SqliteStoreEngine
-
-	if engine, ok := os.LookupEnv(storeEngineEnv); ok {
-		storeEngine = types.Engine(engine)
+func resolveStoreEngine() types.Engine {
+	if engine, ok := os.LookupEnv(storeEngineEnv); ok && engine != "" {
+		return types.Engine(engine)
 	}
+	return types.SqliteStoreEngine
+}
+
+func initDatabase(ctx context.Context, dataDir string, storeEngine types.Engine) (*gorm.DB, error) {
+	var dialector gorm.Dialector
 
 	switch storeEngine {
 	case types.SqliteStoreEngine:
@@ -269,12 +319,17 @@ func initDatabase(ctx context.Context, dataDir string) (*gorm.DB, error) {
 	}
 	log.WithContext(ctx).Infof("using %s as activity event store engine", storeEngine)
 
-	db, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	gormDB, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		return nil, fmt.Errorf("open db connection: %w", err)
 	}
 
-	return configureConnectionPool(db, storeEngine)
+	configured, err := configureConnectionPool(gormDB, storeEngine)
+	if err != nil {
+		closeGormDB(gormDB)
+		return nil, err
+	}
+	return configured, nil
 }
 
 func configureConnectionPool(db *gorm.DB, storeEngine types.Engine) (*gorm.DB, error) {

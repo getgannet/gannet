@@ -130,6 +130,18 @@ func (am *DefaultAccountManager) SetServiceManager(serviceManager service.Manage
 	am.serviceManager = serviceManager
 }
 
+// SetPeerExpirySchedulers replaces the peer login and inactivity expiry
+// schedulers used for per-account expiration timers. Must be called during
+// server initialization before peer streams are accepted.
+func (am *DefaultAccountManager) SetPeerExpirySchedulers(loginExpiry, inactivityExpiry Scheduler) {
+	if loginExpiry != nil {
+		am.peerLoginExpiry = loginExpiry
+	}
+	if inactivityExpiry != nil {
+		am.peerInactivityExpiry = inactivityExpiry
+	}
+}
+
 // AddAccountDeletionHook registers hook to run on every account deletion. Hooks run in
 // registration order, and the first one to fail stops the rest and aborts the deletion.
 // It panics on a nil hook: dropping one silently would skip that hook's cleanup on every

@@ -38,7 +38,9 @@ func (s *BaseServer) PeerLiveness() peerliveness.Controller {
 
 func (s *BaseServer) JobManager() *job.Manager {
 	return Create(s, func() *job.Manager {
-		return job.NewJobManager(s.Metrics(), s.Store(), s.PeersManager())
+		jm := job.NewJobManager(s.Metrics(), s.Store(), s.PeersManager())
+		s.configureHAJobManager(jm)
+		return jm
 	})
 }
 
@@ -62,7 +64,13 @@ func (s *BaseServer) IntegratedValidator() integrated_validator.IntegratedValida
 
 func (s *BaseServer) SecretsManager() grpc.SecretsManager {
 	return Create(s, func() grpc.SecretsManager {
-		secretsManager, err := grpc.NewTimeBasedAuthSecretsManager(s.PeersUpdateManager(), s.Config.TURNConfig, s.Config.Relay, s.SettingsManager(), s.GroupsManager(), grpc.WithPeerAuth(s.Config.PeerAuth))
+		opts := []grpc.SecretsManagerOption{grpc.WithPeerAuth(s.Config.PeerAuth)}
+		if sharedKey, ok := s.haServerKey(); ok {
+			opts = append(opts, grpc.WithWGKey(sharedKey))
+		} else if s.Config != nil && s.Config.HA.Enabled {
+			log.Fatalf("HA mode requires bootstrapped shared server WireGuard key before creating secrets manager")
+		}
+		secretsManager, err := grpc.NewTimeBasedAuthSecretsManager(s.PeersUpdateManager(), s.Config.TURNConfig, s.Config.Relay, s.SettingsManager(), s.GroupsManager(), opts...)
 		if err != nil {
 			log.Fatalf("failed to create secrets manager: %v", err)
 		}
@@ -125,7 +133,8 @@ func (s *BaseServer) EphemeralManager() ephemeral.Manager {
 
 func (s *BaseServer) NetworkMapController() network_map.Controller {
 	return Create(s, func() network_map.Controller {
-		return nmapcontroller.NewController(context.Background(), s.Store(), s.Metrics(), s.PeersUpdateManager(), s.AccountRequestBuffer(), s.IntegratedValidator(), s.SettingsManager(), s.DNSDomain(), s.EphemeralManager(), s.Config, s.NetworkMapStore())
+		inner := nmapcontroller.NewController(context.Background(), s.Store(), s.Metrics(), s.PeersUpdateManager(), s.AccountRequestBuffer(), s.IntegratedValidator(), s.SettingsManager(), s.DNSDomain(), s.EphemeralManager(), s.Config, s.NetworkMapStore())
+		return s.configureHANetworkMapController(inner)
 	})
 }
 

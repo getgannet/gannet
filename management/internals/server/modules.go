@@ -111,6 +111,7 @@ func (s *BaseServer) AccountManager() account.Manager {
 		if err != nil {
 			log.Fatalf("failed to create account service: %v", err)
 		}
+		s.configureHAAccountSchedulers(accountManager)
 
 		s.AfterInit(func(s *BaseServer) {
 			accountManager.SetServiceManager(s.ServiceManager())
@@ -158,7 +159,12 @@ func (s *BaseServer) IdpManager() idp.Manager {
 		// Legacy IdpManager won't be used anymore even if configured.
 		embeddedEnabled := s.Config.EmbeddedIdP != nil && s.Config.EmbeddedIdP.Enabled
 		if embeddedEnabled {
-			embeddedMgr, err := idp.NewEmbeddedIdPManager(context.Background(), s.Config.EmbeddedIdP, s.Metrics())
+			var embeddedMgr *idp.EmbeddedIdPManager
+			err := s.withHAAuthStoreLock(context.Background(), func(lockCtx context.Context) error {
+				var createErr error
+				embeddedMgr, createErr = idp.NewEmbeddedIdPManager(lockCtx, s.Config.EmbeddedIdP, s.Metrics())
+				return createErr
+			})
 			if err != nil {
 				log.Fatalf("failed to create embedded IDP service: %v", err)
 			}
@@ -237,12 +243,14 @@ func (s *BaseServer) AgentNetworkManager() agentnetwork.Manager {
 			s.AccountManager(),
 			s.ServiceProxyController(),
 		)
-		// Sweep expired agent-network access logs per account retention,
-		// reusing the reverse-proxy cleanup interval config.
-		mgr.StartAccessLogCleanup(
-			context.Background(),
-			s.Config.ReverseProxy.AccessLogCleanupIntervalHours,
-		)
+		if !s.isHAEnabled() {
+			// Sweep expired agent-network access logs per account retention,
+			// reusing the reverse-proxy cleanup interval config.
+			mgr.StartAccessLogCleanup(
+				context.Background(),
+				s.Config.ReverseProxy.AccessLogCleanupIntervalHours,
+			)
+		}
 		return mgr
 	})
 }

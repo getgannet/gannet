@@ -26,6 +26,8 @@ import (
 	agentnetworkpricing "github.com/netbirdio/netbird/management/internals/modules/agentnetwork/pricing"
 	"github.com/netbirdio/netbird/management/internals/server"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
+	nbcache "github.com/netbirdio/netbird/management/server/cache"
+	"github.com/netbirdio/netbird/shared/ha/redact"
 	nbdomain "github.com/netbirdio/netbird/shared/management/domain"
 	"github.com/netbirdio/netbird/shared/management/grpc"
 	"github.com/netbirdio/netbird/util"
@@ -208,6 +210,10 @@ func LoadMgmtConfig(ctx context.Context, mgmtConfigPath string) (*nbconfig.Confi
 		return nil, err
 	}
 
+	if err := loadedConfig.ValidateHA(nbcache.GetAddrFromEnv()); err != nil {
+		return nil, err
+	}
+
 	return loadedConfig, nil
 }
 
@@ -377,12 +383,19 @@ func LogConfigInfo(cfg *nbconfig.Config) {
 	if cfg.Signal != nil {
 		log.Infof("Signal addresses: %v", cfg.Signal.URI)
 	}
+	if cfg.HA.Enabled {
+		log.Infof("active-active HA enabled (nats=%s, cache=%s, reconcileInterval=%s)",
+			redact.URLList(cfg.HA.NATSEndpoints), redact.URL(cfg.HA.RedisAddr), cfg.HA.EffectiveReconcileInterval())
+	}
 }
 
 // EnsureEncryptionKey generates and saves a DataStoreEncryptionKey if not set
 func EnsureEncryptionKey(ctx context.Context, configPath string, cfg *nbconfig.Config) error {
 	if cfg.DataStoreEncryptionKey != "" {
 		return nil
+	}
+	if cfg.HA.Enabled {
+		return fmt.Errorf("DataStoreEncryptionKey is required when HA is enabled and must be identical across all replicas")
 	}
 
 	log.WithContext(ctx).Infof("DataStoreEncryptionKey is not set, generating a new key")
