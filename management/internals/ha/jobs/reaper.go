@@ -118,11 +118,21 @@ func (r *Reaper) Start(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	r.started = true
 	r.cancel = cancel
+	// Guard startup sweep under wg so a concurrent Stop() cannot race on wg.Wait().
+	r.wg.Add(1)
 	r.mu.Unlock()
+	defer r.wg.Done()
 
 	r.ReapOnce(runCtx)
 
+	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return ErrRouterClosed
+	}
 	r.wg.Add(1)
+	r.mu.Unlock()
+
 	go r.loop(runCtx)
 	return nil
 }

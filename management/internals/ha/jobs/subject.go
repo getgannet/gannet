@@ -112,10 +112,16 @@ func DecodeDispatchCommand(data []byte) (DispatchCommand, error) {
 	return cmd, nil
 }
 
+const (
+	// AckCodePeerNotConnected indicates the owning replica has no open local job stream for the peer.
+	AckCodePeerNotConnected = "peer_not_connected"
+)
+
 // DispatchAck acknowledges whether the owning Management replica accepted and
 // enqueued the job onto its local peer stream.
 type DispatchAck struct {
 	Accepted bool   `json:"accepted"`
+	Code     string `json:"code,omitempty"`
 	Error    string `json:"error,omitempty"`
 }
 

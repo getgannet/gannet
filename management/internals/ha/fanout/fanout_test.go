@@ -161,6 +161,7 @@ type fakeRebuilder struct {
 	deleted      []rebuildCall
 	disconnected []rebuildCall
 	onRebuild    func(ctx context.Context, accountID string, peerIDs []string) error
+	onDelete     func(ctx context.Context, accountID string, peerIDs []string) error
 	onDisconnect func(ctx context.Context, accountID string, peerIDs []string)
 }
 
@@ -177,12 +178,16 @@ func (r *fakeRebuilder) ReconcileLocalPeers(ctx context.Context, accountID strin
 	return nil
 }
 
-func (r *fakeRebuilder) OnPeersDeleted(_ context.Context, accountID string, peerIDs []string, _ []string) error {
+func (r *fakeRebuilder) OnPeersDeleted(ctx context.Context, accountID string, peerIDs []string, _ []string) error {
 	cp := append([]string(nil), peerIDs...)
 	slices.Sort(cp)
 	r.mu.Lock()
 	r.deleted = append(r.deleted, rebuildCall{accountID: accountID, peerIDs: cp})
+	hook := r.onDelete
 	r.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, accountID, cp)
+	}
 	return nil
 }
 
@@ -393,10 +398,221 @@ func TestCoordinatorRemoteDeleteAndDisconnectHints(t *testing.T) {
 	coordA.PublishPeersDeleted(ctx, "acc-1", []PeerID{"peer-del", "peer-not-on-b"})
 	coordA.PublishPeersDisconnected(ctx, "acc-1", []PeerID{"peer-disc", "peer-other"})
 
+	require.Eventually(t, func() bool {
+		return len(rebuilderB.snapshotDeleted()) == 1 && !coordB.HasLocalPeer("peer-del")
+	}, 2*time.Second, 10*time.Millisecond, "peer deletion hint must run asynchronously on worker pool")
+
 	assert.Equal(t, []rebuildCall{{accountID: "acc-1", peerIDs: []string{"peer-del"}}}, rebuilderB.snapshotDeleted())
 	assert.Equal(t, []rebuildCall{{accountID: "acc-1", peerIDs: []string{"peer-disc"}}}, rebuilderB.snapshotDisconnected())
 	assert.False(t, coordB.HasLocalPeer("peer-del"))
 	assert.False(t, coordB.HasLocalPeer("peer-disc"))
+}
+
+func TestCoordinatorRemoteDeleteAsyncAndErrorFallbackDisconnects(t *testing.T) {
+	ctx := context.Background()
+	bus := newFakeBus()
+	rebuilderA := &fakeRebuilder{}
+	rebuilderB := &fakeRebuilder{}
+
+	deleteGate := make(chan struct{})
+	deleteStarted := make(chan struct{})
+	rebuilderB.onDelete = func(dCtx context.Context, _ string, _ []string) error {
+		_, hasDeadline := dCtx.Deadline()
+		assert.True(t, hasDeadline, "async delete must run with bounded timeout context")
+		close(deleteStarted)
+		<-deleteGate
+		return errors.New("database temporarily unavailable")
+	}
+
+	coordA, err := NewCoordinator(bus, rebuilderA, Config{InstanceID: "replica-a", ReconcileInterval: time.Hour})
+	require.NoError(t, err)
+	coordB, err := NewCoordinator(bus, rebuilderB, Config{
+		InstanceID:              "replica-b",
+		ReconcileInterval:       time.Hour,
+		ReconcileAccountTimeout: 2 * time.Second,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, coordA.Start(ctx))
+	t.Cleanup(coordA.Stop)
+	require.NoError(t, coordB.Start(ctx))
+	t.Cleanup(coordB.Stop)
+
+	coordB.RegisterLocalPeer("acc-1", "peer-del-err")
+
+	// PublishPeersDeleted calls fakeBus.Publish synchronously; because handleHintPayload
+	// dispatches deletions asynchronously, PublishPeersDeleted must return immediately
+	// even while OnPeersDeleted is blocked at deleteGate.
+	published := make(chan struct{})
+	go func() {
+		coordA.PublishPeersDeleted(ctx, "acc-1", []PeerID{"peer-del-err"})
+		close(published)
+	}()
+
+	select {
+	case <-published:
+	case <-time.After(time.Second):
+		t.Fatal("NATS hint callback blocked on OnPeersDeleted")
+	}
+
+	select {
+	case <-deleteStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not start OnPeersDeleted")
+	}
+	close(deleteGate)
+
+	// OnPeersDeleted returned an error -> worker must fall back to DisconnectPeers
+	// before unregistering the peer so deleted peers never remain connected.
+	require.Eventually(t, func() bool {
+		return len(rebuilderB.snapshotDisconnected()) == 1 && !coordB.HasLocalPeer("peer-del-err")
+	}, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []rebuildCall{{accountID: "acc-1", peerIDs: []string{"peer-del-err"}}}, rebuilderB.snapshotDisconnected())
+}
+
+func TestCoordinatorMultiAccountParallelRebuildWorkers(t *testing.T) {
+	ctx := context.Background()
+	bus := newFakeBus()
+	rebuilder := &fakeRebuilder{}
+
+	const numAccounts = 4
+	var active atomic.Int32
+	var maxConcurrent atomic.Int32
+	allEntered := make(chan struct{})
+	release := make(chan struct{})
+	var allOnce sync.Once
+
+	rebuilder.onRebuild = func(_ context.Context, _ string, _ []string) error {
+		cur := active.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if cur == numAccounts {
+			allOnce.Do(func() { close(allEntered) })
+		}
+		<-release
+		active.Add(-1)
+		return nil
+	}
+
+	coord, err := NewCoordinator(bus, rebuilder, Config{
+		InstanceID:        "replica-parallel",
+		ReconcileInterval: time.Hour,
+		WorkerCount:       numAccounts,
+	})
+	require.NoError(t, err)
+	require.NoError(t, coord.Start(ctx))
+	t.Cleanup(coord.Stop)
+
+	for i := range numAccounts {
+		acc := AccountID(fmt.Sprintf("acc-%d", i))
+		pid := PeerID(fmt.Sprintf("peer-%d", i))
+		coord.RegisterLocalPeer(acc, pid)
+	}
+	for i := range numAccounts {
+		coord.MarkAccountDirty(AccountID(fmt.Sprintf("acc-%d", i)))
+	}
+
+	select {
+	case <-allEntered:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatalf("expected all %d workers to run in parallel across distinct accounts, max concurrent=%d",
+			numAccounts, maxConcurrent.Load())
+	}
+	close(release)
+	assert.Equal(t, int32(numAccounts), maxConcurrent.Load())
+}
+
+func TestCoordinatorReconcileCoordinatesWithInFlightRebuild(t *testing.T) {
+	ctx := context.Background()
+	bus := newFakeBus()
+	rebuilder := &fakeRebuilder{}
+
+	var concurrentForAcc atomic.Int32
+	var overlapDetected atomic.Bool
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+
+	rebuilder.onRebuild = func(_ context.Context, _ string, _ []string) error {
+		if concurrentForAcc.Add(1) > 1 {
+			overlapDetected.Store(true)
+		}
+		defer concurrentForAcc.Add(-1)
+		firstOnce.Do(func() {
+			close(firstEntered)
+			<-releaseFirst
+		})
+		return nil
+	}
+
+	coord, err := NewCoordinator(bus, rebuilder, Config{
+		InstanceID:        "replica-coord",
+		ReconcileInterval: time.Hour,
+		WorkerCount:       4,
+	})
+	require.NoError(t, err)
+	require.NoError(t, coord.Start(ctx))
+	t.Cleanup(coord.Stop)
+
+	coord.RegisterLocalPeer("acc-1", "peer-1")
+	coord.MarkAccountDirty("acc-1")
+
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hint worker did not start rebuild")
+	}
+
+	// Trigger ReconcileOnce while acc-1 is already in-flight. It must not overlap;
+	// instead it marks acc-1 dirty for a follow-up rebuild once the active rebuild completes.
+	coord.ReconcileOnce(ctx, ReconcileReasonManual)
+	assert.False(t, overlapDetected.Load(), "ReconcileOnce must not overlap with an in-flight rebuild for the same account")
+
+	close(releaseFirst)
+	require.Eventually(t, func() bool {
+		return rebuilder.rebuildCount() == 2
+	}, 2*time.Second, 10*time.Millisecond, "deferred reconcile must run as follow-up rebuild after in-flight finishes")
+	assert.False(t, overlapDetected.Load())
+}
+
+func TestCoordinatorConcurrentStartStopRace(t *testing.T) {
+	for range 20 {
+		bus := newFakeBus()
+		rebuilder := &fakeRebuilder{
+			onRebuild: func(ctx context.Context, _ string, _ []string) error {
+				select {
+				case <-time.After(5 * time.Millisecond):
+				case <-ctx.Done():
+				}
+				return nil
+			},
+		}
+		coord, err := NewCoordinator(bus, rebuilder, Config{
+			InstanceID:        "replica-race",
+			ReconcileInterval: 10 * time.Millisecond,
+			WorkerCount:       2,
+		})
+		require.NoError(t, err)
+		coord.RegisterLocalPeer("acc-1", "peer-1")
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = coord.Start(context.Background())
+		}()
+		go func() {
+			defer wg.Done()
+			coord.Stop()
+		}()
+		wg.Wait()
+		coord.Stop()
+	}
 }
 
 func TestCoordinatorPublishFailureMarksLocalPeersDirty(t *testing.T) {

@@ -2,15 +2,23 @@ package controller
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map/update_channel"
+	networkmapdb "github.com/netbirdio/netbird/management/internals/network_map_db"
+	nmsqlite "github.com/netbirdio/netbird/management/internals/network_map_db/sqlite"
+	"github.com/netbirdio/netbird/management/internals/shared/requestbuffer"
 	nbpeer "github.com/netbirdio/netbird/management/server/peer"
+	"github.com/netbirdio/netbird/shared/management/networkmap"
 )
 
 type recordingEphemeralManager struct {
@@ -75,4 +83,58 @@ func TestOnPeerDisconnected_NewerSessionOwnsPeer(t *testing.T) {
 		t.Fatal("newer session channel did not receive the update")
 	}
 	assert.Empty(t, ephemeralManager.disconnected, "a live peer must not be scheduled for ephemeral cleanup")
+}
+
+func TestReconcileLocalPeers_DeletedAccountClosesChannels(t *testing.T) {
+	notFoundErrors := []struct {
+		name string
+		err  error
+	}{
+		{name: "pgx ErrNoRows", err: pgx.ErrNoRows},
+		{name: "sql ErrNoRows", err: sql.ErrNoRows},
+		{name: "networkmapdb ErrNoRows", err: networkmapdb.ErrNoRows},
+		{name: "sqlite ErrNoRows", err: nmsqlite.ErrNoRows},
+	}
+
+	for _, tc := range notFoundErrors {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			updateManager := update_channel.NewPeersUpdateManager(nil)
+			ch1 := updateManager.CreateChannel(ctx, "peer-1")
+			ch2 := updateManager.CreateChannel(ctx, "peer-2")
+
+			c := Controller{
+				peersUpdateManager: updateManager,
+				nmdataBuffer: requestbuffer.NewSerialized(ctx, "test-nmdata", time.Millisecond, func(context.Context, string) (*networkmap.NetworkMapData, error) {
+					return nil, tc.err
+				}),
+			}
+
+			require.NoError(t, c.ReconcileLocalPeers(ctx, "deleted-account", []string{"peer-1", "peer-2"}))
+			assert.False(t, updateManager.HasChannel("peer-1"), "peer-1 channel must close when account is deleted")
+			assert.False(t, updateManager.HasChannel("peer-2"), "peer-2 channel must close when account is deleted")
+			_, open1 := <-ch1
+			_, open2 := <-ch2
+			assert.False(t, open1)
+			assert.False(t, open2)
+		})
+	}
+
+	t.Run("transient database error leaves peer channels open", func(t *testing.T) {
+		ctx := context.Background()
+		updateManager := update_channel.NewPeersUpdateManager(nil)
+		_ = updateManager.CreateChannel(ctx, "peer-1")
+
+		dbErr := errors.New("connection reset by peer")
+		c := Controller{
+			peersUpdateManager: updateManager,
+			nmdataBuffer: requestbuffer.NewSerialized(ctx, "test-nmdata", time.Millisecond, func(context.Context, string) (*networkmap.NetworkMapData, error) {
+				return nil, dbErr
+			}),
+		}
+
+		err := c.ReconcileLocalPeers(ctx, "live-account", []string{"peer-1"})
+		require.ErrorIs(t, err, dbErr)
+		assert.True(t, updateManager.HasChannel("peer-1"), "transient DB error must not disconnect live peer")
+	})
 }

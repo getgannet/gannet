@@ -160,6 +160,7 @@ type Router struct {
 	metrics   *routerMetrics
 
 	mu              sync.Mutex
+	subMu           sync.Mutex
 	currentLiveness LivenessInstanceID
 	sub             Subscription
 	unregReconnect  func()
@@ -234,18 +235,10 @@ func (r *Router) Start(ctx context.Context) error {
 	r.cancel = cancel
 	r.mu.Unlock()
 
-	if id := r.liveness.InstanceID(); id != "" {
-		if err := r.subscribeInstance(LivenessInstanceID(id)); err != nil {
-			log.WithContext(ctx).Warnf("initial HA job instance subscription deferred until NATS reconnect: %v", redact.Error(err))
-		}
-	}
-
+	// Register reconnect handler BEFORE the initial subscribe so a deferred initial
+	// connect cannot slip through the window between subscribe and registration.
 	unreg := r.bus.RegisterReconnectHandler(func() {
-		id := LivenessInstanceID(r.liveness.InstanceID())
-		if id == "" {
-			return
-		}
-		if err := r.subscribeInstance(id); err != nil {
+		if err := r.syncSubscription(); err != nil {
 			log.Warnf("resubscribe HA job instance subject on NATS reconnect: %v", redact.Error(err))
 		}
 	})
@@ -258,6 +251,10 @@ func (r *Router) Start(ctx context.Context) error {
 	}
 	r.unregReconnect = unreg
 	r.mu.Unlock()
+
+	if err := r.syncSubscription(); err != nil {
+		log.WithContext(ctx).Warnf("initial HA job instance subscription deferred until NATS reconnect: %v", redact.Error(err))
+	}
 	return nil
 }
 
@@ -273,7 +270,7 @@ func (r *Router) OnInstanceIDChanged(newID string) {
 	if !active {
 		return
 	}
-	if err := r.subscribeInstance(LivenessInstanceID(newID)); err != nil {
+	if err := r.syncSubscription(); err != nil {
 		log.Warnf("update HA job subscription for new peer-liveness ID: %v", redact.Error(err))
 	}
 }
@@ -287,23 +284,27 @@ func (r *Router) Stop() {
 		return
 	}
 	r.stopped = true
-	sub := r.sub
 	unreg := r.unregReconnect
 	cancel := r.cancel
-	r.sub = nil
 	r.unregReconnect = nil
 	r.cancel = nil
-	r.currentLiveness = ""
 	r.mu.Unlock()
 
 	if unreg != nil {
 		unreg()
 	}
+
+	r.subMu.Lock()
+	sub := r.sub
+	r.sub = nil
+	r.currentLiveness = ""
+	r.subMu.Unlock()
 	if sub != nil {
 		if err := sub.Unsubscribe(); err != nil {
 			log.Debugf("unsubscribe HA job subject on stop: %v", redact.Error(err))
 		}
 	}
+
 	if cancel != nil {
 		cancel()
 	}
@@ -337,6 +338,10 @@ func (r *Router) CreateAndRouteJob(ctx context.Context, accountID, peerID string
 	r.jobsRouted.Add(1)
 	r.metrics.jobsRouted.Add(ctx, 1)
 
+	// Peer ownership comes from peer_connections (Sync stream liveness); with
+	// connection-level load-balancer affinity, Sync and Job share the same replica.
+	// If the Job stream is not currently open on the owning replica, delivery fails
+	// with ErrPeerNotConnected and maps to status.BadRequest.
 	localLivenessID := LivenessInstanceID(r.liveness.InstanceID())
 	var routeErr error
 	if ownerID == localLivenessID && localLivenessID != "" {
@@ -349,14 +354,31 @@ func (r *Router) CreateAndRouteJob(ctx context.Context, accountID, peerID string
 		r.jobsRouteErrors.Add(1)
 		r.metrics.jobsRouteErrors.Add(ctx, 1)
 
+		// On an ambiguous remote dispatch timeout, the owning replica may already have
+		// delivered the job to the peer; leave the durable row pending so either the
+		// peer response completes it or the response_deadline reaper expires it cleanly.
+		if isAmbiguousDispatchTimeout(routeErr) {
+			return status.Errorf(status.Internal, "dispatch peer job timed out: %s", redact.ErrorString(routeErr))
+		}
+
+		failCtx, failCancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.DispatchTimeout)
 		failReason := fmt.Sprintf("Job dispatch failed: %s", redact.ErrorString(routeErr))
-		if failErr := r.store.FailPendingJob(context.WithoutCancel(ctx), AccountID(accountID), PeerID(peerID), JobID(j.ID), failReason); failErr != nil {
+		if failErr := r.store.FailPendingJob(failCtx, AccountID(accountID), PeerID(peerID), JobID(j.ID), failReason); failErr != nil {
 			log.WithContext(ctx).Errorf("mark failed HA job %s after dispatch error: %v", j.ID, failErr)
+		}
+		failCancel()
+
+		if errors.Is(routeErr, ErrPeerNotConnected) || errors.Is(routeErr, job.ErrNoLocalJobChannel) {
+			return status.Errorf(status.BadRequest, "peer not connected")
 		}
 		return status.Errorf(status.Internal, "dispatch peer job: %s", redact.ErrorString(routeErr))
 	}
 
 	return nil
+}
+
+func isAmbiguousDispatchTimeout(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, natsgo.ErrTimeout)
 }
 
 // HandleResponse completes a pending peer job in PostgreSQL after verifying that
@@ -403,6 +425,9 @@ func (r *Router) dispatchToRemoteOwner(ctx context.Context, accountID AccountID,
 		return err
 	}
 	if !ack.Accepted {
+		if ack.Code == AckCodePeerNotConnected {
+			return ErrPeerNotConnected
+		}
 		if ack.Error != "" {
 			return errors.New(ack.Error)
 		}
@@ -411,25 +436,36 @@ func (r *Router) dispatchToRemoteOwner(ctx context.Context, accountID AccountID,
 	return nil
 }
 
-func (r *Router) subscribeInstance(id LivenessInstanceID) error {
-	subject, err := InstanceSubject(id)
-	if err != nil {
-		return err
-	}
+// syncSubscription serializes NATS subscription swaps under subMu and always
+// subscribes to the latest peer-liveness instance ID so stale epochs or
+// concurrent reconnects cannot leak or overwrite an active subscription.
+func (r *Router) syncSubscription() error {
+	r.subMu.Lock()
+	defer r.subMu.Unlock()
 
 	r.mu.Lock()
-	if r.stopped {
-		r.mu.Unlock()
+	stopped := r.stopped
+	r.mu.Unlock()
+	if stopped {
 		return nil
 	}
+
+	id := LivenessInstanceID(r.liveness.InstanceID())
 	oldSub := r.sub
 	r.sub = nil
-	r.mu.Unlock()
-
+	r.currentLiveness = ""
 	if oldSub != nil {
 		if err := oldSub.Unsubscribe(); err != nil {
 			log.Debugf("unsubscribe previous HA job subject: %v", redact.Error(err))
 		}
+	}
+	if id == "" {
+		return nil
+	}
+
+	subject, err := InstanceSubject(id)
+	if err != nil {
+		return err
 	}
 
 	sub, err := r.bus.Subscribe(subject, r.handleDispatchMessage)
@@ -438,14 +474,15 @@ func (r *Router) subscribeInstance(id LivenessInstanceID) error {
 	}
 
 	r.mu.Lock()
-	if r.stopped {
-		r.mu.Unlock()
+	stopped = r.stopped
+	r.mu.Unlock()
+	if stopped {
 		_ = sub.Unsubscribe()
 		return nil
 	}
+
 	r.sub = sub
 	r.currentLiveness = id
-	r.mu.Unlock()
 	return nil
 }
 
@@ -486,7 +523,11 @@ func (r *Router) handleDispatchMessage(data []byte, reply func([]byte) error) {
 	}
 
 	if err := r.deliverJobLocally(opCtx, storedJob); err != nil {
-		r.sendAck(reply, DispatchAck{Accepted: false, Error: err.Error()})
+		ack := DispatchAck{Accepted: false, Error: err.Error()}
+		if errors.Is(err, job.ErrNoLocalJobChannel) {
+			ack.Code = AckCodePeerNotConnected
+		}
+		r.sendAck(reply, ack)
 		return
 	}
 

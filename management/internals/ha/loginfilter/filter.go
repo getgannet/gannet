@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -78,6 +79,19 @@ func (c Config) Validate() error {
 	}
 	if c.MaxBanLevel <= 0 || c.MaxBanLevel > 30 {
 		return fmt.Errorf("%w: maxBanLevel must be between 1 and 30", ErrInvalidConfig)
+	}
+	shift := uint(c.MaxBanLevel - 1)
+	if c.BaseBlockDuration > time.Duration(math.MaxInt64>>shift) {
+		return fmt.Errorf("%w: max ban duration overflows time.Duration", ErrInvalidConfig)
+	}
+	maxBan := c.BaseBlockDuration << shift
+	if c.BaseBlockDuration > time.Duration(math.MaxInt64/2) {
+		return fmt.Errorf("%w: decay window overflows time.Duration", ErrInvalidConfig)
+	}
+	decayWindow := 2 * c.BaseBlockDuration
+	if maxBan > time.Duration(math.MaxInt64)-decayWindow ||
+		maxBan+decayWindow > time.Duration(math.MaxInt64)-c.ReconnThreshold {
+		return fmt.Errorf("%w: computed key TTL overflows time.Duration", ErrInvalidConfig)
 	}
 	return nil
 }

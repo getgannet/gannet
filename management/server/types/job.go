@@ -45,7 +45,8 @@ type Job struct {
 
 	// ResponseDeadline is the UTC time by which a pending job must complete before
 	// the HA expired-job reaper marks it failed. Null for standalone/legacy jobs.
-	ResponseDeadline *time.Time `gorm:"index"`
+	// Indexed via the partial index idx_jobs_pending_response_deadline in HA migrations.
+	ResponseDeadline *time.Time
 
 	// TriggeredBy user that triggered this job
 	TriggeredBy string `gorm:"index"`

@@ -2,6 +2,7 @@ package job
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -14,6 +15,10 @@ import (
 	"github.com/netbirdio/netbird/management/server/types"
 	"github.com/netbirdio/netbird/shared/management/proto"
 )
+
+// ErrNoLocalJobChannel is returned by DeliverLocalJob when the target peer does
+// not currently have an open job gRPC stream on this Management replica.
+var ErrNoLocalJobChannel = errors.New("peer has no local job channel")
 
 type Event struct {
 	PeerID   string
@@ -133,7 +138,7 @@ func (jm *Manager) DeliverLocalJob(ctx context.Context, accountID, peerID string
 	ch, ok := jm.jobChannels[peerID]
 	jm.mu.RUnlock()
 	if !ok {
-		return fmt.Errorf("peer %s has no local job channel", peerID)
+		return fmt.Errorf("%w: %s", ErrNoLocalJobChannel, peerID)
 	}
 
 	event := &Event{
@@ -142,6 +147,13 @@ func (jm *Manager) DeliverLocalJob(ctx context.Context, accountID, peerID string
 	}
 
 	jm.mu.Lock()
+	// PostgreSQL enforces at most one active pending job per peer in HA mode; prune any
+	// stale local transport entry for peerID (for example after reaper expiration).
+	for existingID, existingEv := range jm.pending {
+		if existingEv.PeerID == peerID {
+			delete(jm.pending, existingID)
+		}
+	}
 	jm.pending[string(req.ID)] = event
 	jm.mu.Unlock()
 

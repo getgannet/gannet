@@ -7,10 +7,16 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/netbirdio/netbird/encryption"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
+	"github.com/netbirdio/netbird/management/server/account"
+	"github.com/netbirdio/netbird/shared/management/proto"
 	internalStatus "github.com/netbirdio/netbird/shared/management/status"
 )
 
@@ -121,5 +127,96 @@ func TestServerHALoginFilterModes(t *testing.T) {
 		assert.NoError(t, srv.checkLoginLoginFilter(ctx, "peer-standalone", 1))
 		assert.Equal(t, 0, stub.recordCalls)
 		assert.Equal(t, 0, stub.checkCalls)
+	})
+}
+
+type stubSyncServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *stubSyncServerStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s *stubSyncServerStream) Send(*proto.EncryptedMessage) error {
+	return nil
+}
+
+func TestServerHASyncRunsLoginFilterOnlyAfterPeerRegistrationCheck(t *testing.T) {
+	ctx := context.Background()
+	serverKey, err := wgtypes.GeneratePrivateKey()
+	require.NoError(t, err)
+	peerKey, err := wgtypes.GeneratePrivateKey()
+	require.NoError(t, err)
+
+	encryptedBody, err := encryption.EncryptMessage(serverKey.PublicKey(), peerKey, &proto.SyncRequest{
+		Meta: &proto.PeerSystemMeta{Hostname: "host-1"},
+	})
+	require.NoError(t, err)
+	req := &proto.EncryptedMessage{
+		WgPubKey: peerKey.PublicKey().String(),
+		Body:     encryptedBody,
+	}
+
+	newHAServer := func(t *testing.T, am account.Manager, sf *stubSharedLoginFilter) *Server {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		secretsMgr := NewMockSecretsManager(ctrl)
+		secretsMgr.EXPECT().GetWGKey().Return(serverKey, nil).AnyTimes()
+		srv := &Server{
+			config:                   &nbconfig.Config{HA: nbconfig.HAConfig{Enabled: true}},
+			accountManager:           am,
+			secretsManager:           secretsMgr,
+			blockPeersWithSameConfig: true,
+			loginFilter:              newLoginFilter(),
+		}
+		srv.SetSharedLoginFilter(sf)
+		return srv
+	}
+
+	t.Run("unauthenticated peer does not write to shared login filter", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		am := account.NewMockManager(ctrl)
+		am.EXPECT().GetAccountIDForPeerKey(gomock.Any(), peerKey.PublicKey().String()).
+			Return("", internalStatus.Errorf(internalStatus.NotFound, "peer not found"))
+
+		sf := &stubSharedLoginFilter{allowed: true}
+		srv := newHAServer(t, am, sf)
+
+		syncErr := srv.Sync(req, &stubSyncServerStream{ctx: ctx})
+		require.Error(t, syncErr)
+		assert.Equal(t, codes.PermissionDenied, status.Code(syncErr))
+		assert.Equal(t, 0, sf.recordCalls, "unregistered peer must not touch shared Redis login filter")
+	})
+
+	t.Run("database outage during GetAccountIDForPeerKey does not charge shared login filter", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		am := account.NewMockManager(ctrl)
+		dbErr := errors.New("postgres failover in progress")
+		am.EXPECT().GetAccountIDForPeerKey(gomock.Any(), peerKey.PublicKey().String()).
+			Return("", dbErr)
+
+		sf := &stubSharedLoginFilter{allowed: true}
+		srv := newHAServer(t, am, sf)
+
+		syncErr := srv.Sync(req, &stubSyncServerStream{ctx: ctx})
+		require.ErrorIs(t, syncErr, dbErr)
+		assert.Equal(t, 0, sf.recordCalls, "DB outage retries must not increment shared login filter")
+	})
+
+	t.Run("registered peer runs single atomic shared login filter check and blocks when denied", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		am := account.NewMockManager(ctrl)
+		am.EXPECT().GetAccountIDForPeerKey(gomock.Any(), peerKey.PublicKey().String()).
+			Return("acc-1", nil)
+
+		sf := &stubSharedLoginFilter{allowed: false}
+		srv := newHAServer(t, am, sf)
+
+		syncErr := srv.Sync(req, &stubSyncServerStream{ctx: ctx})
+		require.Error(t, syncErr)
+		assert.Equal(t, codes.PermissionDenied, status.Code(syncErr))
+		assert.Equal(t, 1, sf.recordCalls, "registered peer must invoke atomic CheckAndRecord once")
 	})
 }

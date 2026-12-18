@@ -110,6 +110,12 @@ func TestConfigValidationAndKeyTTL(t *testing.T) {
 	bad.MaxBanLevel = 0
 	assert.ErrorIs(t, bad.Validate(), ErrInvalidConfig)
 
+	// Guard against int64 shift overflow in KeyTTL().
+	bad = def
+	bad.BaseBlockDuration = 365 * 24 * time.Hour
+	bad.MaxBanLevel = 20
+	assert.ErrorIs(t, bad.Validate(), ErrInvalidConfig)
+
 	_, err := NewSharedFilter(nil, def)
 	require.Error(t, err)
 }

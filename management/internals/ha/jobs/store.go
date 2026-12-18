@@ -338,9 +338,7 @@ func isPendingJobUniqueViolation(err error) bool {
 	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-		if pgErr.ConstraintName == idxOnePendingJobPerPeer || strings.Contains(pgErr.ConstraintName, "jobs") {
-			return true
-		}
+		return pgErr.ConstraintName == idxOnePendingJobPerPeer
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "UNIQUE constraint failed: jobs.peer_id") ||

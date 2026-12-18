@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -604,6 +605,227 @@ func TestPeriodicReaperBackgroundLoopAndIdempotentStop(t *testing.T) {
 	reaper.Stop()
 }
 
+func TestIsPendingJobUniqueViolationStrictConstraintMatch(t *testing.T) {
+	assert.True(t, isPendingJobUniqueViolation(&pgconn.PgError{
+		Code:           "23505",
+		ConstraintName: idxOnePendingJobPerPeer,
+	}), "partial unique pending-job index violation must map to pending-job conflict")
+
+	assert.False(t, isPendingJobUniqueViolation(&pgconn.PgError{
+		Code:           "23505",
+		ConstraintName: "jobs_pkey",
+	}), "jobs_pkey duplicate ID must NOT be misclassified as ErrPeerHasPendingJob")
+
+	assert.False(t, isPendingJobUniqueViolation(&pgconn.PgError{
+		Code:           "23505",
+		ConstraintName: "idx_jobs_other_constraint",
+	}), "unrelated jobs constraint must NOT be misclassified")
+
+	assert.False(t, isPendingJobUniqueViolation(&pgconn.PgError{
+		Code:           "23503",
+		ConstraintName: idxOnePendingJobPerPeer,
+	}), "non-23505 SQLSTATE must NOT match")
+}
+
+func TestCompletePendingJobEnforcesOwnershipAndPendingStatus(t *testing.T) {
+	ctx := context.Background()
+	conn := setupJobTestDB(t)
+	seedPeerAndOwner(t, conn, "acc-1", "peer-1", "inst-1", time.Now().UTC())
+
+	jobStore, err := NewStore(conn)
+	require.NoError(t, err)
+
+	j := newTestBundleJob(t, "acc-1", "peer-1")
+	_, err = jobStore.CreateDurablePendingJob(ctx, j, time.Minute)
+	require.NoError(t, err)
+
+	var resp types.Job
+	require.NoError(t, resp.ApplyResponse(&proto.JobResponse{
+		ID:     []byte(j.ID),
+		Status: proto.JobStatus_succeeded,
+		WorkloadResults: &proto.JobResponse_Bundle{
+			Bundle: &proto.BundleResult{UploadKey: "key-ok"},
+		},
+	}))
+
+	// Wrong peer ID must be rejected without modifying the pending job.
+	err = jobStore.CompletePendingJob(ctx, "peer-wrong", &resp)
+	require.ErrorIs(t, err, ErrJobNotPending)
+
+	// Matching peer completes the job.
+	require.NoError(t, jobStore.CompletePendingJob(ctx, "peer-1", &resp))
+
+	// Completing an already-completed job returns ErrJobNotPending.
+	err = jobStore.CompletePendingJob(ctx, "peer-1", &resp)
+	require.ErrorIs(t, err, ErrJobNotPending)
+}
+
+func TestMissingLocalJobChannelReturnsBadRequestAndFailsJob(t *testing.T) {
+	ctx := context.Background()
+	conn := setupJobTestDB(t)
+	seedPeerAndOwner(t, conn, "acc-1", "peer-no-job-ch", "liveness-owner", time.Now().UTC())
+
+	jobStore, err := NewStore(conn)
+	require.NoError(t, err)
+	bus := newFakeJobBus()
+
+	// Owner replica has NO open local job channel for peer-no-job-ch.
+	ownerRouter, err := NewRouter(jobStore, bus, &testLocalDeliverer{channels: &sync.Map{}}, &stubLiveness{id: "liveness-owner"}, RouterConfig{
+		InstanceID: lease.InstanceID("ha-owner"),
+	})
+	require.NoError(t, err)
+	require.NoError(t, ownerRouter.Start(ctx))
+	t.Cleanup(ownerRouter.Stop)
+
+	originRouter, err := NewRouter(jobStore, bus, &testLocalDeliverer{channels: &sync.Map{}}, &stubLiveness{id: "liveness-origin"}, RouterConfig{
+		InstanceID: lease.InstanceID("ha-origin"),
+	})
+	require.NoError(t, err)
+	require.NoError(t, originRouter.Start(ctx))
+	t.Cleanup(originRouter.Stop)
+
+	// Remote dispatch to owner with no local job channel returns BadRequest and marks job failed.
+	jRemote := newTestBundleJob(t, "acc-1", "peer-no-job-ch")
+	err = originRouter.CreateAndRouteJob(ctx, "acc-1", "peer-no-job-ch", jRemote, time.Minute)
+	require.Error(t, err)
+	errSt, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, status.BadRequest, errSt.Type(), "missing remote local job channel must map to BadRequest")
+
+	var stored types.Job
+	require.NoError(t, conn.DB(nil).First(&stored, "id = ?", jRemote.ID).Error)
+	assert.Equal(t, types.JobStatusFailed, stored.Status)
+
+	// Local dispatch on owner with no local job channel also returns BadRequest and marks job failed.
+	jLocal := newTestBundleJob(t, "acc-1", "peer-no-job-ch")
+	err = ownerRouter.CreateAndRouteJob(ctx, "acc-1", "peer-no-job-ch", jLocal, time.Minute)
+	require.Error(t, err)
+	errSt, ok = status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, status.BadRequest, errSt.Type(), "missing local job channel must map to BadRequest")
+}
+
+func TestAmbiguousDispatchTimeoutLeavesDurableJobPendingForReaper(t *testing.T) {
+	ctx := context.Background()
+	conn := setupJobTestDB(t)
+	seedPeerAndOwner(t, conn, "acc-1", "peer-timeout", "liveness-remote", time.Now().UTC())
+
+	jobStore, err := NewStore(conn)
+	require.NoError(t, err)
+
+	bus := newFakeJobBus()
+	bus.setRequestErr(context.DeadlineExceeded)
+
+	router, err := NewRouter(jobStore, bus, &testLocalDeliverer{channels: &sync.Map{}}, &stubLiveness{id: "liveness-local"}, RouterConfig{
+		InstanceID:      lease.InstanceID("ha-origin"),
+		DispatchTimeout: 50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	require.NoError(t, router.Start(ctx))
+	t.Cleanup(router.Stop)
+
+	j := newTestBundleJob(t, "acc-1", "peer-timeout")
+	err = router.CreateAndRouteJob(ctx, "acc-1", "peer-timeout", j, time.Minute)
+	require.Error(t, err)
+
+	// Because the NATS reply timed out ambiguously, the durable job stays pending
+	// until either the peer replies or the response_deadline reaper expires it.
+	var stored types.Job
+	require.NoError(t, conn.DB(nil).First(&stored, "id = ?", j.ID).Error)
+	assert.Equal(t, types.JobStatusPending, stored.Status, "ambiguous timeout must not prematurely fail pending job")
+}
+
+func TestReaperConcurrentStartStopRace(t *testing.T) {
+	conn := setupJobTestDB(t)
+	jobStore, err := NewStore(conn)
+	require.NoError(t, err)
+
+	for range 20 {
+		reaper, err := NewReaper(jobStore, ReaperConfig{Interval: 5 * time.Millisecond})
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = reaper.Start(context.Background())
+		}()
+		go func() {
+			defer wg.Done()
+			reaper.Stop()
+		}()
+		wg.Wait()
+		reaper.Stop()
+	}
+}
+
+func TestRouterConcurrentInstanceRotationAndReconnect(t *testing.T) {
+	ctx := context.Background()
+	conn := setupJobTestDB(t)
+	jobStore, err := NewStore(conn)
+	require.NoError(t, err)
+
+	bus := newFakeJobBus()
+	liveness := &stubLiveness{id: "epoch-0"}
+	router, err := NewRouter(jobStore, bus, &testLocalDeliverer{channels: &sync.Map{}}, liveness, RouterConfig{
+		InstanceID: lease.InstanceID("ha-race"),
+	})
+	require.NoError(t, err)
+	require.NoError(t, router.Start(ctx))
+	t.Cleanup(router.Stop)
+
+	// Concurrently rotate peer-liveness epochs and trigger NATS reconnect handlers.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 1; i <= 25; i++ {
+			id := fmt.Sprintf("epoch-%d", i)
+			liveness.Set(id)
+			router.OnInstanceIDChanged(id)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 25 {
+			bus.mu.RLock()
+			handlers := make([]func(), 0, len(bus.reconnectHandlers))
+			for _, fn := range bus.reconnectHandlers {
+				handlers = append(handlers, fn)
+			}
+			bus.mu.RUnlock()
+			for _, fn := range handlers {
+				fn()
+			}
+		}
+	}()
+	wg.Wait()
+
+	// Exactly ONE subscription must remain active, bound to the latest epoch-25 subject.
+	expectedSubj, err := InstanceSubject("epoch-25")
+	require.NoError(t, err)
+
+	bus.mu.RLock()
+	totalSubs := 0
+	for _, byID := range bus.subs {
+		totalSubs += len(byID)
+	}
+	hasExpected := len(bus.subs[expectedSubj]) == 1
+	bus.mu.RUnlock()
+
+	assert.Equal(t, 1, totalSubs, "concurrent rotations and reconnects must not leak NATS subscriptions")
+	assert.True(t, hasExpected, "active subscription must match the latest peer-liveness epoch")
+
+	router.Stop()
+	bus.mu.RLock()
+	remaining := 0
+	for _, byID := range bus.subs {
+		remaining += len(byID)
+	}
+	bus.mu.RUnlock()
+	assert.Equal(t, 0, remaining, "Stop must unsubscribe all job subscriptions")
+}
+
 type testLocalDeliverer struct {
 	channels *sync.Map
 }
@@ -611,7 +833,7 @@ type testLocalDeliverer struct {
 func (d *testLocalDeliverer) DeliverLocalJob(ctx context.Context, _, peerID string, req *proto.JobRequest, enqueueTimeout time.Duration) error {
 	val, ok := d.channels.Load(peerID)
 	if !ok {
-		return fmt.Errorf("peer %s has no local job channel", peerID)
+		return fmt.Errorf("%w: %s", job.ErrNoLocalJobChannel, peerID)
 	}
 	ch := val.(*job.Channel)
 	return ch.AddEvent(ctx, enqueueTimeout, &job.Event{PeerID: peerID, Request: req})

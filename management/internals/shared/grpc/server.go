@@ -269,9 +269,11 @@ func (s *Server) Sync(req *proto.EncryptedMessage, srv proto.ManagementService_S
 	peerMeta.Certificates = s.verifiedCertificates(ctx, peerKey, syncReq.GetMeta().GetCertificateProofs())
 
 	metahashed := metaHash(peerMeta)
-	if err := s.checkSyncLoginFilter(ctx, peerKey.String(), metahashed); err != nil {
-		s.syncSem.Add(-1)
-		return err
+	if !s.isHAEnabled() {
+		if err := s.checkSyncLoginFilter(ctx, peerKey.String(), metahashed); err != nil {
+			s.syncSem.Add(-1)
+			return err
+		}
 	}
 
 	if s.appMetrics != nil {
@@ -296,6 +298,16 @@ func (s *Server) Sync(req *proto.EncryptedMessage, srv proto.ManagementService_S
 
 	//nolint:staticcheck
 	ctx = context.WithValue(ctx, nbContext.AccountIDKey, accountID)
+
+	// In HA mode, run the single atomic CheckAndRecord after confirming the peer
+	// is registered in PostgreSQL so unauthenticated keys cannot allocate long-TTL
+	// Redis entries and retries during a DB outage do not ban legitimate peers.
+	if s.isHAEnabled() {
+		if err := s.checkSyncLoginFilter(ctx, peerKey.String(), metahashed); err != nil {
+			s.syncSem.Add(-1)
+			return err
+		}
+	}
 
 	start := time.Now()
 	unlock := s.acquirePeerLockByUID(ctx, peerKey.String())

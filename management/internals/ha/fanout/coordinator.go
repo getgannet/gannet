@@ -216,10 +216,12 @@ type Coordinator struct {
 	localPeers      map[PeerID]AccountID
 	accountPeers    map[AccountID]map[PeerID]struct{}
 	dirtyPeers      map[AccountID]map[PeerID]struct{}
+	pendingDeletes  map[AccountID]map[PeerID]struct{}
 	inFlight        map[AccountID]struct{}
 	overflowStreaks map[PeerID]int
 	invalidators    []CacheInvalidator
 
+	subMu          sync.Mutex
 	sub            Subscription
 	unregReconnect func()
 	started        bool
@@ -283,6 +285,7 @@ func NewCoordinator(bus Bus, rebuilder PeerRebuilder, cfg Config) (*Coordinator,
 		localPeers:      make(map[PeerID]AccountID),
 		accountPeers:    make(map[AccountID]map[PeerID]struct{}),
 		dirtyPeers:      make(map[AccountID]map[PeerID]struct{}),
+		pendingDeletes:  make(map[AccountID]map[PeerID]struct{}),
 		inFlight:        make(map[AccountID]struct{}),
 		overflowStreaks: make(map[PeerID]int),
 		workNotify:      make(chan struct{}, 1),
@@ -319,12 +322,14 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	c.started = true
 	c.cancel = cancel
 	c.runCtx = runCtx
+	// Guard startup work under wg so a concurrent Stop() cannot return or clear
+	// maps while Start() is still subscribing, reconciling, or adding workers.
+	c.wg.Add(1)
 	c.mu.Unlock()
+	defer c.wg.Done()
 
-	if err := c.ensureSubscription(); err != nil {
-		log.WithContext(ctx).Warnf("initial HA hint subscription deferred until NATS reconnect: %v", redact.Error(err))
-	}
-
+	// Register reconnect handler BEFORE initial subscribe so a deferred initial
+	// connect cannot slip through the window between the two calls.
 	unreg := c.bus.RegisterReconnectHandler(func() {
 		if err := c.ensureSubscription(); err != nil {
 			log.Warnf("resubscribe HA hints on NATS reconnect: %v", redact.Error(err))
@@ -341,14 +346,24 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	c.unregReconnect = unreg
 	c.mu.Unlock()
 
+	if err := c.ensureSubscription(); err != nil {
+		log.WithContext(ctx).Warnf("initial HA hint subscription deferred until NATS reconnect: %v", redact.Error(err))
+	}
+
 	// Run startup reconciliation synchronously before serving traffic.
 	c.ReconcileOnce(runCtx, ReconcileReasonStartup)
 
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return ErrCoordinatorClosed
+	}
+	c.wg.Add(c.cfg.WorkerCount + 1)
+	c.mu.Unlock()
+
 	for range c.cfg.WorkerCount {
-		c.wg.Add(1)
 		go c.rebuildWorker(runCtx)
 	}
-	c.wg.Add(1)
 	go c.reconcileLoop(runCtx)
 
 	return nil
@@ -364,21 +379,25 @@ func (c *Coordinator) Stop() {
 	}
 	c.stopped = true
 	cancel := c.cancel
-	sub := c.sub
 	unreg := c.unregReconnect
 	c.cancel = nil
-	c.sub = nil
 	c.unregReconnect = nil
 	c.mu.Unlock()
 
 	if unreg != nil {
 		unreg()
 	}
+
+	c.subMu.Lock()
+	sub := c.sub
+	c.sub = nil
+	c.subMu.Unlock()
 	if sub != nil {
 		if err := sub.Unsubscribe(); err != nil {
 			log.Debugf("unsubscribe HA hints on stop: %v", redact.Error(err))
 		}
 	}
+
 	if cancel != nil {
 		cancel()
 	}
@@ -388,6 +407,7 @@ func (c *Coordinator) Stop() {
 	clear(c.localPeers)
 	clear(c.accountPeers)
 	clear(c.dirtyPeers)
+	clear(c.pendingDeletes)
 	clear(c.inFlight)
 	clear(c.overflowStreaks)
 	c.mu.Unlock()
@@ -450,6 +470,12 @@ func (c *Coordinator) UnregisterLocalPeer(peerID PeerID) {
 		delete(dirty, peerID)
 		if len(dirty) == 0 {
 			delete(c.dirtyPeers, accountID)
+		}
+	}
+	if pendingDel, ok := c.pendingDeletes[accountID]; ok {
+		delete(pendingDel, peerID)
+		if len(pendingDel) == 0 {
+			delete(c.pendingDeletes, accountID)
 		}
 	}
 	delete(c.overflowStreaks, peerID)
@@ -691,7 +717,8 @@ func (c *Coordinator) TriggerReconcile(reason ReconcileReason) {
 }
 
 // ReconcileOnce reloads authoritative state from PostgreSQL for every locally owned
-// connected peer, grouped by account with bounded concurrency.
+// connected peer, grouped by account with bounded concurrency and coordinated with
+// in-flight hint rebuilds so an account is never rebuilt concurrently.
 func (c *Coordinator) ReconcileOnce(ctx context.Context, reason ReconcileReason) {
 	if ctx.Err() != nil {
 		return
@@ -711,19 +738,33 @@ reconcileAccounts:
 		if ctx.Err() != nil {
 			break
 		}
+
+		activePeers, acquired := c.tryAcquireAccountForReconcile(accountID, peerIDs)
+		if !acquired {
+			continue
+		}
+
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
+			if c.finishAccountInFlight(accountID) {
+				c.signalWorker()
+			}
 			break reconcileAccounts
 		}
 
-		c.reconcilePeers.Add(int64(len(peerIDs)))
-		c.metrics.reconcilePeers.Add(ctx, int64(len(peerIDs)))
+		c.reconcilePeers.Add(int64(len(activePeers)))
+		c.metrics.reconcilePeers.Add(ctx, int64(len(activePeers)))
 
 		wg.Add(1)
 		go func(acc AccountID, peers []PeerID) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			defer func() {
+				if c.finishAccountInFlight(acc) {
+					c.signalWorker()
+				}
+			}()
 
 			c.invalidateAccountCaches(ctx, acc)
 			reconcileCtx, cancel := context.WithTimeout(ctx, c.cfg.ReconcileAccountTimeout)
@@ -734,9 +775,56 @@ reconcileAccounts:
 				c.metrics.reconcileErrors.Add(ctx, 1)
 				log.WithContext(ctx).Warnf("HA reconcile (%s) for account %s failed: %v", reason, acc, redact.Error(err))
 			}
-		}(accountID, peerIDs)
+		}(accountID, activePeers)
 	}
 	wg.Wait()
+}
+
+func (c *Coordinator) tryAcquireAccountForReconcile(accountID AccountID, peerIDs []PeerID) ([]PeerID, bool) {
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return nil, false
+	}
+	peers := c.accountPeers[accountID]
+	if len(peers) == 0 {
+		c.mu.Unlock()
+		return nil, false
+	}
+
+	active := make([]PeerID, 0, len(peerIDs))
+	for _, pid := range peerIDs {
+		if _, connected := peers[pid]; connected {
+			active = append(active, pid)
+		}
+	}
+	if len(active) == 0 {
+		c.mu.Unlock()
+		return nil, false
+	}
+
+	if _, running := c.inFlight[accountID]; running {
+		// Another worker is already rebuilding this account; mark local peers dirty
+		// so the active worker performs a coalesced follow-up rebuild after finishing.
+		for _, pid := range active {
+			c.markPeerDirtyLocked(accountID, pid)
+		}
+		c.mu.Unlock()
+		c.signalWorker()
+		return nil, false
+	}
+
+	c.inFlight[accountID] = struct{}{}
+	if dirty, ok := c.dirtyPeers[accountID]; ok {
+		for _, pid := range active {
+			delete(dirty, pid)
+		}
+		if len(dirty) == 0 {
+			delete(c.dirtyPeers, accountID)
+		}
+	}
+	c.mu.Unlock()
+	return active, true
 }
 
 func (c *Coordinator) snapshotLocalAccounts() map[AccountID][]PeerID {
@@ -757,15 +845,18 @@ func (c *Coordinator) snapshotLocalAccounts() map[AccountID][]PeerID {
 }
 
 func (c *Coordinator) ensureSubscription() error {
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
+
 	c.mu.Lock()
-	if c.stopped {
-		c.mu.Unlock()
+	stopped := c.stopped
+	c.mu.Unlock()
+	if stopped {
 		return nil
 	}
+
 	oldSub := c.sub
 	c.sub = nil
-	c.mu.Unlock()
-
 	if oldSub != nil {
 		if err := oldSub.Unsubscribe(); err != nil {
 			log.Debugf("unsubscribe previous HA hint subscription: %v", redact.Error(err))
@@ -778,13 +869,13 @@ func (c *Coordinator) ensureSubscription() error {
 	}
 
 	c.mu.Lock()
-	if c.stopped {
-		c.mu.Unlock()
+	stopped = c.stopped
+	c.mu.Unlock()
+	if stopped {
 		_ = sub.Unsubscribe()
 		return nil
 	}
 	c.sub = sub
-	c.mu.Unlock()
 	return nil
 }
 
@@ -820,15 +911,9 @@ func (c *Coordinator) handleHintPayload(data []byte) {
 	case HintKindPeersUpdated:
 		c.MarkPeersDirty(hint.AccountID, hint.PeerIDs)
 	case HintKindPeersDeleted:
-		localDeleted := c.filterLocalPeers(hint.AccountID, hint.PeerIDs)
-		if len(localDeleted) > 0 {
-			if err := c.rebuilder.OnPeersDeleted(ctx, string(hint.AccountID), localDeleted, nil); err != nil {
-				log.WithContext(ctx).Warnf("apply remote peer deletion hint for account %s: %v", hint.AccountID, redact.Error(err))
-			}
-			for _, pid := range localDeleted {
-				c.UnregisterLocalPeer(PeerID(pid))
-			}
-		}
+		// Dispatch asynchronously onto the bounded worker pool so DB reads in
+		// OnPeersDeleted never block the NATS subscription callback goroutine.
+		c.enqueuePeersDeleted(hint.AccountID, hint.PeerIDs)
 	case HintKindPeersDisconnected:
 		localDisconnected := c.filterLocalPeers(hint.AccountID, hint.PeerIDs)
 		if len(localDisconnected) > 0 {
@@ -837,6 +922,37 @@ func (c *Coordinator) handleHintPayload(data []byte) {
 				c.UnregisterLocalPeer(PeerID(pid))
 			}
 		}
+	}
+}
+
+func (c *Coordinator) enqueuePeersDeleted(accountID AccountID, peerIDs []PeerID) {
+	if len(peerIDs) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return
+	}
+	peers := c.accountPeers[accountID]
+	if len(peers) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	enqueued := false
+	for _, pid := range peerIDs {
+		if _, connected := peers[pid]; !connected {
+			continue
+		}
+		if c.pendingDeletes[accountID] == nil {
+			c.pendingDeletes[accountID] = make(map[PeerID]struct{})
+		}
+		c.pendingDeletes[accountID][pid] = struct{}{}
+		enqueued = true
+	}
+	c.mu.Unlock()
+	if enqueued {
+		c.signalWorker()
 	}
 }
 
@@ -877,23 +993,44 @@ func (c *Coordinator) invalidateAccountCaches(ctx context.Context, accountID Acc
 	}
 }
 
+type workerTaskKind int
+
+const (
+	workerTaskRebuild workerTaskKind = iota
+	workerTaskDelete
+)
+
+type workerTask struct {
+	kind      workerTaskKind
+	accountID AccountID
+	peerIDs   []PeerID
+}
+
 func (c *Coordinator) rebuildWorker(ctx context.Context) {
 	defer c.wg.Done()
 	for {
-		accountID, peerIDs, ok := c.popNextDirtyAccount()
+		task, ok, hasMore := c.popNextWork()
 		if ok {
-			rebuildCtx, cancel := context.WithTimeout(ctx, c.cfg.ReconcileAccountTimeout)
-			err := c.rebuildAccountPeers(rebuildCtx, accountID, peerIDs)
-			cancel()
-
-			if err != nil {
-				c.rebuildsErrors.Add(1)
-				c.metrics.rebuildsErrors.Add(ctx, 1)
-				log.WithContext(ctx).Warnf("HA coalesced peer rebuild for account %s failed: %v", accountID, redact.Error(err))
+			// Immediately wake another idle worker when additional non-inFlight
+			// accounts are queued so the worker pool runs in parallel across accounts.
+			if hasMore {
+				c.signalWorker()
 			}
 
-			moreWork := c.finishAccountInFlight(accountID)
-			if moreWork {
+			opCtx, cancel := context.WithTimeout(ctx, c.cfg.ReconcileAccountTimeout)
+			switch task.kind {
+			case workerTaskDelete:
+				c.applyPeerDeletes(opCtx, task.accountID, task.peerIDs)
+			case workerTaskRebuild:
+				if err := c.rebuildAccountPeers(opCtx, task.accountID, task.peerIDs); err != nil {
+					c.rebuildsErrors.Add(1)
+					c.metrics.rebuildsErrors.Add(ctx, 1)
+					log.WithContext(ctx).Warnf("HA coalesced peer rebuild for account %s failed: %v", task.accountID, redact.Error(err))
+				}
+			}
+			cancel()
+
+			if c.finishAccountInFlight(task.accountID) {
 				c.signalWorker()
 			}
 			continue
@@ -907,17 +1044,47 @@ func (c *Coordinator) rebuildWorker(ctx context.Context) {
 	}
 }
 
-func (c *Coordinator) popNextDirtyAccount() (AccountID, []PeerID, bool) {
+func (c *Coordinator) applyPeerDeletes(ctx context.Context, accountID AccountID, peerIDs []PeerID) {
+	if len(peerIDs) == 0 {
+		return
+	}
+	rawIDs := make([]string, len(peerIDs))
+	for i, pid := range peerIDs {
+		rawIDs[i] = string(pid)
+	}
+	if err := c.rebuilder.OnPeersDeleted(ctx, string(accountID), rawIDs, nil); err != nil {
+		log.WithContext(ctx).Warnf("apply remote peer deletion hint for account %s failed, disconnecting local channels: %v",
+			accountID, redact.Error(err))
+		// Fall back to disconnecting the channels directly so deleted peers never remain connected.
+		c.rebuilder.DisconnectPeers(ctx, string(accountID), rawIDs)
+	}
+	for _, pid := range peerIDs {
+		c.UnregisterLocalPeer(pid)
+	}
+}
+
+func (c *Coordinator) popNextWork() (workerTask, bool, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.stopped || len(c.dirtyPeers) == 0 {
-		return "", nil, false
+	if c.stopped {
+		return workerTask{}, false, false
 	}
-	for acc, peers := range c.dirtyPeers {
+
+	if acc, list, ok := c.popAccountPeersLocked(c.pendingDeletes); ok {
+		return workerTask{kind: workerTaskDelete, accountID: acc, peerIDs: list}, true, c.hasReadyWorkLocked()
+	}
+	if acc, list, ok := c.popAccountPeersLocked(c.dirtyPeers); ok {
+		return workerTask{kind: workerTaskRebuild, accountID: acc, peerIDs: list}, true, c.hasReadyWorkLocked()
+	}
+	return workerTask{}, false, false
+}
+
+func (c *Coordinator) popAccountPeersLocked(queue map[AccountID]map[PeerID]struct{}) (AccountID, []PeerID, bool) {
+	for acc, peers := range queue {
 		if _, running := c.inFlight[acc]; running {
 			continue
 		}
-		delete(c.dirtyPeers, acc)
+		delete(queue, acc)
 		if len(peers) == 0 {
 			continue
 		}
@@ -936,11 +1103,25 @@ func (c *Coordinator) popNextDirtyAccount() (AccountID, []PeerID, bool) {
 	return "", nil, false
 }
 
+func (c *Coordinator) hasReadyWorkLocked() bool {
+	for acc := range c.pendingDeletes {
+		if _, running := c.inFlight[acc]; !running {
+			return true
+		}
+	}
+	for acc := range c.dirtyPeers {
+		if _, running := c.inFlight[acc]; !running {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Coordinator) finishAccountInFlight(accountID AccountID) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.inFlight, accountID)
-	return len(c.dirtyPeers) > 0
+	return c.hasReadyWorkLocked()
 }
 
 func (c *Coordinator) rebuildAccountPeers(ctx context.Context, accountID AccountID, peerIDs []PeerID) error {
