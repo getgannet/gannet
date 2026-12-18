@@ -26,6 +26,7 @@ import (
 	"github.com/netbirdio/netbird/formatter/hook"
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
 	edrmanager "github.com/netbirdio/netbird/management/internals/modules/edr/manager"
+	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
 	notificationsmanager "github.com/netbirdio/netbird/management/internals/modules/notifications/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
 	accesslogsmanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs/manager"
@@ -106,6 +107,21 @@ func (s *BaseServer) DBConn() *db.Conn {
 	})
 }
 
+// FieldEncrypt returns the shared field encryptor built from DataStoreEncryptionKey,
+// or nil when no encryption key is configured.
+func (s *BaseServer) FieldEncrypt() *crypt.FieldEncrypt {
+	return Create(s, func() *crypt.FieldEncrypt {
+		if s.Config.DataStoreEncryptionKey == "" {
+			return nil
+		}
+		fieldEncrypt, err := crypt.NewFieldEncrypt(s.Config.DataStoreEncryptionKey)
+		if err != nil {
+			log.Fatalf("failed to create field encryptor: %v", err)
+		}
+		return fieldEncrypt
+	})
+}
+
 func (s *BaseServer) Store() store.Store {
 	return Create(s, func() store.Store {
 		store, err := store.NewSqlStore(context.Background(), s.DBConn(), s.Metrics(), false)
@@ -113,24 +129,11 @@ func (s *BaseServer) Store() store.Store {
 			log.Fatalf("failed to create store: %v", err)
 		}
 
-		if fieldEncrypt := s.fieldEncrypt(); fieldEncrypt != nil {
+		if fieldEncrypt := s.FieldEncrypt(); fieldEncrypt != nil {
 			store.SetFieldEncrypt(fieldEncrypt)
 		}
 
 		return store
-	})
-}
-
-func (s *BaseServer) fieldEncrypt() *crypt.FieldEncrypt {
-	if s.Config.DataStoreEncryptionKey == "" {
-		return nil
-	}
-	return Create(s, func() *crypt.FieldEncrypt {
-		fieldEncrypt, err := crypt.NewFieldEncrypt(s.Config.DataStoreEncryptionKey)
-		if err != nil {
-			log.Fatalf("failed to create field encryptor: %v", err)
-		}
-		return fieldEncrypt
 	})
 }
 
@@ -199,7 +202,7 @@ func (s *BaseServer) EventStore() activity.Store {
 			log.Fatalf("failed to initialize event store: %v", err)
 		}
 
-		return eventStore
+		return eventstreaming.NewHookedStore(eventStore, s.EventStreamingDispatcher())
 	})
 }
 
@@ -221,7 +224,7 @@ func (s *BaseServer) APIHandler() http.Handler {
 			s.GroupsManager(), s.GeoLocationManager(), s.PermissionsManager(), s.SettingsManager(), s.ZonesManager(),
 			s.RecordsManager(), s.NetworkMapController(), s.IdpManager(), s.ServiceManager(), s.ReverseProxyDomainManager(),
 			s.AccessLogsManager(), s.ReverseProxyGRPCServer(), s.Config.ReverseProxy.TrustedHTTPProxies,
-			s.AgentNetworkManager(), nil, s.ExitNodesManager(),
+			s.AgentNetworkManager(), nil, s.ExitNodesManager(), s.EventStreamingManager(),
 		)
 		if err != nil {
 			log.Fatalf("failed to create API handler: %v", err)
