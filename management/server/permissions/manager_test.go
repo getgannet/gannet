@@ -182,6 +182,41 @@ func TestTrafficEventsModulePermissions(t *testing.T) {
 	assert.False(t, tePerms[operations.Update])
 }
 
+func TestIdpModulePermissions(t *testing.T) {
+	manager := NewManager(nil)
+	ctx := context.Background()
+
+	cases := []struct {
+		role   types.UserRole
+		read   bool
+		create bool
+		update bool
+		delete bool
+	}{
+		{types.UserRoleOwner, true, true, true, true},
+		{types.UserRoleAdmin, true, true, true, true},
+		{types.UserRoleAuditor, true, false, false, false},
+		{types.UserRoleUser, false, false, false, false},
+		{types.UserRoleNetworkAdmin, false, false, false, false},
+		{types.UserRoleBillingAdmin, false, false, false, false},
+		{types.UserRoleAgentNetworkAdmin, false, false, false, false},
+		{types.UserRoleUsageViewer, false, false, false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(string(tc.role), func(t *testing.T) {
+			perms, err := manager.GetPermissionsByRole(ctx, tc.role)
+			require.NoError(t, err)
+			idpPerms, ok := perms[modules.Idp]
+			require.True(t, ok, "idp module must be present in permissions map")
+			assert.Equal(t, tc.read, idpPerms[operations.Read], "read")
+			assert.Equal(t, tc.create, idpPerms[operations.Create], "create")
+			assert.Equal(t, tc.update, idpPerms[operations.Update], "update")
+			assert.Equal(t, tc.delete, idpPerms[operations.Delete], "delete")
+		})
+	}
+}
+
 func TestEventStreamingPermissionsByRole(t *testing.T) {
 	manager := NewManager(nil)
 	ctx := context.Background()

@@ -851,8 +851,8 @@ func validateNewGroup(ctx context.Context, transaction store.Store, accountID st
 }
 
 func validateDeleteGroup(ctx context.Context, transaction store.Store, group *types.Group, userID string, flowGroups []string) error {
-	// disable a deleting integration group if the initiator is not an admin service user
-	if group.Issued == types.GroupIssuedIntegration {
+	// disable a deleting integration group if the initiator is not an admin service user or system initiator
+	if group.Issued == types.GroupIssuedIntegration && userID != activity.SystemInitiator {
 		executingUser, err := transaction.GetUserByUserID(ctx, store.LockingStrengthNone, userID)
 		if err != nil {
 			return status.Errorf(status.Internal, "failed to get user")
