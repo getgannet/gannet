@@ -101,6 +101,24 @@ func TestParseMemberRemoveFilter(t *testing.T) {
 	assert.True(t, matched)
 	assert.Equal(t, "user-42", id)
 
+	id, matched, err = ParseMemberRemoveFilter(`members[value eq "user-42" and type eq "User"]`)
+	require.NoError(t, err)
+	assert.True(t, matched)
+	assert.Equal(t, "user-42", id)
+
+	id, matched, err = ParseMemberRemoveFilter(`members[type eq "User" and value eq "user-99"]`)
+	require.NoError(t, err)
+	assert.True(t, matched)
+	assert.Equal(t, "user-99", id)
+
+	_, matched, err = ParseMemberRemoveFilter(`members[value eq "u1" or value eq "u2"]`)
+	assert.True(t, matched)
+	assert.Error(t, err)
+
+	_, matched, err = ParseMemberRemoveFilter(`members[value eq "u1" and value eq "u2"]`)
+	assert.True(t, matched)
+	assert.Error(t, err)
+
 	_, matched, err = ParseMemberRemoveFilter(`members`)
 	require.NoError(t, err)
 	assert.False(t, matched)
@@ -108,4 +126,16 @@ func TestParseMemberRemoveFilter(t *testing.T) {
 	_, matched, err = ParseMemberRemoveFilter(`members[display eq "Bob"]`)
 	assert.True(t, matched)
 	assert.Error(t, err)
+}
+
+func TestParseFilter_UnicodeWhitespaceAndValues(t *testing.T) {
+	u := &UserMapping{
+		ID:          "u-unicode",
+		UserName:    "bjorn@example.com",
+		DisplayName: "Björn Lindström",
+	}
+	// Includes U+00A0 non-breaking space between tokens and multi-byte runes in value.
+	node, err := ParseFilter("displayName\u00a0eq\u00a0\"Björn Lindström\"")
+	require.NoError(t, err)
+	assert.True(t, MatchUser(node, u))
 }

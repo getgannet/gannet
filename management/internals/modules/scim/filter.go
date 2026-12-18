@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // FilterNode is a parsed RFC 7644 Section 3.4.2.2 filter expression AST node.
@@ -126,8 +127,9 @@ func ParseFilter(expr string) (FilterNode, error) {
 	return node, nil
 }
 
-// ParseMemberRemoveFilter parses a PatchOp path like `members[value eq "user-123"]`
-// and returns the matched member value and true if it is a valid member value filter.
+// ParseMemberRemoveFilter parses a PatchOp path such as `members[value eq "user-123"]`
+// or compound filters like `members[value eq "user-123" and type eq "User"]`, returning
+// the matched member value and true if the path is a member value filter.
 func ParseMemberRemoveFilter(path string) (string, bool, error) {
 	trimmed := strings.TrimSpace(path)
 	lower := strings.ToLower(trimmed)
@@ -139,11 +141,42 @@ func ParseMemberRemoveFilter(path string) (string, bool, error) {
 	if err != nil {
 		return "", true, err
 	}
-	cmp, ok := node.(*compareNode)
-	if !ok || cmp.attr != "value" || cmp.op != "eq" || cmp.value == "" {
+	memberID, ok := extractMemberValueFromFilter(node)
+	if !ok || memberID == "" {
 		return "", true, NewProtocolError(400, ErrorTypeInvalidPath, fmt.Sprintf("unsupported member filter path %q", path))
 	}
-	return cmp.value, true, nil
+	return memberID, true, nil
+}
+
+func extractMemberValueFromFilter(node FilterNode) (string, bool) {
+	switch n := node.(type) {
+	case *compareNode:
+		if n.attr == "value" && n.op == "eq" && n.value != "" {
+			return n.value, true
+		}
+		return "", false
+	case *logicalNode:
+		if n.op != "and" {
+			return "", false
+		}
+		leftVal, leftOK := extractMemberValueFromFilter(n.left)
+		rightVal, rightOK := extractMemberValueFromFilter(n.right)
+		switch {
+		case leftOK && rightOK:
+			if leftVal != rightVal {
+				return "", false
+			}
+			return leftVal, true
+		case leftOK:
+			return leftVal, true
+		case rightOK:
+			return rightVal, true
+		default:
+			return "", false
+		}
+	default:
+		return "", false
+	}
 }
 
 func tokenizeFilter(input string) ([]filterToken, error) {
@@ -152,9 +185,9 @@ func tokenizeFilter(input string) ([]filterToken, error) {
 	n := len(input)
 
 	for i < n {
-		r := rune(input[i])
+		r, size := utf8.DecodeRuneInString(input[i:])
 		if unicode.IsSpace(r) {
-			i++
+			i += size
 			continue
 		}
 
@@ -247,10 +280,11 @@ func scanFilterWord(input string, start int) (string, int, error) {
 			i++
 			continue
 		}
-		if unicode.IsSpace(rune(ch)) || ch == '(' || ch == ')' || ch == '"' {
+		r, size := utf8.DecodeRuneInString(input[i:])
+		if unicode.IsSpace(r) || ch == '(' || ch == ')' || ch == '"' {
 			break
 		}
-		i++
+		i += size
 	}
 	if bracketDepth != 0 || inQuote {
 		return "", 0, fmt.Errorf("unclosed bracket expression in filter")

@@ -18,6 +18,7 @@ import (
 	"github.com/netbirdio/netbird/management/server/permissions"
 	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/management/server/types"
+	"github.com/netbirdio/netbird/shared/management/integration_reference"
 	"github.com/netbirdio/netbird/shared/management/status"
 )
 
@@ -279,9 +280,12 @@ func TestManager_PrefixFilteringAndOffboarding(t *testing.T) {
 	require.NoError(t, err)
 
 	expectedDexID := dex.EncodeDexUserID("entra-obj-alice", "entra-conn-1")
-	assert.Equal(t, expectedDexID, scimAlice.ID, "connector_id should derive Dex-encoded user ID")
+	assert.NotContains(t, scimAlice.ID, "/", "SCIM resource ID must be URL-safe and decoupled from Dex ID")
+	aliceMapping, err := env.repo.GetUserMapping(ctx, scimTestAccountID, integration.ID, scimAlice.ID)
+	require.NoError(t, err)
+	assert.Equal(t, expectedDexID, aliceMapping.UserID, "connector_id should derive Dex-encoded Gannet user ID")
 
-	_, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, scimAlice.ID)
+	_, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, expectedDexID)
 	assertStatusType(t, err, status.NotFound)
 
 	// Create a non-matching Gannet group ("vpn-access"):
@@ -292,11 +296,12 @@ func TestManager_PrefixFilteringAndOffboarding(t *testing.T) {
 	}, scimTestBaseURL)
 	require.NoError(t, err)
 
-	_, err = env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, vpnGroup.ID)
-	assertStatusType(t, err, status.NotFound)
+	vpnMapping, err := env.repo.GetGroupMapping(ctx, scimTestAccountID, integration.ID, vpnGroup.ID)
+	require.NoError(t, err)
+	assert.Empty(t, vpnMapping.GroupID)
 
 	// Alice should now be provisioned in Gannet!
-	gannetAlice, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, scimAlice.ID)
+	gannetAlice, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, expectedDexID)
 	require.NoError(t, err)
 	assert.False(t, gannetAlice.Blocked)
 	assert.Equal(t, "alice@example.com", gannetAlice.Email)
@@ -313,14 +318,18 @@ func TestManager_PrefixFilteringAndOffboarding(t *testing.T) {
 	}, scimTestBaseURL)
 	require.NoError(t, err)
 
-	gannetEng, err := env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, engGroup.ID)
+	engMapping, err := env.repo.GetGroupMapping(ctx, scimTestAccountID, integration.ID, engGroup.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, engMapping.GroupID)
+
+	gannetEng, err := env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, engMapping.GroupID)
 	require.NoError(t, err)
 	assert.Equal(t, "nb-engineering", gannetEng.Name)
 	assert.Equal(t, types.GroupIssuedIntegration, gannetEng.Issued)
 
-	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, scimAlice.ID)
+	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, expectedDexID)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{scimManualGroupID, engGroup.ID}, gannetAlice.AutoGroups)
+	assert.ElementsMatch(t, []string{scimManualGroupID, engMapping.GroupID}, gannetAlice.AutoGroups)
 
 	// Remove Alice from "vpn-access" via Entra-style member remove filter:
 	// Alice no longer belongs to any group matching user_group_prefixes -> blocked, SCIM groups stripped, manual group kept!
@@ -332,7 +341,7 @@ func TestManager_PrefixFilteringAndOffboarding(t *testing.T) {
 	}, scimTestBaseURL)
 	require.NoError(t, err)
 
-	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, scimAlice.ID)
+	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, expectedDexID)
 	require.NoError(t, err)
 	assert.True(t, gannetAlice.Blocked, "user removed from all qualifying user groups must be blocked")
 	assert.Equal(t, []string{scimManualGroupID}, gannetAlice.AutoGroups)
@@ -346,12 +355,12 @@ func TestManager_PrefixFilteringAndOffboarding(t *testing.T) {
 	}, scimTestBaseURL)
 	require.NoError(t, err)
 
-	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, scimAlice.ID)
+	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, expectedDexID)
 	require.NoError(t, err)
 	assert.False(t, gannetAlice.Blocked)
-	assert.ElementsMatch(t, []string{scimManualGroupID, engGroup.ID}, gannetAlice.AutoGroups)
+	assert.ElementsMatch(t, []string{scimManualGroupID, engMapping.GroupID}, gannetAlice.AutoGroups)
 
-	// Offboard Alice via Entra string boolean active="False".
+	// Offboard Alice via Entra string boolean active="False" -> blocked and SCIM AutoGroups stripped!
 	_, err = env.mgr.PatchSCIMUser(ctx, integration, scimAlice.ID, &scim.PatchRequest{
 		Schemas: []string{scim.SchemaPatchOp},
 		Operations: []scim.PatchOperation{
@@ -360,11 +369,12 @@ func TestManager_PrefixFilteringAndOffboarding(t *testing.T) {
 	}, scimTestBaseURL)
 	require.NoError(t, err)
 
-	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, scimAlice.ID)
+	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, expectedDexID)
 	require.NoError(t, err)
 	assert.True(t, gannetAlice.Blocked)
+	assert.Equal(t, []string{scimManualGroupID}, gannetAlice.AutoGroups, "deactivated user should have SCIM AutoGroups stripped")
 
-	// Re-activate via Okta path-less PatchOp.
+	// Re-activate via Okta path-less PatchOp -> unblocked and SCIM AutoGroups restored!
 	_, err = env.mgr.PatchSCIMUser(ctx, integration, scimAlice.ID, &scim.PatchRequest{
 		Schemas: []string{scim.SchemaPatchOp},
 		Operations: []scim.PatchOperation{
@@ -373,17 +383,20 @@ func TestManager_PrefixFilteringAndOffboarding(t *testing.T) {
 	}, scimTestBaseURL)
 	require.NoError(t, err)
 
-	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, scimAlice.ID)
+	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, expectedDexID)
 	require.NoError(t, err)
 	assert.False(t, gannetAlice.Blocked)
 	assert.Equal(t, "Alice Updated", gannetAlice.Name)
+	assert.ElementsMatch(t, []string{scimManualGroupID, engMapping.GroupID}, gannetAlice.AutoGroups)
 
-	// Delete Alice via SCIM -> blocked in Gannet, SCIM groups removed, SCIM mapping gone.
+	// Delete Alice via SCIM -> blocked in Gannet, SCIM groups removed, Issued released to api, SCIM mapping gone.
 	require.NoError(t, env.mgr.DeleteSCIMUser(ctx, integration, scimAlice.ID))
-	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, scimAlice.ID)
+	gannetAlice, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, expectedDexID)
 	require.NoError(t, err)
 	assert.True(t, gannetAlice.Blocked)
 	assert.Equal(t, []string{scimManualGroupID}, gannetAlice.AutoGroups)
+	assert.Equal(t, types.UserIssuedAPI, gannetAlice.Issued, "offboarded user should release integration ownership")
+	assert.Equal(t, integration_reference.IntegrationReference{}, gannetAlice.IntegrationReference)
 
 	_, err = env.mgr.GetSCIMUser(ctx, integration, scimAlice.ID, scimTestBaseURL)
 	require.Error(t, err)
@@ -414,8 +427,8 @@ func TestManager_NeverModifiesOrDeletesOwner(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, protoErr.Status)
 
 	// Even if a stale mapping pointed to the owner ID, PATCH/PUT/DELETE must refuse to touch the owner.
-	require.NoError(t, env.repo.SaveUserMapping(ctx, &scim.UserMapping{
-		ID:            scimOwnerUserID,
+	require.NoError(t, env.repo.CreateUserMapping(ctx, &scim.UserMapping{
+		ID:            "scim-owner-map",
 		IntegrationID: integration.ID,
 		AccountID:     scimTestAccountID,
 		UserID:        scimOwnerUserID,
@@ -425,14 +438,14 @@ func TestManager_NeverModifiesOrDeletesOwner(t *testing.T) {
 		Provisioned:   true,
 	}))
 
-	_, err = env.mgr.PatchSCIMUser(ctx, integration, scimOwnerUserID, &scim.PatchRequest{
+	_, err = env.mgr.PatchSCIMUser(ctx, integration, "scim-owner-map", &scim.PatchRequest{
 		Schemas:    []string{scim.SchemaPatchOp},
 		Operations: []scim.PatchOperation{{Op: "replace", Path: "active", Value: json.RawMessage(`false`)}},
 	}, scimTestBaseURL)
 	require.ErrorAs(t, err, &protoErr)
 	assert.Equal(t, http.StatusForbidden, protoErr.Status)
 
-	err = env.mgr.DeleteSCIMUser(ctx, integration, scimOwnerUserID)
+	err = env.mgr.DeleteSCIMUser(ctx, integration, "scim-owner-map")
 	require.ErrorAs(t, err, &protoErr)
 	assert.Equal(t, http.StatusForbidden, protoErr.Status)
 
@@ -457,18 +470,22 @@ func TestManager_ConcurrentGroupPatchesRaceSafe(t *testing.T) {
 	require.NoError(t, err)
 
 	const numGroups = 6
-	groupIDs := make([]string, 0, numGroups)
+	scimGroupIDs := make([]string, 0, numGroups)
+	gannetGroupIDs := make([]string, 0, numGroups)
 	for i := 0; i < numGroups; i++ {
 		g, createErr := env.mgr.CreateSCIMGroup(ctx, integration, &scim.Group{
 			DisplayName: fmt.Sprintf("team-%d", i),
 		}, scimTestBaseURL)
 		require.NoError(t, createErr)
-		groupIDs = append(groupIDs, g.ID)
+		scimGroupIDs = append(scimGroupIDs, g.ID)
+		gm, gmErr := env.repo.GetGroupMapping(ctx, scimTestAccountID, integration.ID, g.ID)
+		require.NoError(t, gmErr)
+		gannetGroupIDs = append(gannetGroupIDs, gm.GroupID)
 	}
 
 	var wg sync.WaitGroup
 	errs := make(chan error, numGroups)
-	for _, gid := range groupIDs {
+	for _, gid := range scimGroupIDs {
 		wg.Add(1)
 		go func(groupID string) {
 			defer wg.Done()
@@ -489,9 +506,11 @@ func TestManager_ConcurrentGroupPatchesRaceSafe(t *testing.T) {
 		require.NoError(t, patchErr)
 	}
 
-	storedUser, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, u.ID)
+	uMap, err := env.repo.GetUserMapping(ctx, scimTestAccountID, integration.ID, u.ID)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, groupIDs, storedUser.AutoGroups, "concurrent group patches must not lose any AutoGroup membership")
+	storedUser, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, uMap.UserID)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, gannetGroupIDs, storedUser.AutoGroups, "concurrent group patches must not lose any AutoGroup membership")
 }
 
 func TestManager_GroupRenameAcrossPrefixBoundary(t *testing.T) {
@@ -508,6 +527,8 @@ func TestManager_GroupRenameAcrossPrefixBoundary(t *testing.T) {
 		UserName: "rename-member@example.com",
 	}, scimTestBaseURL)
 	require.NoError(t, err)
+	uMap, err := env.repo.GetUserMapping(ctx, scimTestAccountID, integration.ID, u.ID)
+	require.NoError(t, err)
 
 	// Start with a non-matching group name -> no Gannet group created.
 	g, err := env.mgr.CreateSCIMGroup(ctx, integration, &scim.Group{
@@ -516,8 +537,9 @@ func TestManager_GroupRenameAcrossPrefixBoundary(t *testing.T) {
 	}, scimTestBaseURL)
 	require.NoError(t, err)
 
-	_, err = env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, g.ID)
-	assertStatusType(t, err, status.NotFound)
+	gMap, err := env.repo.GetGroupMapping(ctx, scimTestAccountID, integration.ID, g.ID)
+	require.NoError(t, err)
+	assert.Empty(t, gMap.GroupID)
 
 	// Rename into "sync-ops" -> Gannet group created and added to user's AutoGroups.
 	_, err = env.mgr.ReplaceSCIMGroup(ctx, integration, g.ID, &scim.Group{
@@ -526,13 +548,38 @@ func TestManager_GroupRenameAcrossPrefixBoundary(t *testing.T) {
 	}, scimTestBaseURL)
 	require.NoError(t, err)
 
-	gannetGrp, err := env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, g.ID)
+	gMap, err = env.repo.GetGroupMapping(ctx, scimTestAccountID, integration.ID, g.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, gMap.GroupID)
+	firstGannetGroupID := gMap.GroupID
+
+	gannetGrp, err := env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, firstGannetGroupID)
 	require.NoError(t, err)
 	assert.Equal(t, "sync-ops", gannetGrp.Name)
 
-	storedUser, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, u.ID)
+	storedUser, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, uMap.UserID)
 	require.NoError(t, err)
-	assert.Equal(t, []string{g.ID}, storedUser.AutoGroups)
+	assert.Equal(t, []string{firstGannetGroupID}, storedUser.AutoGroups)
+
+	// Out-of-band deletion of Gannet group followed by PATCH recovers with a fresh Gannet group.
+	require.NoError(t, env.store.DeleteGroup(ctx, scimTestAccountID, firstGannetGroupID))
+	_, err = env.mgr.PatchSCIMGroup(ctx, integration, g.ID, &scim.PatchRequest{
+		Schemas: []string{scim.SchemaPatchOp},
+		Operations: []scim.PatchOperation{
+			{Op: "replace", Path: "displayName", Value: json.RawMessage(`"sync-ops-v2"`)},
+		},
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+
+	gMap, err = env.repo.GetGroupMapping(ctx, scimTestAccountID, integration.ID, g.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, gMap.GroupID)
+	assert.NotEqual(t, firstGannetGroupID, gMap.GroupID)
+	recoveredGannetID := gMap.GroupID
+
+	storedUser, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, uMap.UserID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{recoveredGannetID}, storedUser.AutoGroups)
 
 	// Rename back out to "private-ops" -> Gannet group removed from user AutoGroups and deleted.
 	_, err = env.mgr.PatchSCIMGroup(ctx, integration, g.ID, &scim.PatchRequest{
@@ -543,10 +590,221 @@ func TestManager_GroupRenameAcrossPrefixBoundary(t *testing.T) {
 	}, scimTestBaseURL)
 	require.NoError(t, err)
 
-	storedUser, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, u.ID)
+	storedUser, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, uMap.UserID)
 	require.NoError(t, err)
 	assert.Empty(t, storedUser.AutoGroups)
 
-	_, err = env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, g.ID)
+	_, err = env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, recoveredGannetID)
 	assertStatusType(t, err, status.NotFound)
+}
+
+func TestManager_StaleIntegrationRejectedUnderLock(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	integration, _, err := env.mgr.CreateIntegration(ctx, scimTestAccountID, scimOwnerUserID, scim.CreateIntegrationInput{
+		Provider: scim.ProviderEntra,
+	})
+	require.NoError(t, err)
+	staleSnapshot := integration.Copy()
+
+	// Disable integration: mutating SCIM calls using stale snapshot must fail with 401.
+	disabled := false
+	_, err = env.mgr.UpdateIntegration(ctx, scimTestAccountID, scimOwnerUserID, integration.ID, "", scim.UpdateIntegrationInput{Enabled: &disabled})
+	require.NoError(t, err)
+
+	var protoErr *scim.ProtocolError
+	_, err = env.mgr.CreateSCIMUser(ctx, staleSnapshot, &scim.User{UserName: "stale1@example.com"}, scimTestBaseURL)
+	require.ErrorAs(t, err, &protoErr)
+	assert.Equal(t, http.StatusUnauthorized, protoErr.Status)
+
+	// Re-enable then rotate token: stale snapshot carrying old token hash must still fail with 401.
+	enabled := true
+	_, err = env.mgr.UpdateIntegration(ctx, scimTestAccountID, scimOwnerUserID, integration.ID, "", scim.UpdateIntegrationInput{Enabled: &enabled})
+	require.NoError(t, err)
+	_, err = env.mgr.RegenerateToken(ctx, scimTestAccountID, scimOwnerUserID, integration.ID, "")
+	require.NoError(t, err)
+
+	_, err = env.mgr.CreateSCIMGroup(ctx, staleSnapshot, &scim.Group{DisplayName: "StaleGroup"}, scimTestBaseURL)
+	require.ErrorAs(t, err, &protoErr)
+	assert.Equal(t, http.StatusUnauthorized, protoErr.Status)
+
+	// Delete integration: fresh snapshot fails with 401 as well.
+	current, err := env.mgr.GetIntegration(ctx, scimTestAccountID, scimOwnerUserID, integration.ID, "")
+	require.NoError(t, err)
+	require.NoError(t, env.mgr.DeleteIntegration(ctx, scimTestAccountID, scimOwnerUserID, integration.ID, ""))
+
+	_, err = env.mgr.CreateSCIMUser(ctx, current, &scim.User{UserName: "deleted@example.com"}, scimTestBaseURL)
+	require.ErrorAs(t, err, &protoErr)
+	assert.Equal(t, http.StatusUnauthorized, protoErr.Status)
+}
+
+func TestManager_DeleteIntegrationReleasesOwnership(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	integration, _, err := env.mgr.CreateIntegration(ctx, scimTestAccountID, scimOwnerUserID, scim.CreateIntegrationInput{
+		Provider: scim.ProviderOkta,
+	})
+	require.NoError(t, err)
+
+	u, err := env.mgr.CreateSCIMUser(ctx, integration, &scim.User{UserName: "release@example.com"}, scimTestBaseURL)
+	require.NoError(t, err)
+	uMap, err := env.repo.GetUserMapping(ctx, scimTestAccountID, integration.ID, u.ID)
+	require.NoError(t, err)
+
+	g, err := env.mgr.CreateSCIMGroup(ctx, integration, &scim.Group{
+		DisplayName: "ReleaseGroup",
+		Members:     []scim.GroupMember{{Value: u.ID}},
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+	gMap, err := env.repo.GetGroupMapping(ctx, scimTestAccountID, integration.ID, g.ID)
+	require.NoError(t, err)
+
+	// Confirm both are marked integration-issued before deletion.
+	gannetUser, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, uMap.UserID)
+	require.NoError(t, err)
+	assert.Equal(t, types.UserIssuedIntegration, gannetUser.Issued)
+	gannetGroup, err := env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, gMap.GroupID)
+	require.NoError(t, err)
+	assert.Equal(t, types.GroupIssuedIntegration, gannetGroup.Issued)
+
+	// Delete integration -> ownership released to API so Admins/Owners can manage/delete them.
+	require.NoError(t, env.mgr.DeleteIntegration(ctx, scimTestAccountID, scimOwnerUserID, integration.ID, ""))
+
+	gannetUser, err = env.store.GetUserByUserID(ctx, store.LockingStrengthNone, uMap.UserID)
+	require.NoError(t, err)
+	assert.Equal(t, types.UserIssuedAPI, gannetUser.Issued)
+	assert.Equal(t, integration_reference.IntegrationReference{}, gannetUser.IntegrationReference)
+
+	gannetGroup, err = env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, gMap.GroupID)
+	require.NoError(t, err)
+	assert.Equal(t, types.GroupIssuedAPI, gannetGroup.Issued)
+	assert.Equal(t, integration_reference.IntegrationReference{}, gannetGroup.IntegrationReference)
+}
+
+func TestManager_UpdateIntegrationReconcilesPrefixes(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	integration, _, err := env.mgr.CreateIntegration(ctx, scimTestAccountID, scimOwnerUserID, scim.CreateIntegrationInput{
+		Provider:          scim.ProviderGeneric,
+		GroupPrefixes:     []string{"nb-"},
+		UserGroupPrefixes: []string{"vpn-"},
+	})
+	require.NoError(t, err)
+
+	u, err := env.mgr.CreateSCIMUser(ctx, integration, &scim.User{UserName: "prefix-user@example.com"}, scimTestBaseURL)
+	require.NoError(t, err)
+	uMap, err := env.repo.GetUserMapping(ctx, scimTestAccountID, integration.ID, u.ID)
+	require.NoError(t, err)
+
+	_, err = env.mgr.CreateSCIMGroup(ctx, integration, &scim.Group{
+		DisplayName: "vpn-all",
+		Members:     []scim.GroupMember{{Value: u.ID}},
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+
+	nbGrp, err := env.mgr.CreateSCIMGroup(ctx, integration, &scim.Group{
+		DisplayName: "nb-core",
+		Members:     []scim.GroupMember{{Value: u.ID}},
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+	nbMap, err := env.repo.GetGroupMapping(ctx, scimTestAccountID, integration.ID, nbGrp.ID)
+	require.NoError(t, err)
+	oldNbGannetID := nbMap.GroupID
+	require.NotEmpty(t, oldNbGannetID)
+
+	opsGrp, err := env.mgr.CreateSCIMGroup(ctx, integration, &scim.Group{
+		DisplayName: "ops-team",
+		Members:     []scim.GroupMember{{Value: u.ID}},
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+
+	// Switch group_prefixes from ["nb-"] to ["ops-"] via UpdateIntegration.
+	newGroupPrefixes := []string{"ops-"}
+	_, err = env.mgr.UpdateIntegration(ctx, scimTestAccountID, scimOwnerUserID, integration.ID, "", scim.UpdateIntegrationInput{
+		GroupPrefixes: &newGroupPrefixes,
+	})
+	require.NoError(t, err)
+
+	// nb-core Gannet group should be removed; ops-team Gannet group should now exist and be in user's AutoGroups.
+	_, err = env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, oldNbGannetID)
+	assertStatusType(t, err, status.NotFound)
+
+	opsMap, err := env.repo.GetGroupMapping(ctx, scimTestAccountID, integration.ID, opsGrp.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, opsMap.GroupID)
+
+	gannetUser, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, uMap.UserID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{opsMap.GroupID}, gannetUser.AutoGroups)
+}
+
+func TestManager_ServiceUserProtectionAndDeterministicPatch(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	// Seed a service user whose ID collides with "auth0|svc-ext-id".
+	const svcUserID = "auth0|svc-ext-id"
+	svcUser := types.NewUser(svcUserID, types.UserRoleAdmin, true, false, "CI Bot", []string{}, types.UserIssuedAPI, "", "")
+	svcUser.AccountID = scimTestAccountID
+	require.NoError(t, env.store.SaveUser(ctx, svcUser))
+
+	integration, _, err := env.mgr.CreateIntegration(ctx, scimTestAccountID, scimOwnerUserID, scim.CreateIntegrationInput{
+		Provider: scim.ProviderGeneric,
+		Prefix:   "auth0",
+	})
+	require.NoError(t, err)
+
+	// SCIM create with colliding externalId must NOT link to or overwrite the service user.
+	created, err := env.mgr.CreateSCIMUser(ctx, integration, &scim.User{
+		UserName:   "human@example.com",
+		ExternalID: "svc-ext-id",
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+
+	uMap, err := env.repo.GetUserMapping(ctx, scimTestAccountID, integration.ID, created.ID)
+	require.NoError(t, err)
+	assert.NotEqual(t, svcUserID, uMap.UserID, "SCIM must not overwrite an existing service user")
+
+	storedSvc, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, svcUserID)
+	require.NoError(t, err)
+	assert.True(t, storedSvc.IsServiceUser)
+	assert.Equal(t, "CI Bot", storedSvc.ServiceUserName)
+
+	// Path-less PATCH with both displayName and name.formatted must deterministically prefer displayName.
+	for i := 0; i < 20; i++ {
+		patched, patchErr := env.mgr.PatchSCIMUser(ctx, integration, created.ID, &scim.PatchRequest{
+			Schemas: []string{scim.SchemaPatchOp},
+			Operations: []scim.PatchOperation{
+				{Op: "replace", Value: json.RawMessage(`{"displayName": "Explicit Display", "name.formatted": "Formatted Fallback"}`)},
+			},
+		}, scimTestBaseURL)
+		require.NoError(t, patchErr)
+		assert.Equal(t, "Explicit Display", patched.DisplayName)
+	}
+
+	// Verify OnAccountDeleted cleans up per-account mutex entry cleanly.
+	require.NoError(t, env.mgr.OnAccountDeleted(ctx, scimTestAccountID))
+	impl := env.mgr.(*managerImpl)
+	impl.accountLocksMu.Lock()
+	_, exists := impl.accountLocks[scimTestAccountID]
+	impl.accountLocksMu.Unlock()
+	assert.False(t, exists, "OnAccountDeleted should remove account lock map entry")
+
+	// Verify Dex ID containing '/' still gets URL-safe SCIM ID.
+	entraInt, _, err := env.mgr.CreateIntegration(ctx, scimTestAccountID, scimOwnerUserID, scim.CreateIntegrationInput{
+		Provider:    scim.ProviderEntra,
+		ConnectorID: "entra-slash",
+	})
+	require.NoError(t, err)
+	slashExtID := "entra-obj-???"
+	require.Contains(t, dex.EncodeDexUserID(slashExtID, "entra-slash"), "/")
+	slashUser, err := env.mgr.CreateSCIMUser(ctx, entraInt, &scim.User{
+		UserName:   "slash@example.com",
+		ExternalID: slashExtID,
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+	assert.NotContains(t, slashUser.ID, "/")
 }

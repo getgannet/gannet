@@ -106,6 +106,7 @@ func (s *BaseServer) AccountManager() account.Manager {
 		s.AfterInit(func(s *BaseServer) {
 			accountManager.SetServiceManager(s.ServiceManager())
 			accountManager.AddAccountDeletionHook(s.AgentNetworkManager().RemoveAccountGateway)
+			accountManager.AddAccountDeletionHook(s.SCIMManager().OnAccountDeleted)
 		})
 
 		return accountManager

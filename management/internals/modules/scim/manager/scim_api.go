@@ -464,7 +464,8 @@ func scimBaseURL(r *http.Request) string {
 		return "/api/scim/v2"
 	}
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	firstProto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(firstProto), "https") {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host + "/api/scim/v2"

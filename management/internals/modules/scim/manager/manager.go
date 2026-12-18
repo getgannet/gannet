@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,6 +74,33 @@ func (m *managerImpl) lockAccount(accountID string) func() {
 
 	mu.Lock()
 	return mu.Unlock
+}
+
+// OnAccountDeleted releases the per-account mutex entry after an account is deleted.
+func (m *managerImpl) OnAccountDeleted(_ context.Context, accountID string) error {
+	m.accountLocksMu.Lock()
+	delete(m.accountLocks, accountID)
+	m.accountLocksMu.Unlock()
+	return nil
+}
+
+// reloadActiveIntegration re-fetches the integration under lockAccount to ensure it
+// was not deleted, disabled, or had its bearer token rotated while waiting for the lock.
+func (m *managerImpl) reloadActiveIntegration(ctx context.Context, presented *scim.Integration) (*scim.Integration, error) {
+	if presented == nil {
+		return nil, scim.NewProtocolError(http.StatusUnauthorized, "", "missing SCIM integration context")
+	}
+	fresh, err := m.repo.GetIntegration(ctx, presented.AccountID, presented.ID)
+	if err != nil {
+		return nil, scim.NewProtocolError(http.StatusUnauthorized, "", "SCIM integration is no longer valid")
+	}
+	if !fresh.Enabled {
+		return nil, scim.NewProtocolError(http.StatusUnauthorized, "", "SCIM integration is disabled")
+	}
+	if subtle.ConstantTimeCompare([]byte(fresh.AuthTokenHash), []byte(presented.AuthTokenHash)) != 1 {
+		return nil, scim.NewProtocolError(http.StatusUnauthorized, "", "SCIM bearer token has been rotated")
+	}
+	return fresh, nil
 }
 
 func (m *managerImpl) validatePermission(ctx context.Context, accountID, userID string, op operations.Operation) (context.Context, error) {
@@ -248,6 +276,14 @@ func (m *managerImpl) UpdateIntegration(ctx context.Context, accountID, userID s
 		return nil, err
 	}
 
+	prefixesChanged := !slices.Equal(current.GroupPrefixes, updated.GroupPrefixes) ||
+		!slices.Equal(current.UserGroupPrefixes, updated.UserGroupPrefixes)
+	if prefixesChanged && updated.Enabled {
+		if err := m.reconcileIntegrationMappings(ctx, updated); err != nil {
+			log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "integration_id": updated.ID}).Warnf("reconcile SCIM mappings after prefix update: %v", err)
+		}
+	}
+
 	m.accountManager.StoreEvent(ctx, userID, strconv.FormatInt(int64(updated.ID), 10), accountID, activity.IntegrationUpdated, map[string]any{
 		"type":     "scim",
 		"provider": string(updated.Provider),
@@ -257,7 +293,8 @@ func (m *managerImpl) UpdateIntegration(ctx context.Context, accountID, userID s
 	return updated, nil
 }
 
-// DeleteIntegration removes a SCIM integration along with its logs and SCIM mappings.
+// DeleteIntegration releases integration ownership on synced Gannet users and groups
+// and removes the SCIM integration along with its logs and SCIM mappings.
 func (m *managerImpl) DeleteIntegration(ctx context.Context, accountID, userID string, id scim.IntegrationID, providerFilter scim.Provider) error {
 	ctx, err := m.validatePermission(ctx, accountID, userID, operations.Delete)
 	if err != nil {
@@ -273,6 +310,10 @@ func (m *managerImpl) DeleteIntegration(ctx context.Context, accountID, userID s
 	}
 	if providerFilter != "" && current.Provider != providerFilter {
 		return scim.NewIntegrationNotFoundError(id)
+	}
+
+	if err := m.releaseIntegrationOwnership(ctx, current); err != nil {
+		return err
 	}
 
 	err = m.conn.RunInTx(ctx, func(tx *db.Tx) error {
@@ -431,6 +472,11 @@ func (m *managerImpl) CreateSCIMUser(ctx context.Context, integration *scim.Inte
 	unlock := m.lockAccount(integration.AccountID)
 	defer unlock()
 
+	integration, err := m.reloadActiveIntegration(ctx, integration)
+	if err != nil {
+		return nil, err
+	}
+
 	if existing, err := m.repo.GetUserMappingByUserName(ctx, integration.AccountID, integration.ID, userName); err == nil && existing != nil {
 		return nil, scim.NewProtocolError(http.StatusConflict, scim.ErrorTypeUniqueness, fmt.Sprintf("user with userName %q already exists", userName))
 	}
@@ -462,7 +508,7 @@ func (m *managerImpl) CreateSCIMUser(ctx context.Context, integration *scim.Inte
 
 	now := time.Now().UTC()
 	mapping := &scim.UserMapping{
-		ID:            targetUserID,
+		ID:            xid.New().String(),
 		IntegrationID: integration.ID,
 		AccountID:     integration.AccountID,
 		UserID:        targetUserID,
@@ -478,16 +524,18 @@ func (m *managerImpl) CreateSCIMUser(ctx context.Context, integration *scim.Inte
 		UpdatedAt:     now,
 	}
 
-	if err := m.repo.SaveUserMapping(ctx, mapping); err != nil {
+	if err := m.repo.CreateUserMapping(ctx, mapping); err != nil {
 		return nil, toSCIMError(err)
 	}
 
 	allGroups, err := m.repo.ListGroupMappings(ctx, integration.AccountID, integration.ID)
 	if err != nil {
+		_ = m.repo.DeleteUserMapping(ctx, integration.AccountID, integration.ID, mapping.ID)
 		return nil, toSCIMError(err)
 	}
 
 	if err := m.reconcileUser(ctx, integration, mapping, allGroups, nil); err != nil {
+		_ = m.repo.DeleteUserMapping(ctx, integration.AccountID, integration.ID, mapping.ID)
 		return nil, err
 	}
 
@@ -507,6 +555,11 @@ func (m *managerImpl) ReplaceSCIMUser(ctx context.Context, integration *scim.Int
 
 	unlock := m.lockAccount(integration.AccountID)
 	defer unlock()
+
+	integration, err := m.reloadActiveIntegration(ctx, integration)
+	if err != nil {
+		return nil, err
+	}
 
 	mapping, err := m.repo.GetUserMapping(ctx, integration.AccountID, integration.ID, id)
 	if err != nil {
@@ -548,7 +601,7 @@ func (m *managerImpl) ReplaceSCIMUser(ctx context.Context, integration *scim.Int
 	mapping.Active = active
 	mapping.UpdatedAt = time.Now().UTC()
 
-	if err := m.repo.SaveUserMapping(ctx, mapping); err != nil {
+	if err := m.repo.UpdateUserMapping(ctx, mapping); err != nil {
 		return nil, toSCIMError(err)
 	}
 
@@ -573,6 +626,11 @@ func (m *managerImpl) PatchSCIMUser(ctx context.Context, integration *scim.Integ
 
 	unlock := m.lockAccount(integration.AccountID)
 	defer unlock()
+
+	integration, err := m.reloadActiveIntegration(ctx, integration)
+	if err != nil {
+		return nil, err
+	}
 
 	mapping, err := m.repo.GetUserMapping(ctx, integration.AccountID, integration.ID, id)
 	if err != nil {
@@ -602,7 +660,7 @@ func (m *managerImpl) PatchSCIMUser(ctx context.Context, integration *scim.Integ
 	}
 
 	updated.UpdatedAt = time.Now().UTC()
-	if err := m.repo.SaveUserMapping(ctx, updated); err != nil {
+	if err := m.repo.UpdateUserMapping(ctx, updated); err != nil {
 		return nil, toSCIMError(err)
 	}
 
@@ -629,6 +687,11 @@ func (m *managerImpl) DeleteSCIMUser(ctx context.Context, integration *scim.Inte
 	unlock := m.lockAccount(integration.AccountID)
 	defer unlock()
 
+	integration, err := m.reloadActiveIntegration(ctx, integration)
+	if err != nil {
+		return err
+	}
+
 	mapping, err := m.repo.GetUserMapping(ctx, integration.AccountID, integration.ID, id)
 	if err != nil {
 		return toSCIMError(err)
@@ -651,7 +714,7 @@ func (m *managerImpl) DeleteSCIMUser(ctx context.Context, integration *scim.Inte
 		if slices.Contains(g.MemberIDs, mapping.ID) {
 			g.MemberIDs = removeString(g.MemberIDs, mapping.ID)
 			g.UpdatedAt = time.Now().UTC()
-			if err := m.repo.SaveGroupMapping(ctx, g); err != nil {
+			if err := m.repo.UpdateGroupMapping(ctx, g); err != nil {
 				return toSCIMError(err)
 			}
 		}
@@ -742,6 +805,11 @@ func (m *managerImpl) CreateSCIMGroup(ctx context.Context, integration *scim.Int
 	unlock := m.lockAccount(integration.AccountID)
 	defer unlock()
 
+	integration, err := m.reloadActiveIntegration(ctx, integration)
+	if err != nil {
+		return nil, err
+	}
+
 	if existing, err := m.repo.GetGroupMappingByDisplayName(ctx, integration.AccountID, integration.ID, displayName); err == nil && existing != nil {
 		return nil, scim.NewProtocolError(http.StatusConflict, scim.ErrorTypeUniqueness, fmt.Sprintf("group with displayName %q already exists", displayName))
 	}
@@ -753,7 +821,7 @@ func (m *managerImpl) CreateSCIMGroup(ctx context.Context, integration *scim.Int
 	var gannetGroupID string
 	if integration.MatchesGroupPrefix(displayName) {
 		gannetGroup := &types.Group{
-			ID:     scimGroupID,
+			ID:     xid.New().String(),
 			Name:   displayName,
 			Issued: types.GroupIssuedIntegration,
 			IntegrationReference: integration_reference.IntegrationReference{
@@ -779,7 +847,10 @@ func (m *managerImpl) CreateSCIMGroup(ctx context.Context, integration *scim.Int
 		UpdatedAt:     now,
 	}
 
-	if err := m.repo.SaveGroupMapping(ctx, mapping); err != nil {
+	if err := m.repo.CreateGroupMapping(ctx, mapping); err != nil {
+		if gannetGroupID != "" {
+			_ = m.accountManager.DeleteGroup(ctx, integration.AccountID, activity.SystemInitiator, gannetGroupID)
+		}
 		return nil, toSCIMError(err)
 	}
 
@@ -809,6 +880,11 @@ func (m *managerImpl) ReplaceSCIMGroup(ctx context.Context, integration *scim.In
 	unlock := m.lockAccount(integration.AccountID)
 	defer unlock()
 
+	integration, err := m.reloadActiveIntegration(ctx, integration)
+	if err != nil {
+		return nil, err
+	}
+
 	mapping, err := m.repo.GetGroupMapping(ctx, integration.AccountID, integration.ID, id)
 	if err != nil {
 		return nil, toSCIMError(err)
@@ -832,7 +908,7 @@ func (m *managerImpl) ReplaceSCIMGroup(ctx context.Context, integration *scim.In
 		return nil, err
 	}
 
-	if err := m.repo.SaveGroupMapping(ctx, mapping); err != nil {
+	if err := m.repo.UpdateGroupMapping(ctx, mapping); err != nil {
 		return nil, toSCIMError(err)
 	}
 
@@ -866,6 +942,11 @@ func (m *managerImpl) PatchSCIMGroup(ctx context.Context, integration *scim.Inte
 	unlock := m.lockAccount(integration.AccountID)
 	defer unlock()
 
+	integration, err := m.reloadActiveIntegration(ctx, integration)
+	if err != nil {
+		return nil, err
+	}
+
 	mapping, err := m.repo.GetGroupMapping(ctx, integration.AccountID, integration.ID, id)
 	if err != nil {
 		return nil, toSCIMError(err)
@@ -896,7 +977,7 @@ func (m *managerImpl) PatchSCIMGroup(ctx context.Context, integration *scim.Inte
 		return nil, err
 	}
 
-	if err := m.repo.SaveGroupMapping(ctx, updated); err != nil {
+	if err := m.repo.UpdateGroupMapping(ctx, updated); err != nil {
 		return nil, toSCIMError(err)
 	}
 
@@ -926,6 +1007,11 @@ func (m *managerImpl) PatchSCIMGroup(ctx context.Context, integration *scim.Inte
 func (m *managerImpl) DeleteSCIMGroup(ctx context.Context, integration *scim.Integration, id string) error {
 	unlock := m.lockAccount(integration.AccountID)
 	defer unlock()
+
+	integration, err := m.reloadActiveIntegration(ctx, integration)
+	if err != nil {
+		return err
+	}
 
 	mapping, err := m.repo.GetGroupMapping(ctx, integration.AccountID, integration.ID, id)
 	if err != nil {
@@ -987,8 +1073,8 @@ func (m *managerImpl) resolveTargetUserID(ctx context.Context, integration *scim
 	if candidate != "" {
 		existing, err := m.store.GetUserByUserID(ctx, store.LockingStrengthNone, candidate)
 		if err == nil && existing != nil {
-			if existing.AccountID != integration.AccountID {
-				// Prevent cross-account user ID collision by falling back to a fresh UUID.
+			if existing.AccountID != integration.AccountID || existing.IsServiceUser {
+				// Prevent cross-account or service-user ID collision by falling back to a fresh UUID.
 				return uuid.New().String(), nil
 			}
 			if existing.Role == types.UserRoleOwner {
@@ -1016,19 +1102,22 @@ func (m *managerImpl) rejectIfAccountOwner(ctx context.Context, accountID, userI
 	if existing.AccountID == accountID && existing.Role == types.UserRoleOwner {
 		return scim.NewProtocolError(http.StatusForbidden, scim.ErrorTypeMutability, "cannot modify or delete account owner via SCIM")
 	}
+	if existing.AccountID == accountID && existing.IsServiceUser {
+		return scim.NewProtocolError(http.StatusForbidden, scim.ErrorTypeMutability, "cannot modify or delete service user via SCIM")
+	}
 	return nil
 }
 
 // reconcileGroupSyncState aligns a SCIM group's Gannet group presence with group_prefixes.
-// If a previously synced Gannet group must be unprovisioned, its Gannet GroupID is returned
-// so callers can remove it from users' AutoGroups before deleting it.
+// If a previously synced Gannet group must be unprovisioned or replaced, its old Gannet
+// GroupID is returned so callers can remove it from users' AutoGroups before deleting it.
 func (m *managerImpl) reconcileGroupSyncState(ctx context.Context, integration *scim.Integration, mapping *scim.GroupMapping) (string, error) {
 	shouldSync := integration.MatchesGroupPrefix(mapping.DisplayName)
 
 	switch {
 	case shouldSync && mapping.GroupID == "":
 		gannetGroup := &types.Group{
-			ID:     mapping.ID,
+			ID:     xid.New().String(),
 			Name:   mapping.DisplayName,
 			Issued: types.GroupIssuedIntegration,
 			IntegrationReference: integration_reference.IntegrationReference{
@@ -1044,6 +1133,23 @@ func (m *managerImpl) reconcileGroupSyncState(ctx context.Context, integration *
 
 	case shouldSync && mapping.GroupID != "":
 		existing, err := m.store.GetGroupByID(ctx, store.LockingStrengthNone, integration.AccountID, mapping.GroupID)
+		if isNotFoundError(err) {
+			oldID := mapping.GroupID
+			gannetGroup := &types.Group{
+				ID:     xid.New().String(),
+				Name:   mapping.DisplayName,
+				Issued: types.GroupIssuedIntegration,
+				IntegrationReference: integration_reference.IntegrationReference{
+					ID:              int(integration.ID),
+					IntegrationType: integration.IntegrationRefType(),
+				},
+			}
+			if createErr := m.accountManager.CreateGroup(ctx, integration.AccountID, activity.SystemInitiator, gannetGroup); createErr != nil {
+				return "", toSCIMError(createErr)
+			}
+			mapping.GroupID = gannetGroup.ID
+			return oldID, nil
+		}
 		if err != nil {
 			return "", toSCIMError(err)
 		}
@@ -1064,6 +1170,94 @@ func (m *managerImpl) reconcileGroupSyncState(ctx context.Context, integration *
 	default:
 		return "", nil
 	}
+}
+
+func (m *managerImpl) reconcileIntegrationMappings(ctx context.Context, integration *scim.Integration) error {
+	allGroups, err := m.repo.ListGroupMappings(ctx, integration.AccountID, integration.ID)
+	if err != nil {
+		return err
+	}
+
+	type removedGroup struct {
+		groupID     string
+		displayName string
+	}
+	var removed []removedGroup
+	var removedIDs []string
+
+	for _, g := range allGroups {
+		origGroupID := g.GroupID
+		removedID, err := m.reconcileGroupSyncState(ctx, integration, g)
+		if err != nil {
+			return err
+		}
+		if removedID != "" {
+			removed = append(removed, removedGroup{groupID: removedID, displayName: g.DisplayName})
+			removedIDs = append(removedIDs, removedID)
+		}
+		if g.GroupID != origGroupID {
+			g.UpdatedAt = time.Now().UTC()
+			if err := m.repo.UpdateGroupMapping(ctx, g); err != nil {
+				return err
+			}
+		}
+	}
+
+	allUsers, err := m.repo.ListUserMappings(ctx, integration.AccountID, integration.ID)
+	if err != nil {
+		return err
+	}
+	for _, u := range allUsers {
+		if err := m.reconcileUser(ctx, integration, u, allGroups, removedIDs); err != nil {
+			return err
+		}
+	}
+
+	for _, item := range removed {
+		m.deleteGannetGroupBestEffort(ctx, integration, item.groupID, item.displayName)
+	}
+	return nil
+}
+
+func (m *managerImpl) releaseIntegrationOwnership(ctx context.Context, integration *scim.Integration) error {
+	ref := integration_reference.IntegrationReference{
+		ID:              int(integration.ID),
+		IntegrationType: integration.IntegrationRefType(),
+	}
+
+	accountUsers, err := m.store.GetAccountUsers(ctx, store.LockingStrengthNone, integration.AccountID)
+	if err != nil {
+		return err
+	}
+	for _, u := range accountUsers {
+		if u.IsServiceUser || u.Role == types.UserRoleOwner {
+			continue
+		}
+		if u.Issued == types.UserIssuedIntegration && u.IntegrationReference == ref {
+			updated := u.Copy()
+			updated.Issued = types.UserIssuedAPI
+			updated.IntegrationReference = integration_reference.IntegrationReference{}
+			if _, err := m.accountManager.SaveOrAddUser(ctx, integration.AccountID, activity.SystemInitiator, updated, false); err != nil {
+				return err
+			}
+		}
+	}
+
+	accountGroups, err := m.store.GetAccountGroups(ctx, store.LockingStrengthNone, integration.AccountID)
+	if err != nil {
+		return err
+	}
+	for _, g := range accountGroups {
+		if g.Issued == types.GroupIssuedIntegration && g.IntegrationReference == ref {
+			updated := g.Copy()
+			updated.Issued = types.GroupIssuedAPI
+			updated.IntegrationReference = integration_reference.IntegrationReference{}
+			if err := m.accountManager.UpdateGroup(ctx, integration.AccountID, activity.SystemInitiator, updated); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (m *managerImpl) deleteGannetGroupBestEffort(ctx context.Context, integration *scim.Integration, groupID, displayName string) {
@@ -1154,6 +1348,9 @@ func (m *managerImpl) reconcileUser(
 			// Never modify or block an account Owner.
 			return nil
 		}
+		if existingUser.IsServiceUser {
+			return scim.NewProtocolError(http.StatusForbidden, scim.ErrorTypeMutability, "cannot modify service user via SCIM")
+		}
 	}
 
 	preservedGroups := make([]string, 0)
@@ -1169,7 +1366,7 @@ func (m *managerImpl) reconcileUser(
 
 	finalAutoGroups := unionStrings(preservedGroups, desiredSCIMGroups)
 	blocked := !mapping.Active || !qualifiesForSync
-	if blocked && !qualifiesForSync {
+	if blocked {
 		finalAutoGroups = preservedGroups
 	}
 
@@ -1195,7 +1392,7 @@ func (m *managerImpl) reconcileUser(
 	if !mapping.Provisioned {
 		mapping.Provisioned = true
 		mapping.UpdatedAt = time.Now().UTC()
-		if err := m.repo.SaveUserMapping(ctx, mapping); err != nil {
+		if err := m.repo.UpdateUserMapping(ctx, mapping); err != nil {
 			return toSCIMError(err)
 		}
 	}
@@ -1216,6 +1413,9 @@ func (m *managerImpl) offboardUser(ctx context.Context, accountID, userID string
 	if existingUser.Role == types.UserRoleOwner {
 		return scim.NewProtocolError(http.StatusForbidden, scim.ErrorTypeMutability, "cannot offboard account owner via SCIM")
 	}
+	if existingUser.IsServiceUser {
+		return scim.NewProtocolError(http.StatusForbidden, scim.ErrorTypeMutability, "cannot offboard service user via SCIM")
+	}
 
 	remainingGroups := make([]string, 0, len(existingUser.AutoGroups))
 	for _, gid := range existingUser.AutoGroups {
@@ -1227,6 +1427,8 @@ func (m *managerImpl) offboardUser(ctx context.Context, accountID, userID string
 	updated := existingUser.Copy()
 	updated.Blocked = true
 	updated.AutoGroups = remainingGroups
+	updated.Issued = types.UserIssuedAPI
+	updated.IntegrationReference = integration_reference.IntegrationReference{}
 	if _, err := m.accountManager.SaveOrAddUser(ctx, accountID, activity.SystemInitiator, updated, false); err != nil {
 		return toSCIMError(err)
 	}
@@ -1279,8 +1481,9 @@ func applyUserPatchOp(u *scim.UserMapping, op scim.PatchOperation) error {
 		if err := json.Unmarshal(op.Value, &attrs); err != nil {
 			return scim.NewProtocolError(http.StatusBadRequest, scim.ErrorTypeInvalidValue, "path-less patch value must be a JSON object")
 		}
-		for k, v := range attrs {
-			if err := applyUserAttribute(u, verb, k, v); err != nil {
+		keys := sortedUserPatchKeys(attrs)
+		for _, k := range keys {
+			if err := applyUserAttribute(u, verb, k, attrs[k]); err != nil {
 				return err
 			}
 		}
@@ -1288,6 +1491,30 @@ func applyUserPatchOp(u *scim.UserMapping, op scim.PatchOperation) error {
 	}
 
 	return applyUserAttribute(u, verb, path, op.Value)
+}
+
+// sortedUserPatchKeys returns keys in deterministic order with explicit displayName
+// applied after name and name.formatted so explicit displayName always wins.
+func sortedUserPatchKeys(attrs map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(attrs))
+	for k := range attrs {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		li := normalizePatchPath(keys[i])
+		lj := normalizePatchPath(keys[j])
+		if li == "displayname" && lj != "displayname" {
+			return false
+		}
+		if lj == "displayname" && li != "displayname" {
+			return true
+		}
+		if li != lj {
+			return li < lj
+		}
+		return keys[i] < keys[j]
+	})
+	return keys
 }
 
 func applyUserAttribute(u *scim.UserMapping, verb, rawPath string, rawValue json.RawMessage) error {
@@ -1412,8 +1639,13 @@ func applyGroupPatchOp(g *scim.GroupMapping, op scim.PatchOperation) error {
 		if err := json.Unmarshal(op.Value, &attrs); err != nil {
 			return scim.NewProtocolError(http.StatusBadRequest, scim.ErrorTypeInvalidValue, "path-less patch value must be a JSON object")
 		}
-		for k, v := range attrs {
-			if err := applyGroupPatchOp(g, scim.PatchOperation{Op: verb, Path: k, Value: v}); err != nil {
+		keys := make([]string, 0, len(attrs))
+		for k := range attrs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if err := applyGroupPatchOp(g, scim.PatchOperation{Op: verb, Path: k, Value: attrs[k]}); err != nil {
 				return err
 			}
 		}

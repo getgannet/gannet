@@ -448,13 +448,15 @@ type Repository interface {
 	GetUserMapping(ctx context.Context, accountID string, integrationID IntegrationID, id string) (*UserMapping, error)
 	GetUserMappingByUserName(ctx context.Context, accountID string, integrationID IntegrationID, userName string) (*UserMapping, error)
 	GetUserMappingByExternalID(ctx context.Context, accountID string, integrationID IntegrationID, externalID string) (*UserMapping, error)
-	SaveUserMapping(ctx context.Context, mapping *UserMapping) error
+	CreateUserMapping(ctx context.Context, mapping *UserMapping) error
+	UpdateUserMapping(ctx context.Context, mapping *UserMapping) error
 	DeleteUserMapping(ctx context.Context, accountID string, integrationID IntegrationID, id string) error
 
 	ListGroupMappings(ctx context.Context, accountID string, integrationID IntegrationID) ([]*GroupMapping, error)
 	GetGroupMapping(ctx context.Context, accountID string, integrationID IntegrationID, id string) (*GroupMapping, error)
 	GetGroupMappingByDisplayName(ctx context.Context, accountID string, integrationID IntegrationID, displayName string) (*GroupMapping, error)
-	SaveGroupMapping(ctx context.Context, mapping *GroupMapping) error
+	CreateGroupMapping(ctx context.Context, mapping *GroupMapping) error
+	UpdateGroupMapping(ctx context.Context, mapping *GroupMapping) error
 	DeleteGroupMapping(ctx context.Context, accountID string, integrationID IntegrationID, id string) error
 }
 
@@ -471,6 +473,9 @@ type Manager interface {
 
 	// Inbound SCIM 2.0 authentication.
 	AuthenticateBearerToken(ctx context.Context, token string) (*Integration, error)
+
+	// OnAccountDeleted releases in-memory state associated with a deleted account.
+	OnAccountDeleted(ctx context.Context, accountID string) error
 
 	// Inbound SCIM 2.0 User operations.
 	ListSCIMUsers(ctx context.Context, integration *Integration, filterExpr string, startIndex, count int, baseURL string) (*ListResponse, error)

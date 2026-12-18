@@ -129,7 +129,7 @@ func TestRepository_IntegrationCRUDAndIsolation(t *testing.T) {
 		Message:       "synced",
 		Timestamp:     now,
 	}, 10))
-	require.NoError(t, repo.SaveUserMapping(ctx, &scim.UserMapping{
+	require.NoError(t, repo.CreateUserMapping(ctx, &scim.UserMapping{
 		ID:            "u-1",
 		IntegrationID: intA.ID,
 		AccountID:     "acc-a",
@@ -137,7 +137,7 @@ func TestRepository_IntegrationCRUDAndIsolation(t *testing.T) {
 		UserName:      "alice@example.com",
 		Active:        true,
 	}))
-	require.NoError(t, repo.SaveGroupMapping(ctx, &scim.GroupMapping{
+	require.NoError(t, repo.CreateGroupMapping(ctx, &scim.GroupMapping{
 		ID:            "g-1",
 		IntegrationID: intA.ID,
 		AccountID:     "acc-a",
@@ -202,7 +202,7 @@ func TestRepository_CaseInsensitiveMappingLookups(t *testing.T) {
 	repo, _ := newSCIMTestRepo(t)
 	ctx := context.Background()
 
-	require.NoError(t, repo.SaveUserMapping(ctx, &scim.UserMapping{
+	require.NoError(t, repo.CreateUserMapping(ctx, &scim.UserMapping{
 		ID:            "u-1",
 		IntegrationID: 1,
 		AccountID:     "acc-a",
@@ -220,7 +220,7 @@ func TestRepository_CaseInsensitiveMappingLookups(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "u-1", gotExt.ID)
 
-	require.NoError(t, repo.SaveGroupMapping(ctx, &scim.GroupMapping{
+	require.NoError(t, repo.CreateGroupMapping(ctx, &scim.GroupMapping{
 		ID:            "g-1",
 		IntegrationID: 1,
 		AccountID:     "acc-a",
@@ -232,4 +232,59 @@ func TestRepository_CaseInsensitiveMappingLookups(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "g-1", gotGroup.ID)
 	assert.Equal(t, "Eng-Backend", gotGroup.DisplayName)
+}
+
+func TestRepository_ScopedUpdatesPreventCrossAccountOverwrite(t *testing.T) {
+	repo, _ := newSCIMTestRepo(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	origUser := &scim.UserMapping{
+		ID:            "scim-u-1",
+		IntegrationID: 1,
+		AccountID:     "acc-a",
+		UserID:        "gannet-u-1",
+		UserName:      "alice@example.com",
+		DisplayName:   "Alice Original",
+		Active:        true,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	require.NoError(t, repo.CreateUserMapping(ctx, origUser))
+
+	// Duplicate PK from another account must fail instead of overwriting.
+	conflictUser := origUser.Copy()
+	conflictUser.AccountID = "acc-b"
+	conflictUser.IntegrationID = 2
+	conflictUser.DisplayName = "Hijacked"
+	assertStatusType(t, repo.CreateUserMapping(ctx, conflictUser), status.AlreadyExists)
+
+	// Scoped update from wrong account must return NotFound and leave original intact.
+	assertStatusType(t, repo.UpdateUserMapping(ctx, conflictUser), status.NotFound)
+
+	gotUser, err := repo.GetUserMapping(ctx, "acc-a", 1, "scim-u-1")
+	require.NoError(t, err)
+	assert.Equal(t, "Alice Original", gotUser.DisplayName)
+
+	origGroup := &scim.GroupMapping{
+		ID:            "scim-g-1",
+		IntegrationID: 1,
+		AccountID:     "acc-a",
+		DisplayName:   "OriginalGroup",
+		MemberIDs:     []string{"scim-u-1"},
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	require.NoError(t, repo.CreateGroupMapping(ctx, origGroup))
+
+	conflictGroup := origGroup.Copy()
+	conflictGroup.AccountID = "acc-b"
+	conflictGroup.IntegrationID = 2
+	conflictGroup.DisplayName = "HijackedGroup"
+	assertStatusType(t, repo.CreateGroupMapping(ctx, conflictGroup), status.AlreadyExists)
+	assertStatusType(t, repo.UpdateGroupMapping(ctx, conflictGroup), status.NotFound)
+
+	gotGroup, err := repo.GetGroupMapping(ctx, "acc-a", 1, "scim-g-1")
+	require.NoError(t, err)
+	assert.Equal(t, "OriginalGroup", gotGroup.DisplayName)
 }

@@ -12,7 +12,6 @@ import (
 	"github.com/mattn/go-sqlite3"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
 	"github.com/netbirdio/netbird/management/internals/modules/scim"
 	"github.com/netbirdio/netbird/management/internals/shared/db"
@@ -264,16 +263,32 @@ func (r *sqlRepository) GetUserMappingByExternalID(ctx context.Context, accountI
 	return &mapping, nil
 }
 
-func (r *sqlRepository) SaveUserMapping(ctx context.Context, mapping *scim.UserMapping) error {
-	err := r.db.WithContext(ctx).
-		Clauses(clause.OnConflict{UpdateAll: true}).
-		Create(mapping).Error
-	if err != nil {
+func (r *sqlRepository) CreateUserMapping(ctx context.Context, mapping *scim.UserMapping) error {
+	if err := r.db.WithContext(ctx).Create(mapping).Error; err != nil {
 		if isDuplicateKey(err) {
 			return status.Errorf(status.AlreadyExists, "SCIM user already exists")
 		}
-		log.WithContext(ctx).WithFields(log.Fields{"account_id": mapping.AccountID, "integration_id": mapping.IntegrationID}).Errorf("save SCIM user mapping: %v", err)
-		return status.Errorf(status.Internal, "failed to save SCIM user")
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": mapping.AccountID, "integration_id": mapping.IntegrationID}).Errorf("create SCIM user mapping: %v", err)
+		return status.Errorf(status.Internal, "failed to create SCIM user")
+	}
+	return nil
+}
+
+func (r *sqlRepository) UpdateUserMapping(ctx context.Context, mapping *scim.UserMapping) error {
+	res := r.db.WithContext(ctx).
+		Model(&scim.UserMapping{}).
+		Where("account_id = ? AND integration_id = ? AND id = ?", mapping.AccountID, mapping.IntegrationID, mapping.ID).
+		Select("external_id", "user_name", "display_name", "given_name", "family_name", "email", "active", "provisioned", "updated_at").
+		Updates(mapping)
+	if res.Error != nil {
+		if isDuplicateKey(res.Error) {
+			return status.Errorf(status.AlreadyExists, "SCIM user already exists")
+		}
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": mapping.AccountID, "integration_id": mapping.IntegrationID}).Errorf("update SCIM user mapping: %v", res.Error)
+		return status.Errorf(status.Internal, "failed to update SCIM user")
+	}
+	if res.RowsAffected == 0 {
+		return status.Errorf(status.NotFound, "SCIM user %s not found", mapping.ID)
 	}
 	return nil
 }
@@ -335,16 +350,32 @@ func (r *sqlRepository) GetGroupMappingByDisplayName(ctx context.Context, accoun
 	return &mapping, nil
 }
 
-func (r *sqlRepository) SaveGroupMapping(ctx context.Context, mapping *scim.GroupMapping) error {
-	err := r.db.WithContext(ctx).
-		Clauses(clause.OnConflict{UpdateAll: true}).
-		Create(mapping).Error
-	if err != nil {
+func (r *sqlRepository) CreateGroupMapping(ctx context.Context, mapping *scim.GroupMapping) error {
+	if err := r.db.WithContext(ctx).Create(mapping).Error; err != nil {
 		if isDuplicateKey(err) {
 			return status.Errorf(status.AlreadyExists, "SCIM group %q already exists", mapping.DisplayName)
 		}
-		log.WithContext(ctx).WithFields(log.Fields{"account_id": mapping.AccountID, "integration_id": mapping.IntegrationID}).Errorf("save SCIM group mapping: %v", err)
-		return status.Errorf(status.Internal, "failed to save SCIM group")
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": mapping.AccountID, "integration_id": mapping.IntegrationID}).Errorf("create SCIM group mapping: %v", err)
+		return status.Errorf(status.Internal, "failed to create SCIM group")
+	}
+	return nil
+}
+
+func (r *sqlRepository) UpdateGroupMapping(ctx context.Context, mapping *scim.GroupMapping) error {
+	res := r.db.WithContext(ctx).
+		Model(&scim.GroupMapping{}).
+		Where("account_id = ? AND integration_id = ? AND id = ?", mapping.AccountID, mapping.IntegrationID, mapping.ID).
+		Select("group_id", "external_id", "display_name", "member_ids", "updated_at").
+		Updates(mapping)
+	if res.Error != nil {
+		if isDuplicateKey(res.Error) {
+			return status.Errorf(status.AlreadyExists, "SCIM group %q already exists", mapping.DisplayName)
+		}
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": mapping.AccountID, "integration_id": mapping.IntegrationID}).Errorf("update SCIM group mapping: %v", res.Error)
+		return status.Errorf(status.Internal, "failed to update SCIM group")
+	}
+	if res.RowsAffected == 0 {
+		return status.Errorf(status.NotFound, "SCIM group %s not found", mapping.ID)
 	}
 	return nil
 }

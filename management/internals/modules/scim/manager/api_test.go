@@ -7,15 +7,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/netbirdio/netbird/idp/dex"
 	"github.com/netbirdio/netbird/management/internals/modules/scim"
 	nbcontext "github.com/netbirdio/netbird/management/server/context"
 	"github.com/netbirdio/netbird/management/server/http/middleware/bypass"
+	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/shared/auth"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -418,4 +421,90 @@ func TestAPI_SCIM2PaginationAndCrossAccountIsolation(t *testing.T) {
 	require.NoError(t, json.Unmarshal(r.Body.Bytes(), &patched))
 	assert.Equal(t, "CoreEng", patched.DisplayName)
 	assert.Empty(t, patched.Members)
+}
+
+func TestAPI_DexUserIDWithSlashRoundTripAndForwardedProto(t *testing.T) {
+	env := newTestEnv(t)
+	router := newSCIMTestRouter(t, env)
+
+	const connectorID = "entra-conn-slash"
+	const slashExtID = "entra-user-???"
+	expectedDexID := dex.EncodeDexUserID(slashExtID, connectorID)
+	require.Contains(t, expectedDexID, "/", "Dex encoding must contain '/' to exercise URL-safe decoupling")
+
+	rec := doAdminReq(t, router, scimTestAccountID, scimOwnerUserID, http.MethodPost, "/api/integrations/scim-idp", map[string]any{
+		"provider":     "entra",
+		"connector_id": connectorID,
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	var integration api.ScimIntegration
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &integration))
+	token := integration.AuthToken
+
+	// Create user with X-Forwarded-Proto chain "https, http" -> Location should use https.
+	bodyBytes, err := json.Marshal(map[string]any{
+		"schemas":     []string{scim.SchemaUser},
+		"externalId":  slashExtID,
+		"userName":    "slash-http@example.com",
+		"displayName": "Slash User",
+		"active":      true,
+	})
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/scim/v2/Users", bytes.NewReader(bodyBytes))
+	req.Host = "gannet.example.com"
+	req.Header.Set("Content-Type", "application/scim+json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Forwarded-Proto", "https, http")
+	createRec := httptest.NewRecorder()
+	router.ServeHTTP(createRec, req)
+	require.Equal(t, http.StatusCreated, createRec.Code, createRec.Body.String())
+	assert.True(t, strings.HasPrefix(createRec.Header().Get("Location"), "https://gannet.example.com/api/scim/v2/Users/"))
+
+	var created scim.User
+	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &created))
+	assert.NotContains(t, created.ID, "/", "SCIM user resource ID must not contain '/'")
+
+	// Underlying Gannet user must be stored with the Dex-encoded ID containing '/'.
+	gannetUser, err := env.store.GetUserByUserID(req.Context(), store.LockingStrengthNone, expectedDexID)
+	require.NoError(t, err)
+	assert.Equal(t, "slash-http@example.com", gannetUser.Email)
+
+	// Full HTTP round-trip on /api/scim/v2/Users/{id} and compound group member remove filter.
+	userPath := "/api/scim/v2/Users/" + created.ID
+	assert.True(t, bypass.ShouldBypass(userPath, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, userPath, nil)))
+
+	rec = doSCIMReq(t, router, token, http.MethodGet, userPath, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	rec = doSCIMReq(t, router, token, http.MethodPut, userPath, map[string]any{
+		"userName":    "slash-http@example.com",
+		"externalId":  slashExtID,
+		"displayName": "Slash User Replaced",
+		"active":      true,
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	rec = doSCIMReq(t, router, token, http.MethodPost, "/api/scim/v2/Groups", map[string]any{
+		"displayName": "SlashGroup",
+		"members":     []map[string]any{{"value": created.ID}},
+	})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var grp scim.Group
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &grp))
+
+	rec = doSCIMReq(t, router, token, http.MethodPatch, "/api/scim/v2/Groups/"+grp.ID, map[string]any{
+		"schemas": []string{scim.SchemaPatchOp},
+		"Operations": []map[string]any{
+			{"op": "Remove", "path": fmt.Sprintf(`members[value eq %q and type eq "User"]`, created.ID)},
+		},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var patchedGrp scim.Group
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &patchedGrp))
+	assert.Empty(t, patchedGrp.Members)
+
+	rec = doSCIMReq(t, router, token, http.MethodDelete, userPath, nil)
+	assert.Equal(t, http.StatusNoContent, rec.Code)
 }
