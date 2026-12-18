@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	log "github.com/sirupsen/logrus"
+	"gorm.io/gorm"
 
+	"github.com/netbirdio/netbird/management/internals/ha/migrate"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
 	"github.com/netbirdio/netbird/management/internals/shared/db"
 	"github.com/netbirdio/netbird/management/server/store"
@@ -31,15 +33,48 @@ const (
 // otherwise, it follows mainEngine: SQLite uses its own file in dataDir and
 // Postgres reuses the main DSN.
 func OpenConn(ctx context.Context, dataDir string, mainEngine db.Engine) (*db.Conn, error) {
+	return OpenConnWithHA(ctx, dataDir, mainEngine, false)
+}
+
+// OpenConnWithHA opens and migrates the access log database. When haEnabled is
+// true, it requires PostgreSQL and runs migrations through the pinned runner.
+func OpenConnWithHA(ctx context.Context, dataDir string, mainEngine db.Engine, haEnabled bool) (*db.Conn, error) {
 	engine := mainEngine
 	if v := os.Getenv(StoreEngineEnv); v != "" {
 		engine = db.Engine(strings.ToLower(v))
+	}
+
+	if haEnabled && engine != db.PostgresStoreEngine {
+		return nil, fmt.Errorf("HA mode requires postgres for access log store, got %q", engine)
 	}
 
 	conn, err := openConn(ctx, dataDir, engine)
 	if err != nil {
 		return nil, err
 	}
+
+	if haEnabled {
+		runner, err := migrate.NewRunner(conn, migrate.StoreAccessLogs)
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("create access log migration runner: %w", err)
+		}
+		err = runner.Run(ctx, []migrate.Step{
+			{
+				Version:     "0001_access_logs_base_schema",
+				Description: "reverse proxy access logs table",
+				Apply: func(_ context.Context, tx *gorm.DB) error {
+					return tx.AutoMigrate(&accesslogs.AccessLogEntry{})
+				},
+			},
+		})
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("migrate access log store: %w", err)
+		}
+		return conn, nil
+	}
+
 	if err := conn.AutoMigrate(&accesslogs.AccessLogEntry{}); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("migrate access log store: %w", err)

@@ -496,3 +496,51 @@ func validateMAC(t *testing.T, algo func() hash.Hash, username string, actualMAC
 		t.Errorf("expected password MAC to be %s. got %s", expectedMAC, decodedMAC)
 	}
 }
+
+func TestSecretsManagerWithWGKeyAndStandaloneEphemeral(t *testing.T) {
+	sharedKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("generate shared key: %v", err)
+	}
+
+	mgr1, err := NewTimeBasedAuthSecretsManager(nil, nil, nil, nil, nil, WithWGKey(sharedKey))
+	if err != nil {
+		t.Fatalf("create manager with preset key: %v", err)
+	}
+	mgr2, err := NewTimeBasedAuthSecretsManager(nil, nil, nil, nil, nil, WithWGKey(sharedKey))
+	if err != nil {
+		t.Fatalf("create second manager with preset key: %v", err)
+	}
+
+	key1, err := mgr1.GetWGKey()
+	if err != nil {
+		t.Fatalf("get key 1: %v", err)
+	}
+	key2, err := mgr2.GetWGKey()
+	if err != nil {
+		t.Fatalf("get key 2: %v", err)
+	}
+	if key1 != sharedKey || key2 != sharedKey {
+		t.Fatalf("both HA managers must return the shared key")
+	}
+
+	// Zero preset key must be rejected.
+	if _, err := NewTimeBasedAuthSecretsManager(nil, nil, nil, nil, nil, WithWGKey(wgtypes.Key{})); err == nil {
+		t.Fatal("expected error for zero preset WireGuard key")
+	}
+
+	// Standalone without WithWGKey generates distinct ephemeral keys.
+	ephemeral1, err := NewTimeBasedAuthSecretsManager(nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("create standalone manager 1: %v", err)
+	}
+	ephemeral2, err := NewTimeBasedAuthSecretsManager(nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("create standalone manager 2: %v", err)
+	}
+	ek1, _ := ephemeral1.GetWGKey()
+	ek2, _ := ephemeral2.GetWGKey()
+	if ek1 == (wgtypes.Key{}) || ek2 == (wgtypes.Key{}) || ek1 == ek2 {
+		t.Fatal("standalone managers must generate distinct non-zero ephemeral keys")
+	}
+}

@@ -2,7 +2,9 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/eko/gocache/lib/v4/store"
@@ -33,6 +35,11 @@ type Store interface {
 	GetDel(ctx context.Context, key string) (value string, found bool, err error)
 }
 
+// HealthChecker is implemented by cache stores that support live health probes.
+type HealthChecker interface {
+	Ping(ctx context.Context) error
+}
+
 // NewStore creates a new cache store with the given max timeout and cleanup interval. It checks for the environment Variable RedisStoreEnvVar
 // to determine if a redis store should be used. If the environment variable is set, it will attempt to connect to the redis store.
 func NewStore(ctx context.Context, maxTimeout, cleanupInterval time.Duration, maxConn int) (Store, error) {
@@ -41,6 +48,16 @@ func NewStore(ctx context.Context, maxTimeout, cleanupInterval time.Duration, ma
 		return getRedisStore(ctx, redisAddr, maxConn)
 	}
 	return newMemoryStore(maxTimeout, cleanupInterval), nil
+}
+
+// NewRequiredRedisStore creates a Redis/Valkey-backed cache store from redisAddr
+// and fails if redisAddr is empty or unreachable. It never falls back to memory.
+func NewRequiredRedisStore(ctx context.Context, redisAddr string, maxConn int) (Store, error) {
+	trimmed := strings.TrimSpace(redisAddr)
+	if trimmed == "" {
+		return nil, errors.New("shared Redis/Valkey cache address is required")
+	}
+	return getRedisStore(ctx, trimmed, maxConn)
 }
 
 // GetAddrFromEnv returns the redis address from the environment variable RedisStoreEnvVar or its legacy counterpart.

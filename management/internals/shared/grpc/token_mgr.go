@@ -51,6 +51,7 @@ type TimeBasedAuthSecretsManager struct {
 	turnCancelMap   map[string]chan struct{}
 	relayCancelMap  map[string]chan struct{}
 	wgKey           wgtypes.Key
+	hasPresetWGKey  bool
 	peerAuthCfg     nbconfig.PeerAuth
 	peerAuth        *peerAuthIssuer
 }
@@ -71,6 +72,16 @@ func WithPeerAuth(cfg nbconfig.PeerAuth) SecretsManagerOption {
 	return func(m *TimeBasedAuthSecretsManager) { m.peerAuthCfg = cfg }
 }
 
+// WithWGKey configures a pre-loaded WireGuard private key instead of generating
+// an ephemeral per-process key. Used in HA mode so all Management replicas share
+// one server key.
+func WithWGKey(key wgtypes.Key) SecretsManagerOption {
+	return func(m *TimeBasedAuthSecretsManager) {
+		m.wgKey = key
+		m.hasPresetWGKey = true
+	}
+}
+
 // peerAuthIssuer signs the tokens bound to the peer keys with Management's Ed25519 key.
 type peerAuthIssuer struct {
 	signingKey ed25519.PrivateKey
@@ -78,11 +89,6 @@ type peerAuthIssuer struct {
 }
 
 func NewTimeBasedAuthSecretsManager(updateManager network_map.PeersUpdateManager, turnCfg *nbconfig.TURNConfig, relayCfg *nbconfig.Relay, settingsManager settings.Manager, groupsManager groups.Manager, opts ...SecretsManagerOption) (*TimeBasedAuthSecretsManager, error) {
-	key, err := wgtypes.GeneratePrivateKey()
-	if err != nil {
-		return nil, err
-	}
-
 	mgr := &TimeBasedAuthSecretsManager{
 		updateManager:   updateManager,
 		turnCfg:         turnCfg,
@@ -91,12 +97,24 @@ func NewTimeBasedAuthSecretsManager(updateManager network_map.PeersUpdateManager
 		relayCancelMap:  make(map[string]chan struct{}),
 		settingsManager: settingsManager,
 		groupsManager:   groupsManager,
-		wgKey:           key,
 	}
 	for _, opt := range opts {
 		opt(mgr)
 	}
 
+	if mgr.hasPresetWGKey {
+		if mgr.wgKey == (wgtypes.Key{}) {
+			return nil, fmt.Errorf("preset server WireGuard key must not be zero")
+		}
+	} else {
+		key, err := wgtypes.GeneratePrivateKey()
+		if err != nil {
+			return nil, err
+		}
+		mgr.wgKey = key
+	}
+
+	var err error
 	if mgr.peerAuth, err = newPeerAuthIssuer(mgr.peerAuthCfg, relayCfg); err != nil {
 		return nil, err
 	}

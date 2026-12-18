@@ -129,6 +129,85 @@ func TestApplyCommandLineOverridesWithoutHttpConfig(t *testing.T) {
 	})
 }
 
+func TestLoadMgmtConfigHAValidation(t *testing.T) {
+	t.Run("HA enabled requires shared DataStoreEncryptionKey", func(t *testing.T) {
+		tmpFile, err := createConfig(`{
+			"StoreConfig": {"Engine": "postgres"},
+			"HttpConfig": {"AuthAudience": "aud"},
+			"ha": {
+				"enabled": true,
+				"natsEndpoints": "nats://nats-1:4222",
+				"redisAddr": "redis://valkey:6379/0"
+			}
+		}`)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.Remove(tmpFile) })
+
+		_, err = LoadMgmtConfig(context.Background(), tmpFile)
+		require.ErrorContains(t, err, "DataStoreEncryptionKey is required")
+	})
+
+	t.Run("HA enabled rejects sqlite store engine", func(t *testing.T) {
+		tmpFile, err := createConfig(`{
+			"DataStoreEncryptionKey": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+			"StoreConfig": {"Engine": "sqlite"},
+			"HttpConfig": {"AuthAudience": "aud"},
+			"ha": {
+				"enabled": true,
+				"natsEndpoints": "nats://nats-1:4222",
+				"redisAddr": "redis://valkey:6379/0"
+			}
+		}`)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.Remove(tmpFile) })
+
+		_, err = LoadMgmtConfig(context.Background(), tmpFile)
+		require.ErrorContains(t, err, "requires postgres store engine")
+	})
+
+	t.Run("HA enabled rejects conflicting NB_CACHE_REDIS_ADDRESS", func(t *testing.T) {
+		t.Setenv("NB_CACHE_REDIS_ADDRESS", "redis://:envsecret@other:6379/0")
+		tmpFile, err := createConfig(`{
+			"DataStoreEncryptionKey": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+			"StoreConfig": {"Engine": "postgres"},
+			"HttpConfig": {"AuthAudience": "aud"},
+			"ha": {
+				"enabled": true,
+				"natsEndpoints": "nats://nats-1:4222",
+				"redisAddr": "redis://:cfgsecret@valkey:6379/0"
+			}
+		}`)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.Remove(tmpFile) })
+
+		_, err = LoadMgmtConfig(context.Background(), tmpFile)
+		require.ErrorContains(t, err, "conflicting cache store endpoints")
+		assert.NotContains(t, err.Error(), "envsecret")
+		assert.NotContains(t, err.Error(), "cfgsecret")
+	})
+
+	t.Run("HA enabled valid config loads cleanly", func(t *testing.T) {
+		t.Setenv("NB_CACHE_REDIS_ADDRESS", "")
+		tmpFile, err := createConfig(`{
+			"DataStoreEncryptionKey": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+			"StoreConfig": {"Engine": "postgres"},
+			"HttpConfig": {"AuthAudience": "aud"},
+			"ha": {
+				"enabled": true,
+				"natsEndpoints": "nats://u:pass@nats-1:4222",
+				"redisAddr": "redis://valkey:6379/0"
+			}
+		}`)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.Remove(tmpFile) })
+
+		cfg, err := LoadMgmtConfig(context.Background(), tmpFile)
+		require.NoError(t, err)
+		assert.True(t, cfg.HA.Enabled)
+		assert.Equal(t, nbconfig.DefaultHAReconcileInterval, cfg.HA.EffectiveReconcileInterval())
+	})
+}
+
 func createConfig(config string) (string, error) {
 	tmpfile, err := os.CreateTemp("", "config.json")
 	if err != nil {

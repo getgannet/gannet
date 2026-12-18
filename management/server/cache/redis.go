@@ -11,6 +11,8 @@ import (
 	redisstore "github.com/eko/gocache/store/redis/v4"
 	"github.com/redis/go-redis/v9"
 	log "github.com/sirupsen/logrus"
+
+	"github.com/netbirdio/netbird/shared/ha/redact"
 )
 
 type redisStore struct {
@@ -21,7 +23,7 @@ type redisStore struct {
 func getRedisStore(ctx context.Context, redisEnvAddr string, maxConn int) (Store, error) {
 	options, err := redis.ParseURL(redisEnvAddr)
 	if err != nil {
-		return nil, fmt.Errorf("parsing redis cache url: %s", err)
+		return nil, fmt.Errorf("parse redis cache url %s: %s", redact.URL(redisEnvAddr), redact.ErrorString(err))
 	}
 
 	options.MaxIdleConns = int(math.Ceil(float64(maxConn) * 0.5)) // 50% of max conns
@@ -36,7 +38,8 @@ func getRedisStore(ctx context.Context, redisEnvAddr string, maxConn int) (Store
 
 	_, err = redisClient.Ping(subCtx).Result()
 	if err != nil {
-		return nil, err
+		_ = redisClient.Close()
+		return nil, fmt.Errorf("ping redis cache %s: %w", redact.URL(redisEnvAddr), redact.Error(err))
 	}
 
 	log.WithContext(subCtx).Infof("using redis cache at %s", options.Addr)
@@ -45,6 +48,19 @@ func getRedisStore(ctx context.Context, redisEnvAddr string, maxConn int) (Store
 		StoreInterface: redisstore.NewRedis(redisClient),
 		client:         redisClient,
 	}, nil
+}
+
+// Ping verifies live connectivity to the Redis-compatible cache server.
+func (s *redisStore) Ping(ctx context.Context) error {
+	if err := s.client.Ping(ctx).Err(); err != nil {
+		return redact.Error(err)
+	}
+	return nil
+}
+
+// Close closes the underlying Redis client connection pool.
+func (s *redisStore) Close() error {
+	return s.client.Close()
 }
 
 func (s *redisStore) SetNX(ctx context.Context, key, value string, ttl time.Duration) (bool, error) {
