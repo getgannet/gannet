@@ -2,6 +2,7 @@ package eventstreaming
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -93,7 +94,7 @@ func newDispatcherMetrics(meter metric.Meter) *dispatcherMetrics {
 type Dispatcher struct {
 	repo           Repository
 	sender         Sender
-	queue          chan *activity.Event
+	queue          chan StreamEvent
 	maxAttempts    int
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
@@ -155,7 +156,7 @@ func NewDispatcher(repo Repository, opts DispatcherOptions) *Dispatcher {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	queue := make(chan *activity.Event, queueSize)
+	queue := make(chan StreamEvent, queueSize)
 
 	d := &Dispatcher{
 		repo:           repo,
@@ -186,7 +187,18 @@ func (d *Dispatcher) Enqueue(event *activity.Event) bool {
 		return false
 	}
 
-	cp := event.Copy()
+	return d.EnqueueStreamEvent(NewStreamEvent(event))
+}
+
+// EnqueueStreamEvent submits a pre-built StreamEvent (such as an audit or network traffic event)
+// to the bounded delivery queue without blocking.
+// It returns false when the dispatcher is stopped, the event has no account ID, or the queue is full.
+func (d *Dispatcher) EnqueueStreamEvent(event StreamEvent) bool {
+	if event.AccountID == "" {
+		return false
+	}
+
+	cp := cloneStreamEvent(event)
 
 	d.mu.RLock()
 	if d.stopped {
@@ -205,11 +217,29 @@ func (d *Dispatcher) Enqueue(event *activity.Event) bool {
 			d.metrics.dropped.Add(context.Background(), 1)
 		}
 		log.WithFields(log.Fields{
-			"account_id": cp.AccountID,
-			"event_id":   cp.ID,
-		}).Warn("event streaming queue is full, dropping audit event")
+			"account_id":    cp.AccountID,
+			"activity_code": cp.ActivityCode,
+			"event_id":      cp.ID,
+		}).Warn("event streaming queue is full, dropping stream event")
 		return false
 	}
+}
+
+func cloneStreamEvent(event StreamEvent) StreamEvent {
+	if len(event.Meta) > 0 {
+		event.Meta = cloneMetaMap(event.Meta)
+	}
+	return event
+}
+
+func cloneMetaMap(src map[string]any) map[string]any {
+	dst := maps.Clone(src)
+	for k, v := range dst {
+		if nested, ok := v.(map[string]any); ok {
+			dst[k] = cloneMetaMap(nested)
+		}
+	}
+	return dst
 }
 
 // InvalidateAccount evicts cached integrations for accountID so CRUD updates take effect immediately.
@@ -256,7 +286,7 @@ func (d *Dispatcher) FailedCount() int64 {
 	return d.failed.Load()
 }
 
-func (d *Dispatcher) worker(ctx context.Context, queue <-chan *activity.Event) {
+func (d *Dispatcher) worker(ctx context.Context, queue <-chan StreamEvent) {
 	defer d.wg.Done()
 	for {
 		select {
@@ -268,13 +298,14 @@ func (d *Dispatcher) worker(ctx context.Context, queue <-chan *activity.Event) {
 	}
 }
 
-func (d *Dispatcher) processEvent(ctx context.Context, event *activity.Event) {
-	integrations, err := d.getEnabledIntegrations(ctx, event.AccountID)
+func (d *Dispatcher) processEvent(ctx context.Context, streamEvent StreamEvent) {
+	integrations, err := d.getEnabledIntegrations(ctx, streamEvent.AccountID)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.WithFields(log.Fields{
-				"account_id": event.AccountID,
-				"event_id":   event.ID,
+				"account_id":    streamEvent.AccountID,
+				"activity_code": streamEvent.ActivityCode,
+				"event_id":      streamEvent.ID,
 			}).Warnf("load event streaming integrations: %v", err)
 		}
 		return
@@ -283,7 +314,6 @@ func (d *Dispatcher) processEvent(ctx context.Context, event *activity.Event) {
 		return
 	}
 
-	streamEvent := NewStreamEvent(event)
 	for _, integration := range integrations {
 		if ctx.Err() != nil {
 			return
