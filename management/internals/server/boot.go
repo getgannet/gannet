@@ -358,7 +358,7 @@ func (s *BaseServer) ManagementGRPCServer() *nbgrpc.Server {
 		}
 		serviceMgr := s.ServiceManager()
 		srv.SetReverseProxyManager(serviceMgr)
-		if serviceMgr != nil {
+		if serviceMgr != nil && !s.isHAEnabled() {
 			serviceMgr.StartExposeReaper(context.Background())
 		}
 		return srv
@@ -367,7 +367,12 @@ func (s *BaseServer) ManagementGRPCServer() *nbgrpc.Server {
 
 func (s *BaseServer) ReverseProxyGRPCServer() *nbgrpc.ProxyServiceServer {
 	return Create(s, func() *nbgrpc.ProxyServiceServer {
-		proxyService := nbgrpc.NewProxyServiceServer(s.AccessLogsManager(), s.ProxyTokenStore(), s.SingleUseStore(), s.proxyOIDCConfig(), s.PeersManager(), s.UsersManager(), s.IdpManager(), s.ProxyManager(), s.Store())
+		var opts []nbgrpc.ProxyServiceOption
+		if s.isHAEnabled() {
+			opts = append(opts, nbgrpc.WithDisableStaleProxyCleanup())
+		}
+		proxyService := nbgrpc.NewProxyServiceServer(s.AccessLogsManager(), s.ProxyTokenStore(), s.SingleUseStore(), s.proxyOIDCConfig(), s.PeersManager(), s.UsersManager(), s.IdpManager(), s.ProxyManager(), s.Store(), opts...)
+		s.OnStop(proxyService.Close)
 		s.AfterInit(func(s *BaseServer) {
 			proxyService.SetServiceManager(s.ServiceManager())
 			proxyService.SetActivityManager(s.ProxyActivityManager())
@@ -456,12 +461,14 @@ func (s *BaseServer) AccessLogDBConn() *db.Conn {
 func (s *BaseServer) AccessLogsManager() accesslogs.Manager {
 	return Create(s, func() accesslogs.Manager {
 		accessLogManager := accesslogsmanager.NewManager(accesslogsmanager.NewRepository(s.AccessLogDBConn()), s.Store(), s.PermissionsManager(), s.GeoLocationManager())
-		accessLogManager.StartPeriodicCleanup(
-			context.Background(),
-			s.Config.ReverseProxy.AccessLogRetentionDays,
-			s.Config.ReverseProxy.AccessLogCleanupIntervalHours,
-		)
-		s.OnStop(accessLogManager.StopPeriodicCleanup)
+		if !s.isHAEnabled() {
+			accessLogManager.StartPeriodicCleanup(
+				context.Background(),
+				s.Config.ReverseProxy.AccessLogRetentionDays,
+				s.Config.ReverseProxy.AccessLogCleanupIntervalHours,
+			)
+			s.OnStop(accessLogManager.StopPeriodicCleanup)
+		}
 		return accessLogManager
 	})
 }

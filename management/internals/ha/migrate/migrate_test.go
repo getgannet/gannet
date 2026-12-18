@@ -342,3 +342,31 @@ func TestWithSessionLockSerializesConcurrentCallers(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, int32(1), maxActive.Load(), "session lock must serialize concurrent callers")
 }
+
+func TestWithSessionLockAndLedgerRecordsOnlyOnSuccess(t *testing.T) {
+	ctx := context.Background()
+	conn := openTestConn(t)
+	const version = Version("0001_auth_init")
+
+	err := WithSessionLockAndLedger(ctx, conn, StoreAuth, version, "auth schema init", func(context.Context) error {
+		return errors.New("auth init failed")
+	})
+	require.ErrorContains(t, err, "auth init failed")
+
+	runner, err := NewRunner(conn, StoreAuth)
+	require.NoError(t, err)
+	applied, err := runner.AppliedVersions(ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, applied, version, "failed locked init must not record ledger version")
+
+	// Succeed twice (simulating two replicas): both succeed and ledger has the single version.
+	for range 2 {
+		require.NoError(t, WithSessionLockAndLedger(ctx, conn, StoreAuth, version, "auth schema init", func(context.Context) error {
+			return nil
+		}))
+	}
+
+	applied, err = runner.AppliedVersions(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, applied, version)
+}

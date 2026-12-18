@@ -103,8 +103,11 @@ func (w *Worker) Run(ctx context.Context) {
 	interval := getMetricsInterval(ctx)
 
 	pushTicker := time.NewTicker(interval)
+	defer pushTicker.Stop()
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-w.ctx.Done():
 			return
 		case <-pushTicker.C:

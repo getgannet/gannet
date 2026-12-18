@@ -18,6 +18,7 @@ import (
 
 	"github.com/netbirdio/netbird/management/internals/ha/lease"
 	"github.com/netbirdio/netbird/management/internals/ha/migrate"
+	haworker "github.com/netbirdio/netbird/management/internals/ha/worker"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
 	"github.com/netbirdio/netbird/management/internals/shared/db"
 	nbgrpc "github.com/netbirdio/netbird/management/internals/shared/grpc"
@@ -69,6 +70,8 @@ func TestBaseServerStandaloneLeavesHADisabled(t *testing.T) {
 	assert.Nil(t, srv.HAFanoutCoordinator())
 	assert.Nil(t, srv.HAJobRouter())
 	assert.Nil(t, srv.HAJobReaper())
+	assert.Nil(t, srv.HAWorkerRegistry())
+	assert.Nil(t, srv.HAWorkerMetrics())
 	assert.NoError(t, srv.initHA(context.Background()))
 	assert.Nil(t, srv.haState)
 }
@@ -368,4 +371,78 @@ func TestBaseServerHAJobManagerAndWorkerShutdownOrder(t *testing.T) {
 	srv.stopHAWorkers()
 	srv.stopHAWorkers()
 	srv.stopHA(ctx)
+}
+
+func TestBaseServerHAWorkerRegistryLifecycleAndImmediateLeaseRelease(t *testing.T) {
+	t.Setenv("NB_ACTIVITY_EVENT_STORE_ENGINE", "postgres")
+	ctx := context.Background()
+	encKey, err := crypt.GenerateKey()
+	require.NoError(t, err)
+
+	conn, err := db.OpenSqliteFile(ctx, t.TempDir(), "ha_slice4_workers.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	memCache, err := nbcache.NewStore(ctx, time.Minute, time.Minute, 10)
+	require.NoError(t, err)
+	cacheStub := &testHealthCacheStore{Store: memCache}
+	appMetrics, err := telemetry.NewAppMetricsWithMeter(ctx, noop.NewMeterProvider().Meter("test"))
+	require.NoError(t, err)
+
+	newReplica := func() *BaseServer {
+		srv := NewServer(&Config{
+			NbConfig: &nbconfig.Config{
+				Datadir:                t.TempDir(),
+				DataStoreEncryptionKey: encKey,
+				StoreConfig:            nbconfig.StoreConfig{Engine: types.PostgresStoreEngine},
+				HA: nbconfig.HAConfig{
+					Enabled:       true,
+					NATSEndpoints: "nats://" + closedTCPAddr(t),
+					RedisAddr:     "redis://valkey.internal:6379/0",
+				},
+			},
+		})
+		Inject[*db.Conn](srv, conn)
+		Inject[nbcache.Store](srv, cacheStub)
+		Inject[telemetry.AppMetrics](srv, appMetrics)
+		return srv
+	}
+
+	replica1 := newReplica()
+	replica2 := newReplica()
+	require.NoError(t, replica1.initHA(ctx))
+	t.Cleanup(func() { replica1.stopHA(context.Background()) })
+	require.NoError(t, replica2.initHA(ctx))
+	t.Cleanup(func() { replica2.stopHA(context.Background()) })
+
+	require.NotNil(t, replica1.HAWorkerRegistry())
+	require.NotNil(t, replica1.HAWorkerMetrics())
+
+	started := make(chan lease.Lease, 1)
+	_, err = replica1.HAWorkerRegistry().Register(haworker.SingletonConfig{
+		TaskName:      haworker.TaskDomainValidationCleanup,
+		TTL:           15 * time.Second,
+		RenewInterval: 200 * time.Millisecond,
+	}, func(workCtx context.Context, held lease.Lease) error {
+		started <- held
+		<-workCtx.Done()
+		return workCtx.Err()
+	})
+	require.NoError(t, err)
+	require.NoError(t, replica1.HAWorkerRegistry().StartAll(ctx))
+
+	held1 := <-started
+	assert.Equal(t, replica1.HAInstanceID(), held1.OwnerID, "worker lease must be owned by stable haInstanceID")
+	assert.Equal(t, int64(1), replica1.HAWorkerMetrics().Stats().ActiveLeasedWorkers)
+
+	// Stopping HA workers on replica1 must release the lease immediately while DB is still open.
+	replica1.stopHAWorkers()
+	assert.Equal(t, int64(0), replica1.HAWorkerMetrics().Stats().ActiveLeasedWorkers)
+
+	held2, acquired, err := replica2.HALeaseManager().Acquire(ctx, haworker.TaskDomainValidationCleanup, 5*time.Second)
+	require.NoError(t, err)
+	require.True(t, acquired, "replica2 must acquire released lease immediately after replica1 stopHAWorkers")
+	assert.Equal(t, replica2.HAInstanceID(), held2.OwnerID)
+	assert.Equal(t, lease.FencingToken(2), held2.FencingToken)
+	require.NoError(t, replica2.HALeaseManager().Release(ctx, held2))
 }

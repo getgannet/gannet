@@ -22,23 +22,34 @@ type exposeReaper struct {
 
 // StartExposeReaper starts a background goroutine that reaps expired ephemeral services from the DB.
 func (r *exposeReaper) StartExposeReaper(ctx context.Context) {
-	go func() {
-		// start with a random delay
-		rn := rand.IntN(10)
-		time.Sleep(time.Duration(rn) * time.Second)
+	go r.RunExposeReaper(ctx)
+}
 
-		ticker := time.NewTicker(exposeReapInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				r.reapExpiredExposes(ctx)
-			}
+// RunExposeReaper runs the ephemeral-service reap loop synchronously until ctx is cancelled.
+func (r *exposeReaper) RunExposeReaper(ctx context.Context) {
+	// Start with a bounded random delay so replicas do not synchronize.
+	rn := rand.IntN(10)
+	if rn > 0 {
+		delay := time.NewTimer(time.Duration(rn) * time.Second)
+		select {
+		case <-ctx.Done():
+			delay.Stop()
+			return
+		case <-delay.C:
 		}
-	}()
+	}
+
+	ticker := time.NewTicker(exposeReapInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.reapExpiredExposes(ctx)
+		}
+	}
 }
 
 func (r *exposeReaper) reapExpiredExposes(ctx context.Context) {

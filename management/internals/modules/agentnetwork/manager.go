@@ -1384,25 +1384,29 @@ func redactAdminDetail(rows []*types.AgentNetworkAccessLog) {
 // AccessLogRetentionDays, and the consumption counters of deleted accounts.
 // Usage records are never swept. A non-positive interval defaults to 24h.
 func (m *managerImpl) StartAccessLogCleanup(ctx context.Context, cleanupIntervalHours int) {
+	go m.RunAccessLogCleanup(ctx, cleanupIntervalHours)
+}
+
+// RunAccessLogCleanup runs the periodic agent-network access-log and deleted
+// account consumption cleanup synchronously until ctx is cancelled.
+func (m *managerImpl) RunAccessLogCleanup(ctx context.Context, cleanupIntervalHours int) {
 	if cleanupIntervalHours <= 0 {
 		cleanupIntervalHours = 24
 	}
 	interval := time.Duration(cleanupIntervalHours) * time.Hour
 
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 
-		m.cleanupOnce(ctx) // run once on startup
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				m.cleanupOnce(ctx)
-			}
+	m.cleanupOnce(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.cleanupOnce(ctx)
 		}
-	}()
+	}
 }
 
 func (m *managerImpl) cleanupOnce(ctx context.Context) {
