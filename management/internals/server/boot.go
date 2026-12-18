@@ -26,6 +26,7 @@ import (
 	flowproto "github.com/netbirdio/netbird/flow/proto"
 	"github.com/netbirdio/netbird/formatter/hook"
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
+	edrmanager "github.com/netbirdio/netbird/management/internals/modules/edr/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
 	notificationsmanager "github.com/netbirdio/netbird/management/internals/modules/notifications/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
@@ -237,6 +238,12 @@ func (s *BaseServer) APIHandler() http.Handler {
 	_ = CreateNamed(s, "http_notifications", func() http.Handler {
 		apiRouter := s.ApiRouter()
 		notificationsmanager.RegisterEndpoints(apiRouter, s.NotificationsManager())
+		return apiRouter
+	})
+
+	_ = CreateNamed(s, "http_edr", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		edrmanager.RegisterEndpoints(apiRouter, s.EDRManager())
 		return apiRouter
 	})
 

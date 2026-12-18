@@ -88,6 +88,7 @@ type BaseServer struct {
 	proxyAuthClose    func()
 	domainCleanupStop func()
 	notificationsStop func()
+	edrStop           func()
 	trafficFlowStop   func()
 
 	// grpcExtensions holds additional gRPC services, interceptors, and shutdown
@@ -372,6 +373,9 @@ func (s *BaseServer) Stop() error {
 	cancelHooks()
 	if s.notificationsStop != nil {
 		s.notificationsStop()
+	}
+	if s.edrStop != nil {
+		s.edrStop()
 	}
 	if s.trafficFlowStop != nil {
 		s.trafficFlowStop()
