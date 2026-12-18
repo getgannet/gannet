@@ -14,6 +14,7 @@ const (
 	Dns               Module = "dns"
 	Nameservers       Module = "nameservers"
 	Events            Module = "events"
+	TrafficEvents     Module = "traffic_events"
 	Policies          Module = "policies"
 	Routes            Module = "routes"
 	Users             Module = "users"
@@ -45,6 +46,7 @@ var All = map[Module]struct{}{
 	Dns:               {},
 	Nameservers:       {},
 	Events:            {},
+	TrafficEvents:     {},
 	Policies:          {},
 	Routes:            {},
 	Users:             {},

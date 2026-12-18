@@ -137,3 +137,47 @@ func TestGetPermissionsByRoleIncludesSubmodules(t *testing.T) {
 	require.True(t, ok, "permissions map should contain the providers submodule")
 	assert.True(t, providers[operations.Delete], "admin should delete on the providers submodule")
 }
+
+func TestTrafficEventsModulePermissions(t *testing.T) {
+	manager := NewManager(nil)
+	ctx := context.Background()
+	allOperations := []operations.Operation{operations.Read, operations.Create, operations.Update, operations.Delete}
+
+	for _, role := range []types.UserRole{types.UserRoleOwner, types.UserRoleAdmin} {
+		rp := roles.RolesMap[role]
+		for _, op := range allOperations {
+			assert.True(t, manager.ValidateRoleModuleAccess(ctx, "account", rp, modules.TrafficEvents, op),
+				"role %s must have %s on traffic_events", role, op)
+		}
+	}
+
+	auditor := roles.RolesMap[types.UserRoleAuditor]
+	assert.True(t, manager.ValidateRoleModuleAccess(ctx, "account", auditor, modules.TrafficEvents, operations.Read),
+		"auditor must have read on traffic_events")
+	for _, op := range []operations.Operation{operations.Create, operations.Update, operations.Delete} {
+		assert.False(t, manager.ValidateRoleModuleAccess(ctx, "account", auditor, modules.TrafficEvents, op),
+			"auditor must not have %s on traffic_events", op)
+	}
+
+	deniedRoles := []types.UserRole{
+		types.UserRoleUser,
+		types.UserRoleNetworkAdmin,
+		types.UserRoleAgentNetworkAdmin,
+		types.UserRoleUsageViewer,
+		types.UserRoleBillingAdmin,
+	}
+	for _, role := range deniedRoles {
+		rp := roles.RolesMap[role]
+		for _, op := range allOperations {
+			assert.False(t, manager.ValidateRoleModuleAccess(ctx, "account", rp, modules.TrafficEvents, op),
+				"role %s must not have %s on traffic_events", role, op)
+		}
+	}
+
+	auditorPerms, err := manager.GetPermissionsByRole(ctx, types.UserRoleAuditor)
+	require.NoError(t, err)
+	tePerms, ok := auditorPerms[modules.TrafficEvents]
+	require.True(t, ok, "GetPermissionsByRole must include traffic_events")
+	assert.True(t, tePerms[operations.Read])
+	assert.False(t, tePerms[operations.Update])
+}

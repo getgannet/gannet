@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 
 	"github.com/netbirdio/netbird/encryption"
+	flowproto "github.com/netbirdio/netbird/flow/proto"
 	"github.com/netbirdio/netbird/formatter/hook"
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
 	notificationsmanager "github.com/netbirdio/netbird/management/internals/modules/notifications/manager"
@@ -31,6 +32,7 @@ import (
 	proxyactivity "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/activity"
 	proxyactivitymanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/activity/manager"
 	rpservice "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
+	trafficflowmanager "github.com/netbirdio/netbird/management/internals/modules/trafficflow/manager"
 	networkmapdb "github.com/netbirdio/netbird/management/internals/network_map_db"
 	networkmapdbfactory "github.com/netbirdio/netbird/management/internals/network_map_db/factory"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
@@ -235,6 +237,12 @@ func (s *BaseServer) APIHandler() http.Handler {
 		return apiRouter
 	})
 
+	_ = CreateNamed(s, "http_traffic_flow", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		trafficflowmanager.RegisterEndpoints(apiRouter, s.TrafficFlowManager())
+		return apiRouter
+	})
+
 	_ = CreateNamed(s, "http_mcp", func() http.Handler {
 		apiRouter := s.ApiRouter()
 		if err := s.registerMCPEndpoints(apiRouter); err != nil {
@@ -342,6 +350,9 @@ func (s *BaseServer) GRPCServer() *grpc.Server {
 
 		mgmtProto.RegisterProxyServiceServer(gRPCAPIHandler, s.ReverseProxyGRPCServer())
 		log.Info("ProxyService registered on gRPC server")
+
+		flowproto.RegisterFlowServiceServer(gRPCAPIHandler, s.TrafficFlowManager().GRPCServer())
+		log.Info("FlowService registered on gRPC server")
 
 		// Register services contributed by external modules via the extension seam.
 		registerExtensions(gRPCAPIHandler, s.grpcExtensions)

@@ -1,0 +1,222 @@
+package manager
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/netbirdio/netbird/management/internals/modules/trafficflow"
+	"github.com/netbirdio/netbird/management/server/permissions"
+	"github.com/netbirdio/netbird/management/server/types"
+	"github.com/netbirdio/netbird/shared/management/status"
+)
+
+func TestManager_ExtraSettingsPersistenceAndChangeCallback(t *testing.T) {
+	ctx := context.Background()
+	repo, sqlStore := newTestSQLiteRepo(t)
+	permMgr := permissions.NewManager(sqlStore)
+
+	mgr := NewManager(repo, sqlStore, permMgr, nil, Config{
+		ReceiverURL:   "https://mgmt.example.com:443",
+		SigningSecret: "mgr-test-secret",
+		FlowInterval:  30 * time.Second,
+		RetentionDays: -1,
+	})
+	defer mgr.Close()
+
+	var changeNotifications atomic.Int32
+	mgr.SetOnFlowSettingsChanged(func(_ context.Context, accountID string) {
+		if accountID == "acc-settings" {
+			changeNotifications.Add(1)
+		}
+	})
+
+	extraMgr := mgr.ExtraSettingsManager()
+
+	// Initial state is disabled.
+	got, err := extraMgr.GetExtraSettings(ctx, "acc-settings")
+	require.NoError(t, err)
+	assert.False(t, got.FlowEnabled)
+	assert.Empty(t, got.FlowGroups)
+
+	// Enabling flow settings persists and returns changed=true.
+	changed, err := extraMgr.UpdateExtraSettings(ctx, "acc-settings", "user-1", &types.ExtraSettings{
+		FlowEnabled:              true,
+		FlowGroups:               []string{"grp-2", "grp-1", "grp-1"},
+		FlowPacketCounterEnabled: true,
+		FlowENCollectionEnabled:  true,
+		FlowDnsCollectionEnabled: true,
+		UserEmailMappingEnabled:  true,
+	})
+	require.NoError(t, err)
+	assert.True(t, changed)
+
+	require.Eventually(t, func() bool {
+		return changeNotifications.Load() == 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	got, err = extraMgr.GetExtraSettings(ctx, "acc-settings")
+	require.NoError(t, err)
+	assert.True(t, got.FlowEnabled)
+	assert.Equal(t, []string{"grp-1", "grp-2"}, got.FlowGroups)
+	assert.True(t, got.FlowPacketCounterEnabled)
+	assert.True(t, got.FlowENCollectionEnabled)
+	assert.True(t, got.FlowDnsCollectionEnabled)
+	assert.True(t, got.UserEmailMappingEnabled)
+
+	// Re-applying identical settings is a no-op (changed=false).
+	changed, err = extraMgr.UpdateExtraSettings(ctx, "acc-settings", "user-1", &types.ExtraSettings{
+		FlowEnabled:              true,
+		FlowGroups:               []string{"grp-1", "grp-2"},
+		FlowPacketCounterEnabled: true,
+		FlowENCollectionEnabled:  true,
+		FlowDnsCollectionEnabled: true,
+		UserEmailMappingEnabled:  true,
+	})
+	require.NoError(t, err)
+	assert.False(t, changed)
+
+	// DeleteAccountData clears persisted settings and events.
+	require.NoError(t, mgr.DeleteAccountData(ctx, "acc-settings"))
+	got, err = extraMgr.GetExtraSettings(ctx, "acc-settings")
+	require.NoError(t, err)
+	assert.False(t, got.FlowEnabled)
+}
+
+func TestManager_BuildFlowConfig(t *testing.T) {
+	repo, sqlStore := newTestSQLiteRepo(t)
+	permMgr := permissions.NewManager(sqlStore)
+
+	mgr := NewManager(repo, sqlStore, permMgr, nil, Config{
+		ReceiverURL:   "https://flow.example.com:443",
+		SigningSecret: "flow-signing-secret",
+		FlowInterval:  45 * time.Second,
+		TokenTTL:      time.Hour,
+		RetentionDays: -1,
+	})
+	defer mgr.Close()
+
+	signer, err := trafficflow.NewTokenSigner("flow-signing-secret", time.Hour)
+	require.NoError(t, err)
+
+	t.Run("disabled when extraSettings is nil or FlowEnabled is false", func(t *testing.T) {
+		fc := mgr.BuildFlowConfig("acc-1", "peer-1", []string{"grp-1"}, nil)
+		require.NotNil(t, fc)
+		assert.False(t, fc.Enabled)
+		require.NotNil(t, fc.Interval)
+		assert.Equal(t, 45*time.Second, fc.Interval.AsDuration())
+		assert.Empty(t, fc.TokenPayload)
+		assert.Empty(t, fc.TokenSignature)
+
+		fc = mgr.BuildFlowConfig("acc-1", "peer-1", []string{"grp-1"}, &types.ExtraSettings{FlowEnabled: false})
+		assert.False(t, fc.Enabled)
+		require.NotNil(t, fc.Interval)
+	})
+
+	t.Run("enabled for all peers when FlowGroups is empty", func(t *testing.T) {
+		fc := mgr.BuildFlowConfig("acc-1", "peer-1", nil, &types.ExtraSettings{
+			FlowEnabled:              true,
+			FlowPacketCounterEnabled: true,
+			FlowENCollectionEnabled:  true,
+			FlowDnsCollectionEnabled: true,
+		})
+		require.NotNil(t, fc)
+		assert.True(t, fc.Enabled)
+		assert.Equal(t, "https://flow.example.com:443", fc.Url)
+		assert.True(t, fc.Counters)
+		assert.True(t, fc.ExitNodeCollection)
+		assert.True(t, fc.DnsCollection)
+		require.NotNil(t, fc.Interval)
+		assert.Equal(t, 45*time.Second, fc.Interval.AsDuration())
+
+		header := fmt.Sprintf("Bearer %s.%s", fc.TokenSignature, fc.TokenPayload)
+		claims, err := signer.VerifyAuthorizationHeader(header, time.Now())
+		require.NoError(t, err)
+		assert.Equal(t, trafficflow.AccountID("acc-1"), claims.AccountID)
+		assert.Equal(t, trafficflow.PeerID("peer-1"), claims.PeerID)
+	})
+
+	t.Run("scoped to FlowGroups", func(t *testing.T) {
+		extra := &types.ExtraSettings{
+			FlowEnabled: true,
+			FlowGroups:  []string{"grp-eng"},
+		}
+		inGroup := mgr.BuildFlowConfig("acc-1", "peer-1", []string{"grp-all", "grp-eng"}, extra)
+		assert.True(t, inGroup.Enabled)
+		assert.NotEmpty(t, inGroup.TokenSignature)
+
+		outOfGroup := mgr.BuildFlowConfig("acc-1", "peer-2", []string{"grp-all"}, extra)
+		assert.False(t, outOfGroup.Enabled)
+		assert.Empty(t, outOfGroup.TokenSignature)
+		require.NotNil(t, outOfGroup.Interval)
+	})
+
+	t.Run("fails closed when signing key or receiver URL is missing", func(t *testing.T) {
+		noKeyMgr := NewManager(repo, sqlStore, permMgr, nil, Config{
+			ReceiverURL:   "https://flow.example.com:443",
+			SigningSecret: "",
+			RetentionDays: -1,
+		})
+		defer noKeyMgr.Close()
+		fc := noKeyMgr.BuildFlowConfig("acc-1", "peer-1", nil, &types.ExtraSettings{FlowEnabled: true})
+		assert.False(t, fc.Enabled)
+		assert.Empty(t, fc.TokenPayload)
+
+		noURLMgr := NewManager(repo, sqlStore, permMgr, nil, Config{
+			ReceiverURL:   "",
+			SigningSecret: "secret",
+			RetentionDays: -1,
+		})
+		defer noURLMgr.Close()
+		fc = noURLMgr.BuildFlowConfig("acc-1", "peer-1", nil, &types.ExtraSettings{FlowEnabled: true})
+		assert.False(t, fc.Enabled)
+		assert.Empty(t, fc.TokenPayload)
+	})
+}
+
+func TestManager_ListTrafficEvents_RBACFailClosed(t *testing.T) {
+	ctx := context.Background()
+	repo, sqlStore := newTestSQLiteRepo(t)
+
+	accountID := "acc-rbac"
+	for _, u := range []*types.User{
+		{Id: "user-owner", AccountID: accountID, Role: types.UserRoleOwner},
+		{Id: "user-admin", AccountID: accountID, Role: types.UserRoleAdmin},
+		{Id: "user-auditor", AccountID: accountID, Role: types.UserRoleAuditor},
+		{Id: "user-regular", AccountID: accountID, Role: types.UserRoleUser},
+		{Id: "user-netadmin", AccountID: accountID, Role: types.UserRoleNetworkAdmin},
+	} {
+		require.NoError(t, sqlStore.SaveUser(ctx, u))
+	}
+
+	permMgr := permissions.NewManager(sqlStore)
+	mgr := NewManager(repo, sqlStore, permMgr, nil, Config{SigningSecret: "sec", RetentionDays: -1})
+	defer mgr.Close()
+
+	for _, allowedUser := range []string{"user-owner", "user-admin", "user-auditor"} {
+		_, _, err := mgr.ListTrafficEvents(ctx, accountID, allowedUser, trafficflow.TrafficEventFilter{})
+		require.NoError(t, err, "user %s should be allowed to read traffic events", allowedUser)
+	}
+
+	for _, deniedUser := range []string{"user-regular", "user-netadmin"} {
+		_, _, err := mgr.ListTrafficEvents(ctx, accountID, deniedUser, trafficflow.TrafficEventFilter{})
+		require.Error(t, err, "user %s must be denied", deniedUser)
+		sErr, ok := status.FromError(err)
+		require.True(t, ok)
+		assert.Equal(t, status.PermissionDenied, sErr.Type())
+	}
+
+	// Nil permissions manager must fail closed.
+	nilPermMgr := NewManager(repo, sqlStore, nil, nil, Config{SigningSecret: "sec", RetentionDays: -1})
+	defer nilPermMgr.Close()
+	_, _, err := nilPermMgr.ListTrafficEvents(ctx, accountID, "user-owner", trafficflow.TrafficEventFilter{})
+	require.Error(t, err)
+	sErr, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, status.PermissionDenied, sErr.Type())
+}

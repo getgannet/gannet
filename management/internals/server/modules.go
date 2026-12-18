@@ -3,10 +3,9 @@ package server
 import (
 	"context"
 	"os"
+	"sync"
 
 	log "github.com/sirupsen/logrus"
-
-	"github.com/netbirdio/management-integrations/integrations"
 
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
@@ -19,10 +18,13 @@ import (
 	proxymanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/proxy/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
 	nbreverseproxy "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service/manager"
+	"github.com/netbirdio/netbird/management/internals/modules/trafficflow"
+	trafficflowmanager "github.com/netbirdio/netbird/management/internals/modules/trafficflow/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/zones"
 	zonesManager "github.com/netbirdio/netbird/management/internals/modules/zones/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/zones/records"
 	recordsManager "github.com/netbirdio/netbird/management/internals/modules/zones/records/manager"
+	nbgrpc "github.com/netbirdio/netbird/management/internals/shared/grpc"
 	"github.com/netbirdio/netbird/management/server"
 	"github.com/netbirdio/netbird/management/server/account"
 	"github.com/netbirdio/netbird/management/server/geolocation"
@@ -74,7 +76,7 @@ func (s *BaseServer) UsersManager() users.Manager {
 
 func (s *BaseServer) SettingsManager() settings.Manager {
 	return Create(s, func() settings.Manager {
-		extraSettingsManager := integrations.NewManager(s.EventStore())
+		extraSettingsManager := s.TrafficFlowManager().ExtraSettingsManager()
 
 		idpConfig := settings.IdpConfig{}
 		if s.Config.EmbeddedIdP != nil && s.Config.EmbeddedIdP.Enabled {
@@ -111,6 +113,12 @@ func (s *BaseServer) AccountManager() account.Manager {
 			notifMgr := s.NotificationsManager()
 			accountManager.AddEventHook(notifMgr.NotifyEvent)
 			accountManager.AddAccountDeletionHook(notifMgr.DeleteAccountChannels)
+
+			tfMgr := s.TrafficFlowManager()
+			accountManager.AddAccountDeletionHook(tfMgr.DeleteAccountData)
+			if secretsMgr, ok := s.SecretsManager().(*nbgrpc.TimeBasedAuthSecretsManager); ok {
+				tfMgr.SetOnFlowSettingsChanged(secretsMgr.PushFlowConfig)
+			}
 		})
 
 		return accountManager
@@ -270,6 +278,26 @@ func (s *BaseServer) NotificationsManager() notifications.Manager {
 		mgr := notificationsmanager.NewManager(repo, s.PermissionsManager(), s.AccountManager(), cfg)
 		s.notificationsStop = mgr.Close
 		s.OnStop(mgr.Close)
+		return mgr
+	})
+}
+
+// TrafficFlowManager returns the traffic-flow logging and gRPC receiver manager backed by the shared DB connection.
+func (s *BaseServer) TrafficFlowManager() trafficflow.Manager {
+	return Create(s, func() trafficflow.Manager {
+		repo := trafficflowmanager.NewRepository(s.DBConn())
+		cfg := trafficflowmanager.ConfigFromEnv(s.Config, s.mgmtPort)
+		mgr := trafficflowmanager.NewManager(repo, s.Store(), s.PermissionsManager(), s.GeoLocationManager(), cfg)
+		restore := nbgrpc.SetFlowConfigProvider(mgr)
+		var stopOnce sync.Once
+		stop := func() {
+			stopOnce.Do(func() {
+				restore()
+				mgr.Close()
+			})
+		}
+		s.trafficFlowStop = stop
+		s.OnStop(stop)
 		return mgr
 	})
 }

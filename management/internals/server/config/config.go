@@ -61,6 +61,8 @@ type Config struct {
 
 	SMTP *SMTPConfig
 
+	TrafficFlow *TrafficFlowConfig
+
 	// disable default all-to-all policy
 	DisableDefaultPolicy bool
 
@@ -259,4 +261,17 @@ type SMTPConfig struct {
 	Password string
 	From     string
 	TLS      *bool
+}
+
+// TrafficFlowConfig holds optional settings for traffic-flow event collection and retention.
+// Environment variables (NB_FLOW_RECEIVER_URL, NB_TRAFFIC_EVENTS_RETENTION_DAYS,
+// NB_TRAFFIC_EVENTS_CLEANUP_INTERVAL_HOURS, NB_FLOW_INTERVAL, NB_FLOW_TOKEN_TTL,
+// NB_TRAFFIC_EVENTS_QUEUE_SIZE) take precedence over values here.
+type TrafficFlowConfig struct {
+	ReceiverURL          string
+	RetentionDays        int
+	CleanupIntervalHours int
+	Interval             util.Duration
+	TokenTTL             util.Duration
+	QueueSize            int
 }

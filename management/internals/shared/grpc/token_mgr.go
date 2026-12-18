@@ -13,7 +13,6 @@ import (
 	log "github.com/sirupsen/logrus"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
-	integrationsConfig "github.com/netbirdio/management-integrations/integrations/config"
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
 	"github.com/netbirdio/netbird/management/server/groups"
@@ -50,6 +49,7 @@ type TimeBasedAuthSecretsManager struct {
 	groupsManager   groups.Manager
 	turnCancelMap   map[string]chan struct{}
 	relayCancelMap  map[string]chan struct{}
+	activePeers     map[string]activePeerSession
 	wgKey           wgtypes.Key
 	peerAuthCfg     nbconfig.PeerAuth
 	peerAuth        *peerAuthIssuer
@@ -61,6 +61,11 @@ type Token auth.Token
 type PeerAuthKeys struct {
 	WGPubKey   string
 	AuthPubKey string
+}
+
+type activePeerSession struct {
+	accountID string
+	keys      PeerAuthKeys
 }
 
 // SecretsManagerOption configures optional TimeBasedAuthSecretsManager behavior.
@@ -89,6 +94,7 @@ func NewTimeBasedAuthSecretsManager(updateManager network_map.PeersUpdateManager
 		relayCfg:        relayCfg,
 		turnCancelMap:   make(map[string]chan struct{}),
 		relayCancelMap:  make(map[string]chan struct{}),
+		activePeers:     make(map[string]activePeerSession),
 		settingsManager: settingsManager,
 		groupsManager:   groupsManager,
 		wgKey:           key,
@@ -189,6 +195,7 @@ func (m *TimeBasedAuthSecretsManager) CancelRefresh(peerID string) {
 	defer m.mux.Unlock()
 	m.cancelTURN(peerID)
 	m.cancelRelay(peerID)
+	delete(m.activePeers, peerID)
 }
 
 // SetupRefresh starts peer credentials refresh
@@ -198,6 +205,7 @@ func (m *TimeBasedAuthSecretsManager) SetupRefresh(ctx context.Context, accountI
 
 	m.cancelTURN(peerID)
 	m.cancelRelay(peerID)
+	m.activePeers[peerID] = activePeerSession{accountID: accountID, keys: keys}
 
 	if m.turnCfg != nil && m.turnCfg.TimeBasedCredentials {
 		turnCancel := make(chan struct{}, 1)
@@ -378,8 +386,86 @@ func (m *TimeBasedAuthSecretsManager) extendNetbirdConfig(ctx context.Context, p
 		log.WithContext(ctx).Errorf("failed to get peer groups: %v", err)
 	}
 
-	extendedConfig := integrationsConfig.ExtendNetBirdConfig(peerID, peerGroups, update.NetbirdConfig, extraSettings)
+	extendedConfig := extendNetBirdConfig(accountID, peerID, peerGroups, update.NetbirdConfig, extraSettings)
 	update.NetbirdConfig = extendedConfig
+}
+
+// PushFlowConfig pushes an updated NetbirdConfig (preserving active TURN and Relay credentials)
+// to all currently connected peers of accountID after flow settings change.
+func (m *TimeBasedAuthSecretsManager) PushFlowConfig(ctx context.Context, accountID string) {
+	if m.updateManager == nil {
+		return
+	}
+
+	type peerEntry struct {
+		peerID string
+		keys   PeerAuthKeys
+	}
+	m.mux.Lock()
+	var targets []peerEntry
+	for peerID, session := range m.activePeers {
+		if session.accountID == accountID {
+			targets = append(targets, peerEntry{peerID: peerID, keys: session.keys})
+		}
+	}
+	m.mux.Unlock()
+
+	for _, target := range targets {
+		m.pushFlowConfigToPeer(ctx, accountID, target.peerID, target.keys)
+	}
+}
+
+func (m *TimeBasedAuthSecretsManager) pushFlowConfigToPeer(ctx context.Context, accountID, peerID string, keys PeerAuthKeys) {
+	nbConfig := &proto.NetbirdConfig{}
+
+	if m.turnCfg != nil && len(m.turnCfg.Turns) > 0 {
+		var turnToken *Token
+		if m.turnCfg.TimeBasedCredentials && m.turnHmacToken != nil {
+			var err error
+			turnToken, err = m.GenerateTurnToken()
+			if err != nil {
+				log.WithContext(ctx).Errorf("generate TURN token for flow config push to peer %s: %v", peerID, err)
+			}
+		}
+		for _, host := range m.turnCfg.Turns {
+			username, password := host.Username, host.Password
+			if turnToken != nil {
+				username, password = turnToken.Payload, turnToken.Signature
+			}
+			nbConfig.Turns = append(nbConfig.Turns, &proto.ProtectedHostConfig{
+				HostConfig: &proto.HostConfig{
+					Uri:      host.URI,
+					Protocol: ToResponseProto(host.Proto),
+				},
+				User:     username,
+				Password: password,
+			})
+		}
+	}
+
+	authToken := m.authTokenOrLog(ctx, peerID, keys)
+	if m.relayCfg != nil && len(m.relayCfg.Addresses) > 0 {
+		relay := &proto.RelayConfig{Urls: m.relayCfg.Addresses}
+		if authToken == nil {
+			token, err := m.GenerateRelayToken()
+			if err != nil {
+				log.WithContext(ctx).Errorf("generate relay token for flow config push to peer %s: %v", peerID, err)
+				return
+			}
+			relay.TokenPayload = token.Payload
+			relay.TokenSignature = token.Signature
+		}
+		nbConfig.Relay = relay
+	}
+
+	update := &proto.SyncResponse{NetbirdConfig: nbConfig}
+	m.extendNetbirdConfig(ctx, peerID, accountID, update)
+	setAuthToken(update.NetbirdConfig, authToken)
+
+	m.updateManager.SendUpdate(ctx, peerID, &network_map.UpdateMessage{
+		Update:      update,
+		MessageType: network_map.MessageTypeControlConfig,
+	})
 }
 
 // authTokenOrLog returns the peer's auth token, or nil to fall back to the legacy relay token.
