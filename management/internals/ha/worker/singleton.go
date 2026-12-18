@@ -21,6 +21,9 @@ const (
 var (
 	// ErrWorkerStopped indicates Start was called on a worker or registry that was already stopped.
 	ErrWorkerStopped = errors.New("HA worker already stopped")
+
+	// ErrRegistryStarted indicates Register was called on a registry after StartAll.
+	ErrRegistryStarted = errors.New("HA worker registry already started")
 )
 
 // SingletonConfig configures a named singleton HA worker backed by a PostgreSQL lease.
@@ -167,16 +170,16 @@ func (w *SingletonWorker) Start(ctx context.Context) error {
 }
 
 // Stop cancels the worker loop, waits for in-flight work to exit, and releases
-// any held lease cleanly. Stop is idempotent.
+// any held lease cleanly. Stop is idempotent and concurrent callers wait until
+// teardown completes.
 func (w *SingletonWorker) Stop() {
 	w.mu.Lock()
-	if w.stopped {
-		w.mu.Unlock()
-		return
+	var cancel context.CancelFunc
+	if !w.stopped {
+		w.stopped = true
+		cancel = w.cancel
+		w.cancel = nil
 	}
-	w.stopped = true
-	cancel := w.cancel
-	w.cancel = nil
 	w.mu.Unlock()
 
 	if cancel != nil {
@@ -235,10 +238,11 @@ type Registry struct {
 	mgr     *lease.Manager
 	metrics *Metrics
 
-	mu      sync.Mutex
-	workers map[lease.TaskName]*SingletonWorker
-	started bool
-	stopped bool
+	mu       sync.Mutex
+	workers  map[lease.TaskName]*SingletonWorker
+	started  bool
+	stopped  bool
+	stopDone chan struct{}
 }
 
 // NewRegistry creates a Registry backed by mgr and optional metrics.
@@ -300,6 +304,9 @@ func (r *Registry) addWorker(w *SingletonWorker) error {
 	if r.stopped {
 		return ErrWorkerStopped
 	}
+	if r.started {
+		return ErrRegistryStarted
+	}
 	if _, exists := r.workers[w.TaskName()]; exists {
 		return fmt.Errorf("duplicate HA singleton worker %s", w.TaskName())
 	}
@@ -341,20 +348,26 @@ func (r *Registry) StartAll(ctx context.Context) error {
 }
 
 // StopAll stops all registered workers concurrently, waiting for every worker
-// to exit and release its PostgreSQL lease. StopAll is idempotent.
+// to exit and release its PostgreSQL lease. StopAll is idempotent and concurrent
+// callers block until teardown completes.
 func (r *Registry) StopAll() {
 	r.mu.Lock()
 	if r.stopped {
+		done := r.stopDone
 		r.mu.Unlock()
+		<-done
 		return
 	}
 	r.stopped = true
+	done := make(chan struct{})
+	r.stopDone = done
 	list := make([]*SingletonWorker, 0, len(r.workers))
 	for _, w := range r.workers {
 		list = append(list, w)
 	}
 	r.mu.Unlock()
 
+	defer close(done)
 	stopWorkersParallel(list)
 }
 

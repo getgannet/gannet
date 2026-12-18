@@ -307,7 +307,7 @@ func (m *Manager) Renew(ctx context.Context, lease Lease, ttl time.Duration) (Le
 		return nil
 	})
 	if err != nil {
-		if m.observer != nil {
+		if m.observer != nil && !errors.Is(err, context.Canceled) && ctx.Err() != context.Canceled {
 			m.observer.OnRenewFailed(ctx, lease.TaskName, err)
 		}
 		return Lease{}, err
@@ -361,7 +361,7 @@ func (m *Manager) Release(ctx context.Context, lease Lease) error {
 // still active with its exact owner and fencing token. Call this in the same
 // transaction as a non-idempotent write to fence off stale owners.
 func (m *Manager) VerifyFencing(ctx context.Context, tx *db.Tx, lease Lease) error {
-	if lease.TaskName == "" || lease.FencingToken <= 0 || lease.OwnerID == "" {
+	if lease.TaskName == "" || lease.FencingToken <= 0 || lease.OwnerID == "" || lease.OwnerID != m.ownerID {
 		if m.observer != nil {
 			m.observer.OnFencingRejected(ctx, lease)
 		}
@@ -369,19 +369,13 @@ func (m *Manager) VerifyFencing(ctx context.Context, tx *db.Tx, lease Lease) err
 	}
 
 	gormDB := m.conn.DB(tx).WithContext(ctx)
-	now, err := m.currentTime(gormDB)
-	if err != nil {
-		return fmt.Errorf("read current time: %w", err)
-	}
-
-	query := gormDB.Where("task_name = ? AND owner_id = ? AND fencing_token = ? AND expires_at > ?",
-		string(lease.TaskName), string(lease.OwnerID), int64(lease.FencingToken), now)
+	query := gormDB.Where("task_name = ?", string(lease.TaskName))
 	if tx != nil && m.conn.Engine() == db.PostgresStoreEngine {
 		query = query.Clauses(clause.Locking{Strength: "SHARE"})
 	}
 
 	var existing WorkerLease
-	err = query.Take(&existing).Error
+	err := query.Take(&existing).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		if m.observer != nil {
 			m.observer.OnFencingRejected(ctx, lease)
@@ -390,6 +384,22 @@ func (m *Manager) VerifyFencing(ctx context.Context, tx *db.Tx, lease Lease) err
 	}
 	if err != nil {
 		return fmt.Errorf("verify fencing for %s: %w", lease.TaskName, err)
+	}
+
+	// Read clock_timestamp() after acquiring FOR SHARE so any lock wait time
+	// is accounted for before checking expiry.
+	now, err := m.currentTime(gormDB)
+	if err != nil {
+		return fmt.Errorf("read current time after lock: %w", err)
+	}
+
+	if existing.OwnerID != string(m.ownerID) ||
+		existing.FencingToken != int64(lease.FencingToken) ||
+		!existing.ExpiresAt.After(now) {
+		if m.observer != nil {
+			m.observer.OnFencingRejected(ctx, lease)
+		}
+		return ErrLeaseLost
 	}
 	return nil
 }

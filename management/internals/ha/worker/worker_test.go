@@ -642,3 +642,221 @@ func TestLeasedSchedulerMutualExclusionAndCleanStop(t *testing.T) {
 	schedA.Stop(ctx)
 	schedB.Stop(ctx)
 }
+
+func TestRegistryRejectsRegisterAfterStartAll(t *testing.T) {
+	ctx := context.Background()
+	conn := openWorkerTestConn(t)
+	mgr := newTestLeaseManager(t, conn, nil)
+
+	reg, err := NewRegistry(mgr, nil)
+	require.NoError(t, err)
+
+	_, err = reg.Register(SingletonConfig{TaskName: TaskStaleProxyCleanup}, func(workCtx context.Context, _ lease.Lease) error {
+		<-workCtx.Done()
+		return workCtx.Err()
+	})
+	require.NoError(t, err)
+	require.NoError(t, reg.StartAll(ctx))
+	t.Cleanup(reg.StopAll)
+
+	_, err = reg.Register(SingletonConfig{TaskName: TaskPeerJobReaper}, func(context.Context, lease.Lease) error { return nil })
+	assert.ErrorIs(t, err, ErrRegistryStarted)
+
+	_, err = reg.RegisterPeriodic(SingletonConfig{TaskName: TaskSelfHostedMetrics}, time.Second, false, func(context.Context, lease.Lease) error { return nil })
+	assert.ErrorIs(t, err, ErrRegistryStarted)
+}
+
+func TestRunFencedTxRejectsExpiredLeaseBeforeTakeoverAndWrongOwner(t *testing.T) {
+	ctx := context.Background()
+	conn := openWorkerTestConn(t)
+
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	metricsA, err := NewMetrics(noop.NewMeterProvider().Meter("fencedA"))
+	require.NoError(t, err)
+	metricsB, err := NewMetrics(noop.NewMeterProvider().Meter("fencedB"))
+	require.NoError(t, err)
+
+	mgrA, err := lease.NewManager(conn, lease.NewInstanceID(), lease.WithClock(clock), lease.WithObserver(metricsA))
+	require.NoError(t, err)
+	mgrB, err := lease.NewManager(conn, lease.NewInstanceID(), lease.WithClock(clock), lease.WithObserver(metricsB))
+	require.NoError(t, err)
+
+	heldA, ok, err := mgrA.Acquire(ctx, TaskDomainValidationCleanup, 10*time.Second)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Wrong manager owner must be rejected before running callback.
+	called := false
+	err = RunFencedTx(ctx, conn, mgrB, heldA, func(*db.Tx) error {
+		called = true
+		return nil
+	})
+	assert.ErrorIs(t, err, lease.ErrLeaseLost)
+	assert.False(t, called)
+	assert.Equal(t, int64(1), metricsB.Stats().FencedWritesRejected)
+
+	// Expire A's lease without any standby acquiring it: RunFencedTx must reject.
+	advance(11 * time.Second)
+	err = RunFencedTx(ctx, conn, mgrA, heldA, func(*db.Tx) error {
+		called = true
+		return nil
+	})
+	assert.ErrorIs(t, err, lease.ErrLeaseLost)
+	assert.False(t, called)
+	assert.Equal(t, int64(1), metricsA.Stats().FencedWritesRejected)
+}
+
+func TestConcurrentStopAndStopAllWaitForTeardown(t *testing.T) {
+	ctx := context.Background()
+	conn := openWorkerTestConn(t)
+	mgr := newTestLeaseManager(t, conn, nil)
+
+	t.Run("SingletonWorker concurrent Stop callers wait for exit", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var exited atomic.Bool
+
+		w, err := NewSingletonWorker(mgr, SingletonConfig{
+			TaskName:      TaskExposeReaper,
+			TTL:           5 * time.Second,
+			RenewInterval: 200 * time.Millisecond,
+		}, func(workCtx context.Context, _ lease.Lease) error {
+			close(started)
+			<-workCtx.Done()
+			<-release
+			exited.Store(true)
+			return workCtx.Err()
+		})
+		require.NoError(t, err)
+		require.NoError(t, w.Start(ctx))
+		<-started
+
+		stop1Done := make(chan struct{})
+		stop2Done := make(chan struct{})
+		go func() { w.Stop(); close(stop1Done) }()
+		go func() { w.Stop(); close(stop2Done) }()
+
+		// Neither caller may return while worker teardown is still in flight.
+		select {
+		case <-stop1Done:
+			t.Fatal("first Stop returned before worker exited")
+		case <-stop2Done:
+			t.Fatal("concurrent Stop returned before worker exited")
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		close(release)
+		<-stop1Done
+		<-stop2Done
+		assert.True(t, exited.Load())
+	})
+
+	t.Run("Registry concurrent StopAll callers wait for all workers", func(t *testing.T) {
+		reg, err := NewRegistry(mgr, nil)
+		require.NoError(t, err)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var exited atomic.Bool
+
+		_, err = reg.Register(SingletonConfig{
+			TaskName:      TaskAccessLogCleanup,
+			TTL:           5 * time.Second,
+			RenewInterval: 200 * time.Millisecond,
+		}, func(workCtx context.Context, _ lease.Lease) error {
+			close(started)
+			<-workCtx.Done()
+			<-release
+			exited.Store(true)
+			return workCtx.Err()
+		})
+		require.NoError(t, err)
+		require.NoError(t, reg.StartAll(ctx))
+		<-started
+
+		stop1Done := make(chan struct{})
+		stop2Done := make(chan struct{})
+		go func() { reg.StopAll(); close(stop1Done) }()
+		go func() { reg.StopAll(); close(stop2Done) }()
+
+		select {
+		case <-stop1Done:
+			t.Fatal("first StopAll returned before worker exited")
+		case <-stop2Done:
+			t.Fatal("concurrent StopAll returned before worker exited")
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		close(release)
+		<-stop1Done
+		<-stop2Done
+		assert.True(t, exited.Load())
+	})
+}
+
+func TestLeasedSchedulerScheduleRacingStopDoesNotLeak(t *testing.T) {
+	ctx := context.Background()
+	conn := openWorkerTestConn(t)
+	mgr := newTestLeaseManager(t, conn, nil)
+
+	inner := mgmtserver.NewDefaultScheduler()
+	sched, err := NewLeasedScheduler(inner, mgr, LeasedSchedulerConfig{
+		Namespace:               KeyedNamespacePeerLoginExpiry,
+		TTL:                     2 * time.Second,
+		RenewInterval:           200 * time.Millisecond,
+		ContentionRetryInterval: 20 * time.Millisecond,
+	})
+	require.NoError(t, err)
+
+	// Hammer Schedule concurrently with two concurrent Stop calls.
+	var wg sync.WaitGroup
+	var ranAfterStop atomic.Int32
+	var stopped atomic.Bool
+
+	for i := range 20 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := "acct-race-" + string(rune('a'+idx))
+			sched.Schedule(ctx, 5*time.Millisecond, id, func() (time.Duration, bool) {
+				if stopped.Load() {
+					ranAfterStop.Add(1)
+				}
+				return 5 * time.Millisecond, true
+			})
+		}(i)
+	}
+
+	var stopWg sync.WaitGroup
+	for range 2 {
+		stopWg.Add(1)
+		go func() {
+			defer stopWg.Done()
+			sched.Stop(ctx)
+		}()
+	}
+
+	wg.Wait()
+	stopWg.Wait()
+	stopped.Store(true)
+
+	// No timer may remain running in inner after Stop completes.
+	for i := range 20 {
+		id := "acct-race-" + string(rune('a'+i))
+		assert.False(t, inner.IsSchedulerRunning(id), "timer %s leaked after Stop", id)
+	}
+	time.Sleep(30 * time.Millisecond)
+	assert.Equal(t, int32(0), ranAfterStop.Load(), "no scheduled callback may run after Stop returns")
+}

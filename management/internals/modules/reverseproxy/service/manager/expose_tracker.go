@@ -53,18 +53,29 @@ func (r *exposeReaper) RunExposeReaper(ctx context.Context) {
 }
 
 func (r *exposeReaper) reapExpiredExposes(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	expired, err := r.manager.store.GetExpiredEphemeralServices(ctx, exposeTTL, exposeReapBatch)
 	if err != nil {
-		log.Errorf("failed to get expired ephemeral services: %v", err)
+		if ctx.Err() == nil {
+			log.Errorf("failed to get expired ephemeral services: %v", err)
+		}
 		return
 	}
 
 	for _, svc := range expired {
+		if ctx.Err() != nil {
+			return
+		}
 		log.Infof("reaping expired expose session for peer %s, domain %s", svc.SourcePeer, svc.Domain)
 
 		err := r.manager.deleteExpiredPeerService(ctx, svc.AccountID, svc.SourcePeer, svc.ID)
 		if err == nil {
 			continue
+		}
+		if ctx.Err() != nil {
+			return
 		}
 
 		if s, ok := status.FromError(err); ok && s.ErrorType == status.NotFound {

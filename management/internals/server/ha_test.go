@@ -446,3 +446,76 @@ func TestBaseServerHAWorkerRegistryLifecycleAndImmediateLeaseRelease(t *testing.
 	assert.Equal(t, lease.FencingToken(2), held2.FencingToken)
 	require.NoError(t, replica2.HALeaseManager().Release(ctx, held2))
 }
+
+func TestBaseServerConcurrentStopHAWorkersWaitsForTeardown(t *testing.T) {
+	t.Setenv("NB_ACTIVITY_EVENT_STORE_ENGINE", "postgres")
+	ctx := context.Background()
+	encKey, err := crypt.GenerateKey()
+	require.NoError(t, err)
+
+	conn, err := db.OpenSqliteFile(ctx, t.TempDir(), "ha_concurrent_stop.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	memCache, err := nbcache.NewStore(ctx, time.Minute, time.Minute, 10)
+	require.NoError(t, err)
+	cacheStub := &testHealthCacheStore{Store: memCache}
+	appMetrics, err := telemetry.NewAppMetricsWithMeter(ctx, noop.NewMeterProvider().Meter("test"))
+	require.NoError(t, err)
+
+	srv := NewServer(&Config{
+		NbConfig: &nbconfig.Config{
+			Datadir:                t.TempDir(),
+			DataStoreEncryptionKey: encKey,
+			StoreConfig:            nbconfig.StoreConfig{Engine: types.PostgresStoreEngine},
+			HA: nbconfig.HAConfig{
+				Enabled:       true,
+				NATSEndpoints: "nats://" + closedTCPAddr(t),
+				RedisAddr:     "redis://valkey.internal:6379/0",
+			},
+		},
+	})
+	Inject[*db.Conn](srv, conn)
+	Inject[nbcache.Store](srv, cacheStub)
+	Inject[telemetry.AppMetrics](srv, appMetrics)
+
+	require.NoError(t, srv.initHA(ctx))
+	t.Cleanup(func() { srv.stopHA(context.Background()) })
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var exited atomic.Bool
+
+	_, err = srv.HAWorkerRegistry().Register(haworker.SingletonConfig{
+		TaskName:      haworker.TaskExposeReaper,
+		TTL:           5 * time.Second,
+		RenewInterval: 200 * time.Millisecond,
+	}, func(workCtx context.Context, _ lease.Lease) error {
+		close(started)
+		<-workCtx.Done()
+		<-release
+		exited.Store(true)
+		return workCtx.Err()
+	})
+	require.NoError(t, err)
+	require.NoError(t, srv.HAWorkerRegistry().StartAll(ctx))
+	<-started
+
+	stop1Done := make(chan struct{})
+	stop2Done := make(chan struct{})
+	go func() { srv.stopHAWorkers(); close(stop1Done) }()
+	go func() { srv.stopHAWorkers(); close(stop2Done) }()
+
+	select {
+	case <-stop1Done:
+		t.Fatal("first stopHAWorkers returned before worker teardown completed")
+	case <-stop2Done:
+		t.Fatal("concurrent stopHAWorkers returned before worker teardown completed")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	close(release)
+	<-stop1Done
+	<-stop2Done
+	assert.True(t, exited.Load())
+}

@@ -79,6 +79,7 @@ type Worker struct {
 	dataSource  DataSource
 	connManager ConnManager
 	mcp         func() MCPMetrics
+	endpoint    string
 	startupTime time.Time
 	lastRun     time.Time
 }
@@ -112,7 +113,7 @@ func (w *Worker) Run(ctx context.Context) {
 			return
 		case <-pushTicker.C:
 			err := w.sendMetrics(ctx)
-			if err != nil {
+			if err != nil && ctx.Err() == nil && w.ctx.Err() == nil {
 				log.WithContext(ctx).Error(err)
 			}
 			w.lastRun = time.Now()
@@ -134,8 +135,20 @@ func getMetricsInterval(ctx context.Context) time.Duration {
 	return interval
 }
 
+func (w *Worker) endpointURL() string {
+	if w.endpoint != "" {
+		return w.endpoint
+	}
+	return payloadEndpoint
+}
+
 func (w *Worker) sendMetrics(ctx context.Context) error {
-	apiKey, err := getAPIKey(w.ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	endpoint := w.endpointURL()
+	apiKey, err := getAPIKeyFrom(ctx, endpoint)
 	if err != nil {
 		return err
 	}
@@ -147,9 +160,13 @@ func (w *Worker) sendMetrics(ctx context.Context) error {
 		return err
 	}
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	httpClient := http.Client{}
 
-	exportJobReq, cancelCTX, err := createPostRequest(w.ctx, payloadEndpoint+"/capture/", payloadString)
+	exportJobReq, cancelCTX, err := createPostRequest(ctx, endpoint+"/capture/", payloadString)
 	if err != nil {
 		return fmt.Errorf("unable to create metrics post request %v", err)
 	}
@@ -539,13 +556,13 @@ func (w *Worker) generateProperties(ctx context.Context) properties {
 	return metricsProperties
 }
 
-func getAPIKey(ctx context.Context) (string, error) {
+func getAPIKeyFrom(ctx context.Context, endpoint string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 
 	httpClient := http.Client{}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, payloadEndpoint+"/GetToken", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/GetToken", nil)
 	if err != nil {
 		return "", fmt.Errorf("unable to create request for metrics public api token %v", err)
 	}

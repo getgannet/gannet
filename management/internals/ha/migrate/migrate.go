@@ -134,8 +134,8 @@ func WithSessionLock(ctx context.Context, conn *db.Conn, storeName StoreName, fn
 
 	if conn.Engine() == db.PostgresStoreEngine {
 		lockKey := AdvisoryLockKey(storeName)
-		if _, err := sqlConn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", lockKey); err != nil {
-			return fmt.Errorf("acquire session advisory lock for store %s: %w", storeName, err)
+		if err := acquirePostgresSessionLock(ctx, sqlConn, storeName, lockKey); err != nil {
+			return err
 		}
 		defer unlockPostgresSessionLock(ctx, sqlConn, storeName, lockKey)
 	}
@@ -196,8 +196,8 @@ func WithSessionLockAndLedger(
 
 	if conn.Engine() == db.PostgresStoreEngine {
 		lockKey := AdvisoryLockKey(storeName)
-		if _, err := sqlConn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", lockKey); err != nil {
-			return fmt.Errorf("acquire session advisory lock for store %s: %w", storeName, err)
+		if err := acquirePostgresSessionLock(ctx, sqlConn, storeName, lockKey); err != nil {
+			return err
 		}
 		defer unlockPostgresSessionLock(ctx, sqlConn, storeName, lockKey)
 	}
@@ -307,8 +307,8 @@ func (r *Runner) RunWithBootstrap(ctx context.Context, steps []Step, bootstrap f
 
 	if r.engine == db.PostgresStoreEngine {
 		lockKey := AdvisoryLockKey(r.storeName)
-		if _, err := sqlConn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", lockKey); err != nil {
-			return fmt.Errorf("acquire session advisory lock for store %s: %w", r.storeName, err)
+		if err := acquirePostgresSessionLock(ctx, sqlConn, r.storeName, lockKey); err != nil {
+			return err
 		}
 		defer unlockPostgresSessionLock(ctx, sqlConn, r.storeName, lockKey)
 	}
@@ -492,6 +492,30 @@ func bindGormPool(ctx context.Context, base *gorm.DB, pool gorm.ConnPool) *gorm.
 	tx.Config.ConnPool = pool
 	tx.Statement.ConnPool = pool
 	return tx
+}
+
+// acquirePostgresSessionLock polls pg_try_advisory_lock rather than blocking in
+// pg_advisory_lock. A blocking pg_advisory_lock holds a live virtualxid on the
+// server, which deadlocks (SQLSTATE 40P01) when the lock holder runs CREATE INDEX
+// CONCURRENTLY (which waits for older virtualxids to complete).
+func acquirePostgresSessionLock(ctx context.Context, sqlConn *sql.Conn, storeName StoreName, lockKey int64) error {
+	const pollInterval = 25 * time.Millisecond
+	for {
+		var acquired bool
+		if err := sqlConn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", lockKey).Scan(&acquired); err != nil {
+			return fmt.Errorf("acquire session advisory lock for store %s: %w", storeName, err)
+		}
+		if acquired {
+			return nil
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("acquire session advisory lock for store %s: %w", storeName, ctx.Err())
+		case <-timer.C:
+		}
+	}
 }
 
 func unlockPostgresSessionLock(ctx context.Context, sqlConn *sql.Conn, storeName StoreName, lockKey int64) {

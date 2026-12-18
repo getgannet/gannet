@@ -187,12 +187,6 @@ func (s *LeasedScheduler) Schedule(ctx context.Context, in time.Duration, ID str
 	if job == nil {
 		return
 	}
-	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
-		return
-	}
-	s.mu.Unlock()
 
 	taskName, err := KeyedTaskName(s.cfg.Namespace, ID)
 	if err != nil {
@@ -208,6 +202,11 @@ func (s *LeasedScheduler) Schedule(ctx context.Context, in time.Duration, ID str
 		ReleaseTimeout: s.cfg.ReleaseTimeout,
 	}
 
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
 	s.inner.Schedule(ctx, in, ID, func() (time.Duration, bool) {
 		s.mu.Lock()
 		if s.stopped {
@@ -244,6 +243,7 @@ func (s *LeasedScheduler) Schedule(ctx context.Context, in time.Duration, ID str
 		log.WithContext(s.baseCtx).Warnf("acquire keyed lease %s: %v", taskName, runErr)
 		return s.cfg.ContentionRetryInterval, true
 	})
+	s.mu.Unlock()
 }
 
 // Cancel cancels the scheduled jobs with the given IDs.
@@ -263,17 +263,18 @@ func (s *LeasedScheduler) IsSchedulerRunning(ID string) bool {
 
 // Stop cancels all pending scheduled timers, cancels any in-flight lease
 // renewal contexts, and waits for in-flight callbacks to release their leases.
-// Stop is idempotent.
+// Stop is idempotent and concurrent callers wait until teardown completes.
 func (s *LeasedScheduler) Stop(ctx context.Context) {
 	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
-		return
+	firstStop := !s.stopped
+	if firstStop {
+		s.stopped = true
+		s.inner.CancelAll(ctx)
 	}
-	s.stopped = true
 	s.mu.Unlock()
 
-	s.inner.CancelAll(ctx)
-	s.baseCancel()
+	if firstStop {
+		s.baseCancel()
+	}
 	s.wg.Wait()
 }

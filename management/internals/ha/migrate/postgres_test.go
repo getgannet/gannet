@@ -275,7 +275,6 @@ func TestPostgresMidMigrationKilledConnectionRollsBackAndRecovers(t *testing.T) 
 	require.NoError(t, err)
 
 	backendPIDCh := make(chan int, 1)
-	killAttempted := make(chan struct{})
 	var shouldBlock atomic.Bool
 	shouldBlock.Store(true)
 
@@ -313,7 +312,6 @@ func TestPostgresMidMigrationKilledConnectionRollsBackAndRecovers(t *testing.T) 
 	var terminated bool
 	require.NoError(t, killerConn.DB(nil).Raw("SELECT pg_terminate_backend(?)", pid).Scan(&terminated).Error)
 	require.True(t, terminated, "pg_terminate_backend must kill the active migration backend")
-	close(killAttempted)
 
 	runErr := <-runErrCh
 	require.Error(t, runErr, "killed mid-migration connection must return an error")

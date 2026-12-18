@@ -55,7 +55,7 @@ type haRuntime struct {
 	jobReaper               *hajobs.Reaper
 	serverKey               wgtypes.Key
 	cacheStore              nbcache.Store
-	workersStopped          bool
+	workersStopOnce         sync.Once
 	depsClosed              bool
 	healthStopped           bool
 }
@@ -712,40 +712,37 @@ func (s *BaseServer) stopHAWorkers() {
 	if s.haState == nil {
 		return
 	}
-	s.haState.mu.Lock()
-	if s.haState.workersStopped {
+	s.haState.workersStopOnce.Do(func() {
+		s.haState.mu.Lock()
+		reg := s.haState.workerRegistry
+		loginSched := s.haState.peerLoginScheduler
+		inactivitySched := s.haState.peerInactivityScheduler
+		coord := s.haState.fanoutCoord
+		reaper := s.haState.jobReaper
+		router := s.haState.jobRouter
 		s.haState.mu.Unlock()
-		return
-	}
-	s.haState.workersStopped = true
-	reg := s.haState.workerRegistry
-	loginSched := s.haState.peerLoginScheduler
-	inactivitySched := s.haState.peerInactivityScheduler
-	coord := s.haState.fanoutCoord
-	reaper := s.haState.jobReaper
-	router := s.haState.jobRouter
-	s.haState.mu.Unlock()
 
-	// Stop leased singleton and keyed workers first while PostgreSQL is still open
-	// so every held lease is released cleanly without waiting for TTL expiry.
-	if reg != nil {
-		reg.StopAll()
-	}
-	if loginSched != nil {
-		loginSched.Stop(context.Background())
-	}
-	if inactivitySched != nil {
-		inactivitySched.Stop(context.Background())
-	}
-	if coord != nil {
-		coord.Stop()
-	}
-	if reaper != nil {
-		reaper.Stop()
-	}
-	if router != nil {
-		router.Stop()
-	}
+		// Stop leased singleton and keyed workers first while PostgreSQL is still open
+		// so every held lease is released cleanly without waiting for TTL expiry.
+		if reg != nil {
+			reg.StopAll()
+		}
+		if loginSched != nil {
+			loginSched.Stop(context.Background())
+		}
+		if inactivitySched != nil {
+			inactivitySched.Stop(context.Background())
+		}
+		if coord != nil {
+			coord.Stop()
+		}
+		if reaper != nil {
+			reaper.Stop()
+		}
+		if router != nil {
+			router.Stop()
+		}
+	})
 }
 
 func (s *BaseServer) closeHADependencies() {

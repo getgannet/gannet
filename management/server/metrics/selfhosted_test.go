@@ -2,9 +2,13 @@ package metrics
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	nbdns "github.com/netbirdio/netbird/dns"
 	"github.com/netbirdio/netbird/idp/dex"
@@ -553,4 +557,92 @@ func TestExtractIdpType(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSendMetricsCancelsPromptlyOnCallerContext(t *testing.T) {
+	t.Run("cancels in-flight GetToken request when lease context cancels", func(t *testing.T) {
+		tokenReached := make(chan struct{}, 1)
+		unblock := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case tokenReached <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		}))
+		defer func() {
+			close(unblock)
+			srv.Close()
+		}()
+
+		// w.ctx remains live (simulating server lifetime) while workCtx cancels on lease loss.
+		w := NewWorker(context.Background(), "inst-1", mockDatasource{}, mockDatasource{}, "disabled", nil)
+		w.endpoint = srv.URL
+
+		workCtx, cancelWork := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- w.sendMetrics(workCtx)
+		}()
+
+		<-tokenReached
+		start := time.Now()
+		cancelWork()
+
+		select {
+		case err := <-errCh:
+			require.Error(t, err)
+			assert.Less(t, time.Since(start), 2*time.Second, "GetToken must cancel promptly when caller ctx cancels")
+		case <-time.After(3 * time.Second):
+			t.Fatal("sendMetrics hung on GetToken after caller context cancellation")
+		}
+	})
+
+	t.Run("cancels in-flight capture POST when lease context cancels", func(t *testing.T) {
+		captureReached := make(chan struct{}, 1)
+		unblock := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/GetToken" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"public_api_token":"test-token"}`))
+				return
+			}
+			select {
+			case captureReached <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		}))
+		defer func() {
+			close(unblock)
+			srv.Close()
+		}()
+
+		w := NewWorker(context.Background(), "inst-1", mockDatasource{}, mockDatasource{}, "disabled", nil)
+		w.endpoint = srv.URL
+
+		workCtx, cancelWork := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- w.sendMetrics(workCtx)
+		}()
+
+		<-captureReached
+		start := time.Now()
+		cancelWork()
+
+		select {
+		case err := <-errCh:
+			require.Error(t, err)
+			assert.Less(t, time.Since(start), 2*time.Second, "capture POST must cancel promptly when caller ctx cancels")
+		case <-time.After(3 * time.Second):
+			t.Fatal("sendMetrics hung on capture POST after caller context cancellation")
+		}
+	})
 }
