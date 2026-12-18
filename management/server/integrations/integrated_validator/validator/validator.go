@@ -28,17 +28,32 @@ func (v *IntegratedValidatorImpl) ValidatePeer(_ context.Context, update *nbpeer
 	return update, false, nil
 }
 
-func (v *IntegratedValidatorImpl) PreparePeer(_ context.Context, _ string, peer *nbpeer.Peer, _ []string, _ *types.ExtraSettings, _ bool) *nbpeer.Peer {
-	return peer.Copy()
+func (v *IntegratedValidatorImpl) PreparePeer(_ context.Context, _ string, peer *nbpeer.Peer, _ []string, extraSettings *types.ExtraSettings, temporary bool) *nbpeer.Peer {
+	prepared := peer.Copy()
+	if temporary || isEmbeddedPeer(prepared) || !peerApprovalEnabled(extraSettings) {
+		return prepared
+	}
+	if prepared.Status == nil {
+		prepared.Status = &nbpeer.PeerStatus{}
+	}
+	prepared.Status.RequiresApproval = true
+	return prepared
 }
 
-func (v *IntegratedValidatorImpl) IsNotValidPeer(_ context.Context, _ string, _ *nbpeer.Peer, _ []string, _ *types.ExtraSettings) (bool, bool, error) {
+func (v *IntegratedValidatorImpl) IsNotValidPeer(_ context.Context, _ string, peer *nbpeer.Peer, _ []string, extraSettings *types.ExtraSettings) (bool, bool, error) {
+	if peerApprovalEnabled(extraSettings) && peerRequiresApproval(peer) && !isEmbeddedPeer(peer) {
+		return true, false, nil
+	}
 	return false, false, nil
 }
 
-func (v *IntegratedValidatorImpl) GetValidatedPeers(_ context.Context, _ string, _ []*nmdata.Group, peers []*nmdata.Peer, _ *types.ExtraSettings) (map[string]struct{}, error) {
+func (v *IntegratedValidatorImpl) GetValidatedPeers(_ context.Context, _ string, _ []*nmdata.Group, peers []*nmdata.Peer, extraSettings *types.ExtraSettings) (map[string]struct{}, error) {
 	validatedPeers := make(map[string]struct{})
+	approvalEnabled := peerApprovalEnabled(extraSettings)
 	for _, p := range peers {
+		if approvalEnabled && p.RequiresApproval && !p.ProxyMeta.Embedded {
+			continue
+		}
 		validatedPeers[p.ID] = struct{}{}
 	}
 	return validatedPeers, nil
@@ -63,4 +78,16 @@ func (v *IntegratedValidatorImpl) Stop(_ context.Context) {
 
 func (v *IntegratedValidatorImpl) ValidateFlowResponse(_ context.Context, _ string, flowResponse *proto.PKCEAuthorizationFlow) *proto.PKCEAuthorizationFlow {
 	return flowResponse
+}
+
+func peerApprovalEnabled(extraSettings *types.ExtraSettings) bool {
+	return extraSettings != nil && extraSettings.PeerApprovalEnabled
+}
+
+func peerRequiresApproval(peer *nbpeer.Peer) bool {
+	return peer != nil && peer.Status != nil && peer.Status.RequiresApproval
+}
+
+func isEmbeddedPeer(peer *nbpeer.Peer) bool {
+	return peer != nil && peer.ProxyMeta.Embedded
 }
