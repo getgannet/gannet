@@ -20,32 +20,44 @@ import (
 	haloginfilter "github.com/netbirdio/netbird/management/internals/ha/loginfilter"
 	"github.com/netbirdio/netbird/management/internals/ha/migrate"
 	"github.com/netbirdio/netbird/management/internals/ha/serverkey"
+	haworker "github.com/netbirdio/netbird/management/internals/ha/worker"
 	"github.com/netbirdio/netbird/management/internals/shared/db"
 	nbgrpc "github.com/netbirdio/netbird/management/internals/shared/grpc"
+	mgmtserver "github.com/netbirdio/netbird/management/server"
 	nbcache "github.com/netbirdio/netbird/management/server/cache"
 	"github.com/netbirdio/netbird/management/server/job"
+	"github.com/netbirdio/netbird/management/server/metrics"
 	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/shared/ha/health"
 	hanats "github.com/netbirdio/netbird/shared/ha/nats"
 	"github.com/netbirdio/netbird/util/crypt"
 )
 
-const haHealthShutdownTimeout = 2 * time.Second
+const (
+	haHealthShutdownTimeout       = 2 * time.Second
+	haStaleProxyCleanupInterval   = 5 * time.Minute
+	haStaleProxyThreshold         = 1 * time.Hour
+	authStoreBaseMigrationVersion = migrate.Version("0001_auth_embedded_idp_schema")
+)
 
 type haRuntime struct {
-	mu             sync.Mutex
-	healthHandler  *health.Handler
-	healthServer   *health.Server
-	natsClient     *hanats.Client
-	leaseManager   *lease.Manager
-	fanoutCoord    *fanout.Coordinator
-	jobRouter      *hajobs.Router
-	jobReaper      *hajobs.Reaper
-	serverKey      wgtypes.Key
-	cacheStore     nbcache.Store
-	workersStopped bool
-	depsClosed     bool
-	healthStopped  bool
+	mu                      sync.Mutex
+	healthHandler           *health.Handler
+	healthServer            *health.Server
+	natsClient              *hanats.Client
+	leaseManager            *lease.Manager
+	workerMetrics           *haworker.Metrics
+	workerRegistry          *haworker.Registry
+	peerLoginScheduler      *haworker.LeasedScheduler
+	peerInactivityScheduler *haworker.LeasedScheduler
+	fanoutCoord             *fanout.Coordinator
+	jobRouter               *hajobs.Router
+	jobReaper               *hajobs.Reaper
+	serverKey               wgtypes.Key
+	cacheStore              nbcache.Store
+	workersStopOnce         sync.Once
+	depsClosed              bool
+	healthStopped           bool
 }
 
 func (s *BaseServer) isHAEnabled() bool {
@@ -95,6 +107,26 @@ func (s *BaseServer) HALeaseManager() *lease.Manager {
 	return s.haState.leaseManager
 }
 
+// HAWorkerRegistry returns the HA singleton worker registry when HA is enabled, or nil in standalone mode.
+func (s *BaseServer) HAWorkerRegistry() *haworker.Registry {
+	if s.haState == nil {
+		return nil
+	}
+	s.haState.mu.Lock()
+	defer s.haState.mu.Unlock()
+	return s.haState.workerRegistry
+}
+
+// HAWorkerMetrics returns the HA worker lease metrics recorder when HA is enabled, or nil in standalone mode.
+func (s *BaseServer) HAWorkerMetrics() *haworker.Metrics {
+	if s.haState == nil {
+		return nil
+	}
+	s.haState.mu.Lock()
+	defer s.haState.mu.Unlock()
+	return s.haState.workerMetrics
+}
+
 // HANATSClient returns the managed NATS Core client when HA is enabled, or nil in standalone mode.
 func (s *BaseServer) HANATSClient() *hanats.Client {
 	if s.haState == nil {
@@ -140,7 +172,14 @@ func (s *BaseServer) withHAAuthStoreLock(ctx context.Context, fn func(context.Co
 	if dsn == "" {
 		return errors.New("HA mode requires a postgres DSN for embedded IdP storage")
 	}
-	return migrate.WithPostgresSessionLock(ctx, dsn, migrate.StoreAuth, fn)
+	return migrate.WithPostgresSessionLockAndLedger(
+		ctx,
+		dsn,
+		migrate.StoreAuth,
+		authStoreBaseMigrationVersion,
+		"embedded IdP (Dex) schema initialization",
+		fn,
+	)
 }
 
 func haManagementMigrationSteps() []migrate.Step {
@@ -245,12 +284,28 @@ func (s *BaseServer) initHA(ctx context.Context) error {
 		}
 	}
 
-	leaseMgr, err := lease.NewManager(conn, s.haInstanceID)
+	workerMetrics, err := haworker.NewMetrics(s.Metrics().GetMeter())
+	if err != nil {
+		cleanupCache()
+		cleanupConn()
+		cleanupHealth()
+		return fmt.Errorf("create HA worker metrics: %w", err)
+	}
+
+	leaseMgr, err := lease.NewManager(conn, s.haInstanceID, lease.WithObserver(workerMetrics))
 	if err != nil {
 		cleanupCache()
 		cleanupConn()
 		cleanupHealth()
 		return fmt.Errorf("create HA lease manager: %w", err)
+	}
+
+	workerRegistry, err := haworker.NewRegistry(leaseMgr, workerMetrics)
+	if err != nil {
+		cleanupCache()
+		cleanupConn()
+		cleanupHealth()
+		return fmt.Errorf("create HA worker registry: %w", err)
 	}
 
 	natsClient, err := hanats.Connect(hanats.Config{
@@ -267,12 +322,14 @@ func (s *BaseServer) initHA(ctx context.Context) error {
 	registerHADependencyChecks(healthHandler, conn, cacheStore, natsClient)
 
 	s.haState = &haRuntime{
-		healthHandler: healthHandler,
-		healthServer:  healthServer,
-		natsClient:    natsClient,
-		leaseManager:  leaseMgr,
-		serverKey:     sharedKey,
-		cacheStore:    cacheStore,
+		healthHandler:  healthHandler,
+		healthServer:   healthServer,
+		natsClient:     natsClient,
+		leaseManager:   leaseMgr,
+		workerMetrics:  workerMetrics,
+		workerRegistry: workerRegistry,
+		serverKey:      sharedKey,
+		cacheStore:     cacheStore,
 	}
 
 	log.WithContext(ctx).Infof("active-active HA foundation initialized (haInstanceID=%s, reconcileInterval=%s)",
@@ -455,6 +512,160 @@ func (s *BaseServer) configureHALoginFilter(srv *nbgrpc.Server) error {
 	return nil
 }
 
+func (s *BaseServer) configureHAAccountSchedulers(am *mgmtserver.DefaultAccountManager) {
+	if !s.isHAEnabled() || s.haState == nil || am == nil {
+		return
+	}
+
+	loginSched, err := haworker.NewLeasedScheduler(
+		mgmtserver.NewDefaultScheduler(),
+		s.haState.leaseManager,
+		haworker.LeasedSchedulerConfig{
+			Namespace: haworker.KeyedNamespacePeerLoginExpiry,
+			Metrics:   s.haState.workerMetrics,
+		},
+	)
+	if err != nil {
+		log.Fatalf("create HA peer login expiry scheduler: %v", err)
+	}
+
+	inactivitySched, err := haworker.NewLeasedScheduler(
+		mgmtserver.NewDefaultScheduler(),
+		s.haState.leaseManager,
+		haworker.LeasedSchedulerConfig{
+			Namespace: haworker.KeyedNamespacePeerInactivityExpiry,
+			Metrics:   s.haState.workerMetrics,
+		},
+	)
+	if err != nil {
+		log.Fatalf("create HA peer inactivity expiry scheduler: %v", err)
+	}
+
+	am.SetPeerExpirySchedulers(loginSched, inactivitySched)
+
+	s.haState.mu.Lock()
+	s.haState.peerLoginScheduler = loginSched
+	s.haState.peerInactivityScheduler = inactivitySched
+	s.haState.mu.Unlock()
+}
+
+func (s *BaseServer) registerHASingletonWorkers(metricsWorker *metrics.Worker) error {
+	if !s.isHAEnabled() || s.haState == nil {
+		return nil
+	}
+
+	// Ensure every PostgreSQL-backed store is opened and migrated before public
+	// listeners accept traffic.
+	s.EventStore()
+	s.AccessLogsManager()
+	if s.Config.EmbeddedIdP != nil && s.Config.EmbeddedIdP.Enabled {
+		s.IdpManager()
+	}
+
+	// Ensure controllers that register HA workers are constructed before starting them.
+	s.NetworkMapController()
+	s.JobManager()
+
+	reg := s.HAWorkerRegistry()
+	if reg == nil {
+		return errors.New("HA worker registry is not initialized")
+	}
+
+	domainMgr := s.ReverseProxyDomainManager()
+	if _, err := reg.Register(haworker.SingletonConfig{
+		TaskName: haworker.TaskDomainValidationCleanup,
+	}, func(workCtx context.Context, _ lease.Lease) error {
+		domainMgr.RunValidationCleanup(workCtx)
+		return workCtx.Err()
+	}); err != nil {
+		return fmt.Errorf("register domain validation cleanup worker: %w", err)
+	}
+
+	if svcMgr, ok := s.ServiceManager().(interface{ RunExposeReaper(context.Context) }); ok {
+		if _, err := reg.Register(haworker.SingletonConfig{
+			TaskName: haworker.TaskExposeReaper,
+		}, func(workCtx context.Context, _ lease.Lease) error {
+			svcMgr.RunExposeReaper(workCtx)
+			return workCtx.Err()
+		}); err != nil {
+			return fmt.Errorf("register expose reaper worker: %w", err)
+		}
+	}
+
+	if retentionDays := s.Config.ReverseProxy.AccessLogRetentionDays; retentionDays >= 0 {
+		if retentionDays == 0 {
+			retentionDays = 7
+		}
+		intervalHours := s.Config.ReverseProxy.AccessLogCleanupIntervalHours
+		if intervalHours <= 0 {
+			intervalHours = 24
+		}
+		accessLogMgr := s.AccessLogsManager()
+		if _, err := reg.RegisterPeriodic(
+			haworker.SingletonConfig{TaskName: haworker.TaskAccessLogCleanup},
+			time.Duration(intervalHours)*time.Hour,
+			true,
+			func(workCtx context.Context, _ lease.Lease) error {
+				_, err := accessLogMgr.CleanupOldAccessLogs(workCtx, retentionDays)
+				return err
+			},
+		); err != nil {
+			return fmt.Errorf("register access log cleanup worker: %w", err)
+		}
+	}
+
+	if anMgr, ok := s.AgentNetworkManager().(interface{ RunAccessLogCleanup(context.Context, int) }); ok {
+		cleanupHours := s.Config.ReverseProxy.AccessLogCleanupIntervalHours
+		if _, err := reg.Register(haworker.SingletonConfig{
+			TaskName: haworker.TaskAgentNetworkAccessLogCleanup,
+		}, func(workCtx context.Context, _ lease.Lease) error {
+			anMgr.RunAccessLogCleanup(workCtx, cleanupHours)
+			return workCtx.Err()
+		}); err != nil {
+			return fmt.Errorf("register agent-network access log cleanup worker: %w", err)
+		}
+	}
+
+	proxyMgr := s.ProxyManager()
+	if _, err := reg.RegisterPeriodic(
+		haworker.SingletonConfig{TaskName: haworker.TaskStaleProxyCleanup},
+		haStaleProxyCleanupInterval,
+		false,
+		func(workCtx context.Context, _ lease.Lease) error {
+			return proxyMgr.CleanupStale(workCtx, haStaleProxyThreshold)
+		},
+	); err != nil {
+		return fmt.Errorf("register stale proxy cleanup worker: %w", err)
+	}
+
+	if reaper := s.HAJobReaper(); reaper != nil {
+		if _, err := reg.RegisterPeriodic(
+			haworker.SingletonConfig{TaskName: haworker.TaskPeerJobReaper},
+			hajobs.DefaultReaperInterval,
+			true,
+			func(workCtx context.Context, _ lease.Lease) error {
+				reaper.ReapOnce(workCtx)
+				return nil
+			},
+		); err != nil {
+			return fmt.Errorf("register peer job reaper worker: %w", err)
+		}
+	}
+
+	if metricsWorker != nil {
+		if _, err := reg.Register(haworker.SingletonConfig{
+			TaskName: haworker.TaskSelfHostedMetrics,
+		}, func(workCtx context.Context, _ lease.Lease) error {
+			metricsWorker.Run(workCtx)
+			return workCtx.Err()
+		}); err != nil {
+			return fmt.Errorf("register self-hosted metrics worker: %w", err)
+		}
+	}
+
+	return nil
+}
+
 func (s *BaseServer) startHAWorkers(ctx context.Context) error {
 	if !s.isHAEnabled() || s.haState == nil {
 		return nil
@@ -467,7 +678,7 @@ func (s *BaseServer) startHAWorkers(ctx context.Context) error {
 	s.haState.mu.Lock()
 	coord := s.haState.fanoutCoord
 	router := s.haState.jobRouter
-	reaper := s.haState.jobReaper
+	reg := s.haState.workerRegistry
 	s.haState.mu.Unlock()
 
 	if coord != nil {
@@ -483,15 +694,15 @@ func (s *BaseServer) startHAWorkers(ctx context.Context) error {
 			return fmt.Errorf("start HA job router: %w", err)
 		}
 	}
-	if reaper != nil {
-		if err := reaper.Start(ctx); err != nil {
+	if reg != nil {
+		if err := reg.StartAll(ctx); err != nil {
 			if router != nil {
 				router.Stop()
 			}
 			if coord != nil {
 				coord.Stop()
 			}
-			return fmt.Errorf("start HA job reaper: %w", err)
+			return fmt.Errorf("start HA singleton workers: %w", err)
 		}
 	}
 	return nil
@@ -501,26 +712,37 @@ func (s *BaseServer) stopHAWorkers() {
 	if s.haState == nil {
 		return
 	}
-	s.haState.mu.Lock()
-	if s.haState.workersStopped {
+	s.haState.workersStopOnce.Do(func() {
+		s.haState.mu.Lock()
+		reg := s.haState.workerRegistry
+		loginSched := s.haState.peerLoginScheduler
+		inactivitySched := s.haState.peerInactivityScheduler
+		coord := s.haState.fanoutCoord
+		reaper := s.haState.jobReaper
+		router := s.haState.jobRouter
 		s.haState.mu.Unlock()
-		return
-	}
-	s.haState.workersStopped = true
-	coord := s.haState.fanoutCoord
-	reaper := s.haState.jobReaper
-	router := s.haState.jobRouter
-	s.haState.mu.Unlock()
 
-	if coord != nil {
-		coord.Stop()
-	}
-	if reaper != nil {
-		reaper.Stop()
-	}
-	if router != nil {
-		router.Stop()
-	}
+		// Stop leased singleton and keyed workers first while PostgreSQL is still open
+		// so every held lease is released cleanly without waiting for TTL expiry.
+		if reg != nil {
+			reg.StopAll()
+		}
+		if loginSched != nil {
+			loginSched.Stop(context.Background())
+		}
+		if inactivitySched != nil {
+			inactivitySched.Stop(context.Background())
+		}
+		if coord != nil {
+			coord.Stop()
+		}
+		if reaper != nil {
+			reaper.Stop()
+		}
+		if router != nil {
+			router.Stop()
+		}
+	})
 }
 
 func (s *BaseServer) closeHADependencies() {

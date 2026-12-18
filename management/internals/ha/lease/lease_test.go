@@ -416,3 +416,99 @@ func TestAcquireAndRunCleansUpRenewerOnWorkPanic(t *testing.T) {
 		})
 	})
 }
+
+type recordingObserver struct {
+	acquired       atomic.Int32
+	renewed        atomic.Int32
+	renewFailed    atomic.Int32
+	leaseLost      atomic.Int32
+	released       atomic.Int32
+	fencingRejects atomic.Int32
+}
+
+func (o *recordingObserver) OnAcquired(context.Context, Lease)              { o.acquired.Add(1) }
+func (o *recordingObserver) OnRenewed(context.Context, Lease)               { o.renewed.Add(1) }
+func (o *recordingObserver) OnRenewFailed(context.Context, TaskName, error) { o.renewFailed.Add(1) }
+func (o *recordingObserver) OnLeaseLost(context.Context, Lease)             { o.leaseLost.Add(1) }
+func (o *recordingObserver) OnReleased(context.Context, Lease)              { o.released.Add(1) }
+func (o *recordingObserver) OnFencingRejected(context.Context, Lease)       { o.fencingRejects.Add(1) }
+
+func TestManagerObserverReceivesLifecycleCallbacks(t *testing.T) {
+	ctx := context.Background()
+	conn := openLeaseTestConn(t)
+	obs := &recordingObserver{}
+
+	mgr, err := NewManager(conn, NewInstanceID(), WithObserver(obs))
+	require.NoError(t, err)
+
+	held, ok, err := mgr.Acquire(ctx, TaskName("obs_task"), 5*time.Second)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, int32(1), obs.acquired.Load())
+
+	renewed, err := mgr.Renew(ctx, held, 5*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), obs.renewed.Load())
+
+	require.NoError(t, mgr.Release(ctx, renewed))
+	assert.Equal(t, int32(1), obs.released.Load())
+
+	// Renewing and verifying fencing on a released lease must fire failure/rejection callbacks.
+	_, err = mgr.Renew(ctx, renewed, 5*time.Second)
+	assert.ErrorIs(t, err, ErrLeaseLost)
+	assert.Equal(t, int32(1), obs.renewFailed.Load())
+
+	err = mgr.VerifyFencing(ctx, nil, renewed)
+	assert.ErrorIs(t, err, ErrLeaseLost)
+	assert.Equal(t, int32(1), obs.fencingRejects.Load())
+}
+
+func TestVerifyFencingRejectsExpiredLeaseBeforeTakeoverAndWrongOwner(t *testing.T) {
+	ctx := context.Background()
+	conn := openLeaseTestConn(t)
+	clk := newManualClock(time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC))
+
+	obsA := &recordingObserver{}
+	obsB := &recordingObserver{}
+	mgrA, err := NewManager(conn, NewInstanceID(), WithClock(clk.Now), WithObserver(obsA))
+	require.NoError(t, err)
+	mgrB, err := NewManager(conn, NewInstanceID(), WithClock(clk.Now), WithObserver(obsB))
+	require.NoError(t, err)
+
+	heldA, ok, err := mgrA.Acquire(ctx, TaskName("fence_expiry_task"), 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Passing A's active lease to manager B must fail because OwnerID != mgrB.ownerID.
+	err = conn.RunInTx(ctx, func(tx *db.Tx) error {
+		return mgrB.VerifyFencing(ctx, tx, heldA)
+	})
+	assert.ErrorIs(t, err, ErrLeaseLost)
+	assert.Equal(t, int32(1), obsB.fencingRejects.Load())
+
+	// Advance past TTL with NO new leader acquiring the lease: VerifyFencing must still reject.
+	clk.Advance(31 * time.Second)
+	err = conn.RunInTx(ctx, func(tx *db.Tx) error {
+		return mgrA.VerifyFencing(ctx, tx, heldA)
+	})
+	assert.ErrorIs(t, err, ErrLeaseLost)
+	assert.Equal(t, int32(1), obsA.fencingRejects.Load())
+}
+
+func TestRenewCanceledContextDoesNotRecordRenewFailure(t *testing.T) {
+	conn := openLeaseTestConn(t)
+	obs := &recordingObserver{}
+	mgr, err := NewManager(conn, NewInstanceID(), WithObserver(obs))
+	require.NoError(t, err)
+
+	held, ok, err := mgr.Acquire(context.Background(), TaskName("cancel_renew_task"), 5*time.Second)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = mgr.Renew(canceledCtx, held, 5*time.Second)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(0), obs.renewFailed.Load(), "clean context cancellation must not inflate renew failure metrics")
+}

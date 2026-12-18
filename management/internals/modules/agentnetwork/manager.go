@@ -1384,29 +1384,39 @@ func redactAdminDetail(rows []*types.AgentNetworkAccessLog) {
 // AccessLogRetentionDays, and the consumption counters of deleted accounts.
 // Usage records are never swept. A non-positive interval defaults to 24h.
 func (m *managerImpl) StartAccessLogCleanup(ctx context.Context, cleanupIntervalHours int) {
+	go m.RunAccessLogCleanup(ctx, cleanupIntervalHours)
+}
+
+// RunAccessLogCleanup runs the periodic agent-network access-log and deleted
+// account consumption cleanup synchronously until ctx is cancelled.
+func (m *managerImpl) RunAccessLogCleanup(ctx context.Context, cleanupIntervalHours int) {
 	if cleanupIntervalHours <= 0 {
 		cleanupIntervalHours = 24
 	}
 	interval := time.Duration(cleanupIntervalHours) * time.Hour
 
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 
-		m.cleanupOnce(ctx) // run once on startup
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				m.cleanupOnce(ctx)
-			}
+	m.cleanupOnce(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.cleanupOnce(ctx)
 		}
-	}()
+	}
 }
 
 func (m *managerImpl) cleanupOnce(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	m.cleanupAccessLogsOnce(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	m.cleanupDeletedAccountConsumption(ctx)
 }
 
@@ -1415,7 +1425,9 @@ func (m *managerImpl) cleanupOnce(ctx context.Context) {
 func (m *managerImpl) cleanupDeletedAccountConsumption(ctx context.Context) {
 	deleted, err := m.store.DeleteAgentNetworkConsumptionOfDeletedAccounts(ctx)
 	if err != nil {
-		log.WithContext(ctx).Warnf("agent-network consumption cleanup: %v", err)
+		if ctx.Err() == nil {
+			log.WithContext(ctx).Warnf("agent-network consumption cleanup: %v", err)
+		}
 		return
 	}
 	if deleted > 0 {
@@ -1430,19 +1442,32 @@ func (m *managerImpl) cleanupDeletedAccountConsumption(ctx context.Context) {
 func (m *managerImpl) cleanupAccessLogsOnce(ctx context.Context) {
 	settings, err := m.store.GetAllAgentNetworkSettings(ctx, store.LockingStrengthNone)
 	if err != nil {
-		log.WithContext(ctx).Errorf("agent-network access-log cleanup: list settings: %v", err)
+		if ctx.Err() == nil {
+			log.WithContext(ctx).Errorf("agent-network access-log cleanup: list settings: %v", err)
+		}
 		return
 	}
 	for _, s := range settings {
+		if ctx.Err() != nil {
+			return
+		}
 		m.cleanupAccountAccessLogs(ctx, s.AccountID, s.AccessLogRetentionDays)
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	deleted, err := m.store.GetDeletedAccountIDsWithAgentNetworkAccessLogs(ctx)
 	if err != nil {
-		log.WithContext(ctx).Errorf("agent-network access-log cleanup: list deleted accounts: %v", err)
+		if ctx.Err() == nil {
+			log.WithContext(ctx).Errorf("agent-network access-log cleanup: list deleted accounts: %v", err)
+		}
 		return
 	}
 	for _, accountID := range deleted {
+		if ctx.Err() != nil {
+			return
+		}
 		m.cleanupAccountAccessLogs(ctx, accountID, types.DefaultAccessLogRetentionDays)
 	}
 }
@@ -1454,7 +1479,9 @@ func (m *managerImpl) cleanupAccountAccessLogs(ctx context.Context, accountID st
 	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays)
 	deleted, err := m.store.DeleteOldAgentNetworkAccessLogs(ctx, accountID, cutoff)
 	if err != nil {
-		log.WithContext(ctx).Warnf("agent-network access-log cleanup for account %s: %v", accountID, err)
+		if ctx.Err() == nil {
+			log.WithContext(ctx).Warnf("agent-network access-log cleanup for account %s: %v", accountID, err)
+		}
 		return
 	}
 	if deleted > 0 {

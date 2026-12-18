@@ -11,6 +11,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/netbirdio/netbird/management/internals/shared/db"
 	"github.com/netbirdio/netbird/shared/ha/redact"
@@ -133,13 +134,119 @@ func WithSessionLock(ctx context.Context, conn *db.Conn, storeName StoreName, fn
 
 	if conn.Engine() == db.PostgresStoreEngine {
 		lockKey := AdvisoryLockKey(storeName)
-		if _, err := sqlConn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", lockKey); err != nil {
-			return fmt.Errorf("acquire session advisory lock for store %s: %w", storeName, err)
+		if err := acquirePostgresSessionLock(ctx, sqlConn, storeName, lockKey); err != nil {
+			return err
 		}
 		defer unlockPostgresSessionLock(ctx, sqlConn, storeName, lockKey)
 	}
 
 	return fn(ctx)
+}
+
+// WithSessionLockAndLedger pins a connection from conn, ensures the
+// schema_migrations ledger exists, acquires the store-scoped PostgreSQL
+// session advisory lock, runs fn, and records version in schema_migrations
+// only when fn succeeds. Used for stores with an external embedded migrator
+// (such as the embedded IdP) whose constructor must still run on every replica
+// under serialization.
+func WithSessionLockAndLedger(
+	ctx context.Context,
+	conn *db.Conn,
+	storeName StoreName,
+	version Version,
+	description string,
+	fn func(ctx context.Context) error,
+) error {
+	if conn == nil {
+		return errors.New("database connection is required")
+	}
+	if storeName == "" {
+		return errors.New("store name is required")
+	}
+	if version == "" {
+		return errors.New("migration version is required")
+	}
+	if fn == nil {
+		return errors.New("callback is required")
+	}
+
+	runner, err := NewRunner(conn, storeName)
+	if err != nil {
+		return err
+	}
+
+	sqlDB, err := conn.DB(nil).DB()
+	if err != nil {
+		return fmt.Errorf("unwrap sql.DB: %w", err)
+	}
+
+	sqlConn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("pin lock connection: %w", err)
+	}
+	defer func() {
+		if closeErr := sqlConn.Close(); closeErr != nil {
+			log.WithContext(ctx).Debugf("close pinned lock connection: %v", closeErr)
+		}
+	}()
+
+	if err := runner.ensureLedgerTable(ctx, sqlConn); err != nil {
+		return err
+	}
+
+	if conn.Engine() == db.PostgresStoreEngine {
+		lockKey := AdvisoryLockKey(storeName)
+		if err := acquirePostgresSessionLock(ctx, sqlConn, storeName, lockKey); err != nil {
+			return err
+		}
+		defer unlockPostgresSessionLock(ctx, sqlConn, storeName, lockKey)
+	}
+
+	if err := fn(ctx); err != nil {
+		return err
+	}
+
+	pinnedDB := bindGormPool(ctx, conn.DB(nil), sqlConn)
+	rec := Record{
+		StoreName:   string(storeName),
+		Version:     string(version),
+		Description: description,
+		AppliedAt:   time.Now().UTC(),
+	}
+	if err := pinnedDB.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "store_name"}, {Name: "version"}},
+		DoNothing: true,
+	}).Create(&rec).Error; err != nil {
+		return fmt.Errorf("record migration %s for store %s: %w", version, storeName, err)
+	}
+	return nil
+}
+
+// WithPostgresSessionLockAndLedger opens a dedicated PostgreSQL connection to
+// dsn, serializes fn under the store-scoped advisory lock, and records version
+// in schema_migrations once fn succeeds.
+func WithPostgresSessionLockAndLedger(
+	ctx context.Context,
+	dsn string,
+	storeName StoreName,
+	version Version,
+	description string,
+	fn func(ctx context.Context) error,
+) error {
+	if dsn == "" {
+		return errors.New("postgres DSN is required")
+	}
+	conn, err := db.OpenPostgresWithoutPool(ctx, dsn, db.WithMaxOpenConns(1))
+	if err != nil {
+		return fmt.Errorf("open postgres lock connection for store %s: %w", storeName, redact.Error(err))
+	}
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			log.WithContext(ctx).Debugf("close postgres lock connection for store %s: %v", storeName, closeErr)
+		}
+	}()
+
+	return WithSessionLockAndLedger(ctx, conn, storeName, version, description, fn)
 }
 
 // WithPostgresSessionLock opens a dedicated PostgreSQL connection to dsn, acquires
@@ -200,8 +307,8 @@ func (r *Runner) RunWithBootstrap(ctx context.Context, steps []Step, bootstrap f
 
 	if r.engine == db.PostgresStoreEngine {
 		lockKey := AdvisoryLockKey(r.storeName)
-		if _, err := sqlConn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", lockKey); err != nil {
-			return fmt.Errorf("acquire session advisory lock for store %s: %w", r.storeName, err)
+		if err := acquirePostgresSessionLock(ctx, sqlConn, r.storeName, lockKey); err != nil {
+			return err
 		}
 		defer unlockPostgresSessionLock(ctx, sqlConn, r.storeName, lockKey)
 	}
@@ -385,6 +492,30 @@ func bindGormPool(ctx context.Context, base *gorm.DB, pool gorm.ConnPool) *gorm.
 	tx.Config.ConnPool = pool
 	tx.Statement.ConnPool = pool
 	return tx
+}
+
+// acquirePostgresSessionLock polls pg_try_advisory_lock rather than blocking in
+// pg_advisory_lock. A blocking pg_advisory_lock holds a live virtualxid on the
+// server, which deadlocks (SQLSTATE 40P01) when the lock holder runs CREATE INDEX
+// CONCURRENTLY (which waits for older virtualxids to complete).
+func acquirePostgresSessionLock(ctx context.Context, sqlConn *sql.Conn, storeName StoreName, lockKey int64) error {
+	const pollInterval = 25 * time.Millisecond
+	for {
+		var acquired bool
+		if err := sqlConn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", lockKey).Scan(&acquired); err != nil {
+			return fmt.Errorf("acquire session advisory lock for store %s: %w", storeName, err)
+		}
+		if acquired {
+			return nil
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("acquire session advisory lock for store %s: %w", storeName, ctx.Err())
+		case <-timer.C:
+		}
+	}
 }
 
 func unlockPostgresSessionLock(ctx context.Context, sqlConn *sql.Conn, storeName StoreName, lockKey int64) {

@@ -215,6 +215,7 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 		return err
 	}
 
+	var metricsWorker *metrics.Worker
 	if !s.disableMetrics {
 		idpManager := "disabled"
 		if s.Config.IdpManagerConfig != nil && s.Config.IdpManagerConfig.ManagerType != "" {
@@ -225,8 +226,10 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 			idpManager = metrics.EmbeddedType
 		}
 
-		metricsWorker := metrics.NewWorker(srvCtx, installationID, s.Store(), s.PeersUpdateManager(), idpManager, s.mcpMetrics())
-		go metricsWorker.Run(srvCtx)
+		metricsWorker = metrics.NewWorker(srvCtx, installationID, s.Store(), s.PeersUpdateManager(), idpManager, s.mcpMetrics())
+		if !s.isHAEnabled() {
+			go metricsWorker.Run(srvCtx)
+		}
 	}
 
 	// Eagerly create the gRPC server so that all AfterInit hooks are registered
@@ -240,6 +243,9 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 		}
 	}
 
+	if err := s.registerHASingletonWorkers(metricsWorker); err != nil {
+		return fmt.Errorf("register HA singleton workers: %w", err)
+	}
 	if err := s.startHAWorkers(srvCtx); err != nil {
 		return fmt.Errorf("start HA workers: %w", err)
 	}
@@ -292,7 +298,9 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 	s.update.SetOnUpdateListener(func() {
 		log.WithContext(ctx).Infof("your management version, \"%s\", is outdated, a new management version is available. Learn more here: https://github.com/netbirdio/netbird/releases", version.NetbirdVersion())
 	})
-	s.startDomainCleanup(srvCtx)
+	if !s.isHAEnabled() {
+		s.startDomainCleanup(srvCtx)
+	}
 	s.markHAReady()
 
 	return nil

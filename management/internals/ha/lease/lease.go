@@ -80,8 +80,25 @@ type Lease struct {
 	localExpiresAt time.Time
 }
 
+// Observer receives lifecycle callbacks from a Manager for metrics and diagnostics.
+type Observer interface {
+	OnAcquired(ctx context.Context, lease Lease)
+	OnRenewed(ctx context.Context, lease Lease)
+	OnRenewFailed(ctx context.Context, task TaskName, err error)
+	OnLeaseLost(ctx context.Context, lease Lease)
+	OnReleased(ctx context.Context, lease Lease)
+	OnFencingRejected(ctx context.Context, lease Lease)
+}
+
 // Option customizes a Manager.
 type Option func(*Manager)
+
+// WithObserver registers an Observer that receives lease lifecycle events.
+func WithObserver(observer Observer) Option {
+	return func(m *Manager) {
+		m.observer = observer
+	}
+}
 
 // WithClock overrides both local and database clocks used for lease timestamps.
 // Primarily for deterministic unit tests; when unset on PostgreSQL, the database
@@ -103,10 +120,11 @@ func WithDBClock(clock func() time.Time) Option {
 
 // Manager coordinates named singleton worker leases backed by SQL transactions.
 type Manager struct {
-	conn    *db.Conn
-	ownerID InstanceID
-	clock   func() time.Time
-	dbClock func() time.Time
+	conn     *db.Conn
+	ownerID  InstanceID
+	clock    func() time.Time
+	dbClock  func() time.Time
+	observer Observer
 }
 
 // NewManager creates a Lease Manager bound to conn and a stable haInstanceID.
@@ -234,6 +252,9 @@ func (m *Manager) Acquire(ctx context.Context, task TaskName, ttl time.Duration)
 	if err != nil {
 		return Lease{}, false, err
 	}
+	if acquired && m.observer != nil {
+		m.observer.OnAcquired(ctx, granted)
+	}
 	return granted, acquired, nil
 }
 
@@ -286,7 +307,13 @@ func (m *Manager) Renew(ctx context.Context, lease Lease, ttl time.Duration) (Le
 		return nil
 	})
 	if err != nil {
+		if m.observer != nil && !errors.Is(err, context.Canceled) && ctx.Err() != context.Canceled {
+			m.observer.OnRenewFailed(ctx, lease.TaskName, err)
+		}
 		return Lease{}, err
+	}
+	if m.observer != nil {
+		m.observer.OnRenewed(ctx, renewed)
 	}
 	return renewed, nil
 }
@@ -301,7 +328,7 @@ func (m *Manager) Release(ctx context.Context, lease Lease) error {
 		return ErrLeaseLost
 	}
 
-	return m.conn.RunInTx(ctx, func(tx *db.Tx) error {
+	err := m.conn.RunInTx(ctx, func(tx *db.Tx) error {
 		gormTx := m.conn.DB(tx)
 		now, err := m.currentTime(gormTx)
 		if err != nil {
@@ -324,35 +351,55 @@ func (m *Manager) Release(ctx context.Context, lease Lease) error {
 		}
 		return nil
 	})
+	if err == nil && m.observer != nil {
+		m.observer.OnReleased(ctx, lease)
+	}
+	return err
 }
 
 // VerifyFencing verifies inside tx (or autocommit when tx is nil) that lease is
 // still active with its exact owner and fencing token. Call this in the same
 // transaction as a non-idempotent write to fence off stale owners.
 func (m *Manager) VerifyFencing(ctx context.Context, tx *db.Tx, lease Lease) error {
-	if lease.TaskName == "" || lease.FencingToken <= 0 || lease.OwnerID == "" {
+	if lease.TaskName == "" || lease.FencingToken <= 0 || lease.OwnerID == "" || lease.OwnerID != m.ownerID {
+		if m.observer != nil {
+			m.observer.OnFencingRejected(ctx, lease)
+		}
 		return ErrLeaseLost
 	}
 
 	gormDB := m.conn.DB(tx).WithContext(ctx)
-	now, err := m.currentTime(gormDB)
-	if err != nil {
-		return fmt.Errorf("read current time: %w", err)
-	}
-
-	query := gormDB.Where("task_name = ? AND owner_id = ? AND fencing_token = ? AND expires_at > ?",
-		string(lease.TaskName), string(lease.OwnerID), int64(lease.FencingToken), now)
+	query := gormDB.Where("task_name = ?", string(lease.TaskName))
 	if tx != nil && m.conn.Engine() == db.PostgresStoreEngine {
 		query = query.Clauses(clause.Locking{Strength: "SHARE"})
 	}
 
 	var existing WorkerLease
-	err = query.Take(&existing).Error
+	err := query.Take(&existing).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		if m.observer != nil {
+			m.observer.OnFencingRejected(ctx, lease)
+		}
 		return ErrLeaseLost
 	}
 	if err != nil {
 		return fmt.Errorf("verify fencing for %s: %w", lease.TaskName, err)
+	}
+
+	// Read clock_timestamp() after acquiring FOR SHARE so any lock wait time
+	// is accounted for before checking expiry.
+	now, err := m.currentTime(gormDB)
+	if err != nil {
+		return fmt.Errorf("read current time after lock: %w", err)
+	}
+
+	if existing.OwnerID != string(m.ownerID) ||
+		existing.FencingToken != int64(lease.FencingToken) ||
+		!existing.ExpiresAt.After(now) {
+		if m.observer != nil {
+			m.observer.OnFencingRejected(ctx, lease)
+		}
+		return ErrLeaseLost
 	}
 	return nil
 }
@@ -543,6 +590,9 @@ func (m *Manager) renewLoop(
 		case <-expiryTimer.C:
 			leaseLost.Store(true)
 			cancelWork()
+			if m.observer != nil {
+				m.observer.OnLeaseLost(parentCtx, current)
+			}
 			log.WithContext(parentCtx).Warnf("worker lease %s approaching expiry without renewal, cancelling worker", cfg.TaskName)
 			return
 		case <-renewTimer.C:
@@ -550,6 +600,9 @@ func (m *Manager) renewLoop(
 			if renewTimeout <= time.Nanosecond {
 				leaseLost.Store(true)
 				cancelWork()
+				if m.observer != nil {
+					m.observer.OnLeaseLost(parentCtx, current)
+				}
 				return
 			}
 
@@ -571,6 +624,9 @@ func (m *Manager) renewLoop(
 			if errors.Is(err, ErrLeaseLost) {
 				leaseLost.Store(true)
 				cancelWork()
+				if m.observer != nil {
+					m.observer.OnLeaseLost(parentCtx, current)
+				}
 				log.WithContext(parentCtx).Warnf("worker lease %s lost during renewal, cancelling worker", cfg.TaskName)
 				return
 			}

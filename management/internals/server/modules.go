@@ -102,6 +102,7 @@ func (s *BaseServer) AccountManager() account.Manager {
 		if err != nil {
 			log.Fatalf("failed to create account service: %v", err)
 		}
+		s.configureHAAccountSchedulers(accountManager)
 
 		s.AfterInit(func(s *BaseServer) {
 			accountManager.SetServiceManager(s.ServiceManager())
@@ -211,12 +212,14 @@ func (s *BaseServer) AgentNetworkManager() agentnetwork.Manager {
 			s.AccountManager(),
 			s.ServiceProxyController(),
 		)
-		// Sweep expired agent-network access logs per account retention,
-		// reusing the reverse-proxy cleanup interval config.
-		mgr.StartAccessLogCleanup(
-			context.Background(),
-			s.Config.ReverseProxy.AccessLogCleanupIntervalHours,
-		)
+		if !s.isHAEnabled() {
+			// Sweep expired agent-network access logs per account retention,
+			// reusing the reverse-proxy cleanup interval config.
+			mgr.StartAccessLogCleanup(
+				context.Background(),
+				s.Config.ReverseProxy.AccessLogCleanupIntervalHours,
+			)
+		}
 		return mgr
 	})
 }
