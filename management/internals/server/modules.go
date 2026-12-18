@@ -9,6 +9,8 @@ import (
 	"github.com/netbirdio/management-integrations/integrations"
 
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
+	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
+	eventstreamingmanager "github.com/netbirdio/netbird/management/internals/modules/eventstreaming/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
 	exitnodesmanager "github.com/netbirdio/netbird/management/internals/modules/exitnodes/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/peers"
@@ -106,6 +108,7 @@ func (s *BaseServer) AccountManager() account.Manager {
 		s.AfterInit(func(s *BaseServer) {
 			accountManager.SetServiceManager(s.ServiceManager())
 			accountManager.AddAccountDeletionHook(s.AgentNetworkManager().RemoveAccountGateway)
+			accountManager.AddAccountDeletionHook(s.EventStreamingManager().DeleteAccountIntegrations)
 		})
 
 		return accountManager
@@ -225,6 +228,40 @@ func (s *BaseServer) ZonesManager() zones.Manager {
 func (s *BaseServer) ExitNodesManager() exitnodes.Manager {
 	return Create(s, func() exitnodes.Manager {
 		return exitnodesmanager.NewManager(exitnodesmanager.NewRepository(s.DBConn()), s.DBConn(), s.Store(), s.AccountManager(), s.PermissionsManager())
+	})
+}
+
+// EventStreamingRepository returns the encrypted SQL repository for event streaming integrations.
+func (s *BaseServer) EventStreamingRepository() eventstreaming.Repository {
+	return Create(s, func() eventstreaming.Repository {
+		// Ensure core store migrations have run before queries hit event_streaming_integrations.
+		_ = s.Store()
+		return eventstreaming.NewRepository(s.DBConn(), s.FieldEncrypt())
+	})
+}
+
+// EventStreamingDispatcher returns the bounded async dispatcher that delivers saved audit events.
+func (s *BaseServer) EventStreamingDispatcher() *eventstreaming.Dispatcher {
+	return Create(s, func() *eventstreaming.Dispatcher {
+		dispatcher := eventstreaming.NewDispatcher(s.EventStreamingRepository(), eventstreaming.DispatcherOptions{
+			Meter:             s.Metrics().GetMeter(),
+			ValidationOptions: eventstreaming.DefaultValidationOptions(),
+		})
+		s.OnStop(dispatcher.Stop)
+		return dispatcher
+	})
+}
+
+// EventStreamingManager returns the permission-checked manager for event streaming integrations.
+func (s *BaseServer) EventStreamingManager() eventstreaming.Manager {
+	return Create(s, func() eventstreaming.Manager {
+		return eventstreamingmanager.NewManager(
+			s.EventStreamingRepository(),
+			s.EventStreamingDispatcher(),
+			s.AccountManager(),
+			s.PermissionsManager(),
+			eventstreaming.DefaultValidationOptions(),
+		)
 	})
 }
 

@@ -137,3 +137,45 @@ func TestGetPermissionsByRoleIncludesSubmodules(t *testing.T) {
 	require.True(t, ok, "permissions map should contain the providers submodule")
 	assert.True(t, providers[operations.Delete], "admin should delete on the providers submodule")
 }
+
+func TestEventStreamingPermissionsByRole(t *testing.T) {
+	manager := NewManager(nil)
+	ctx := context.Background()
+	allOperations := []operations.Operation{operations.Read, operations.Create, operations.Update, operations.Delete}
+
+	for _, roleName := range []types.UserRole{types.UserRoleOwner, types.UserRoleAdmin} {
+		perms, err := manager.GetPermissionsByRole(ctx, roleName)
+		require.NoError(t, err)
+		modPerms, ok := perms[modules.EventStreaming]
+		require.True(t, ok, "role %s should expose event_streaming module", roleName)
+		for _, op := range allOperations {
+			assert.True(t, modPerms[op], "role %s should allow %s on event_streaming", roleName, op)
+		}
+	}
+
+	auditorPerms, err := manager.GetPermissionsByRole(ctx, types.UserRoleAuditor)
+	require.NoError(t, err)
+	auditorES, ok := auditorPerms[modules.EventStreaming]
+	require.True(t, ok, "auditor should expose event_streaming module")
+	assert.True(t, auditorES[operations.Read], "auditor should read event_streaming")
+	assert.False(t, auditorES[operations.Create], "auditor must not create event_streaming")
+	assert.False(t, auditorES[operations.Update], "auditor must not update event_streaming")
+	assert.False(t, auditorES[operations.Delete], "auditor must not delete event_streaming")
+
+	deniedRoles := []types.UserRole{
+		types.UserRoleUser,
+		types.UserRoleNetworkAdmin,
+		types.UserRoleBillingAdmin,
+		types.UserRoleAgentNetworkAdmin,
+		types.UserRoleUsageViewer,
+	}
+	for _, roleName := range deniedRoles {
+		perms, err := manager.GetPermissionsByRole(ctx, roleName)
+		require.NoError(t, err)
+		modPerms, ok := perms[modules.EventStreaming]
+		require.True(t, ok, "role %s should expose event_streaming module", roleName)
+		for _, op := range allOperations {
+			assert.False(t, modPerms[op], "role %s must not allow %s on event_streaming", roleName, op)
+		}
+	}
+}
