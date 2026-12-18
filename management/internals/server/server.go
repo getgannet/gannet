@@ -85,12 +85,13 @@ type BaseServer struct {
 	letsEncryptListenAddress    string
 	autoResolveDomains          bool
 
-	proxyAuthClose    func()
-	domainCleanupStop func()
-	notificationsStop func()
-	idpPullStop       func()
-	edrStop           func()
-	trafficFlowStop   func()
+	proxyAuthClose     func()
+	domainCleanupStop  func()
+	notificationsStop  func()
+	idpPullStop        func()
+	edrStop            func()
+	trafficFlowStop    func()
+	eventStreamingStop func()
 
 	// grpcExtensions holds additional gRPC services, interceptors, and shutdown
 	// hooks registered by external modules via RegisterGRPCExtension. Populated
@@ -383,6 +384,9 @@ func (s *BaseServer) Stop() error {
 	}
 	if s.trafficFlowStop != nil {
 		s.trafficFlowStop()
+	}
+	if s.eventStreamingStop != nil {
+		s.eventStreamingStop()
 	}
 	_ = s.Store().Close(ctx)
 	_ = s.EventStore().Close(ctx)

@@ -672,3 +672,61 @@ type senderFunc func(ctx context.Context, integration *Integration, event Stream
 func (f senderFunc) Send(ctx context.Context, integration *Integration, event StreamEvent) error {
 	return f(ctx, integration, event)
 }
+
+func TestDispatcher_EnqueueStreamEventDeliversAndIsolatesMeta(t *testing.T) {
+	conn := dbtest.NewConn(t, &Integration{})
+	repo := NewRepository(conn, newTestFieldEncrypt(t))
+	ctx := context.Background()
+
+	_, err := repo.Create(ctx, &Integration{
+		AccountID: "acc-stream",
+		Platform:  PlatformGenericHTTP,
+		Enabled:   true,
+		Config:    map[string]string{"url": "https://example.invalid/hook"},
+	})
+	require.NoError(t, err)
+
+	delivered := make(chan StreamEvent, 1)
+	d := NewDispatcher(repo, DispatcherOptions{
+		QueueSize: 4,
+		Workers:   1,
+		Sender: senderFunc(func(_ context.Context, _ *Integration, event StreamEvent) error {
+			delivered <- event
+			return nil
+		}),
+	})
+	defer d.Stop()
+
+	assert.False(t, d.EnqueueStreamEvent(StreamEvent{}), "empty account ID must be rejected")
+
+	nested := map[string]any{"name": "peer-a"}
+	meta := map[string]any{"source": nested}
+	ev := StreamEvent{
+		Timestamp:    time.Now().UTC(),
+		Activity:     "Network traffic event",
+		ActivityCode: "network.traffic",
+		Message:      "Network traffic event",
+		AccountID:    "acc-stream",
+		InitiatorID:  "peer-1",
+		TargetID:     "peer-2",
+		Meta:         meta,
+	}
+	require.True(t, d.EnqueueStreamEvent(ev))
+
+	// Mutate caller maps after enqueueing to verify deep copy isolation.
+	nested["name"] = "mutated"
+	meta["extra"] = "mutated"
+
+	select {
+	case got := <-delivered:
+		assert.Equal(t, "network.traffic", got.ActivityCode)
+		assert.Equal(t, "acc-stream", got.AccountID)
+		src, ok := got.Meta["source"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "peer-a", src["name"])
+		_, hasExtra := got.Meta["extra"]
+		assert.False(t, hasExtra)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for streamed event delivery")
+	}
+}

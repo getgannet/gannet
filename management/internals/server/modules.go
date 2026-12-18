@@ -132,6 +132,7 @@ func (s *BaseServer) AccountManager() account.Manager {
 			accountManager.AddAccountDeletionHook(edrMgr.DeleteAccountData)
 
 			tfMgr := s.TrafficFlowManager()
+			tfMgr.AddEventHook(forwardTrafficEventToStreaming(s.EventStreamingDispatcher()))
 			accountManager.AddAccountDeletionHook(tfMgr.DeleteAccountData)
 			if secretsMgr, ok := s.SecretsManager().(*nbgrpc.TimeBasedAuthSecretsManager); ok {
 				tfMgr.SetOnFlowSettingsChanged(secretsMgr.PushFlowConfig)
@@ -274,6 +275,7 @@ func (s *BaseServer) EventStreamingDispatcher() *eventstreaming.Dispatcher {
 			Meter:             s.Metrics().GetMeter(),
 			ValidationOptions: eventstreaming.DefaultValidationOptions(),
 		})
+		s.eventStreamingStop = dispatcher.Stop
 		s.OnStop(dispatcher.Stop)
 		return dispatcher
 	})
