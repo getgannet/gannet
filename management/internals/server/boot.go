@@ -254,6 +254,12 @@ func (s *BaseServer) APIHandler() http.Handler {
 		return apiRouter
 	})
 
+	_ = CreateNamed(s, "http_idppull", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		s.registerIdpPullEndpoints(apiRouter)
+		return apiRouter
+	})
+
 	return s.Router()
 }
 
