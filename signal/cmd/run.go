@@ -121,6 +121,17 @@ var (
 				return fmt.Errorf("setup metrics: %v", err)
 			}
 
+			ha, err := initSignalHA(cmd.Context(), metricsServer.Meter)
+			if err != nil {
+				return fmt.Errorf("initialize signal HA: %w", err)
+			}
+			started := false
+			defer func() {
+				if !started {
+					ha.closeOnStartupError()
+				}
+			}()
+
 			opts = append(opts, signalKaep, signalKasp, grpc.StatsHandler(otelgrpc.NewServerHandler()))
 			grpcServer := grpc.NewServer(opts...)
 
@@ -135,7 +146,8 @@ var (
 			if err != nil {
 				return err
 			}
-			srv, err := server.NewServerWithPeerAuth(cmd.Context(), metricsServer.Meter, peerAuthCfg)
+			srvOpts := append([]server.Option{server.WithPeerAuth(peerAuthCfg)}, ha.serverOptions()...)
+			srv, err := server.NewServerWithOptions(cmd.Context(), metricsServer.Meter, srvOpts...)
 			if err != nil {
 				return fmt.Errorf("creating signal server: %v", err)
 			}
@@ -144,6 +156,7 @@ var (
 
 			grpcRootHandler := grpcHandlerFunc(grpcServer, metricsServer.Meter)
 
+			var httpServers []*http.Server
 			var certListener net.Listener
 			switch {
 			case certManager == nil:
@@ -152,14 +165,17 @@ var (
 				// answers TLS-ALPN-01 challenges when public port 443 is forwarded to it.
 				log.Infof("LetsEncrypt challenge server disabled, challenges are answered on port %d", signalPort)
 			default:
-				certListener, err = startServerWithCertManager(certManager, grpcRootHandler)
+				var certHTTPServer *http.Server
+				certListener, certHTTPServer, err = startServerWithCertManagerTracked(certManager, grpcRootHandler)
 				if err != nil {
 					return err
+				}
+				if certHTTPServer != nil {
+					httpServers = append(httpServers, certHTTPServer)
 				}
 			}
 
 			var compatListener net.Listener
-			var grpcListener net.Listener
 			var httpListener net.Listener
 
 			// Start the main server - always serve HTTP with WebSocket proxy support
@@ -171,7 +187,7 @@ var (
 					return err
 				}
 				log.Infof("running HTTP server with WebSocket proxy (no TLS): %s", httpListener.Addr().String())
-				serveHTTP(httpListener, grpcRootHandler)
+				httpServers = append(httpServers, serveHTTP(httpListener, grpcRootHandler))
 			} else if certManager == nil || signalPort != 443 {
 				// Serve HTTPS if not already handled by startServerWithCertManager
 				// (custom certificates or Let's Encrypt with custom port)
@@ -180,7 +196,7 @@ var (
 					return err
 				}
 				log.Infof("running HTTPS server with WebSocket proxy: %s", httpListener.Addr().String())
-				serveHTTP(httpListener, grpcRootHandler)
+				httpServers = append(httpServers, serveHTTP(httpListener, grpcRootHandler))
 			}
 
 			if signalPort != legacyGRPCPort {
@@ -193,28 +209,17 @@ var (
 				log.Infof("running gRPC backward compatibility server: %s", compatListener.Addr().String())
 			}
 
+			started = true
+			ha.markReady()
+
 			log.Infof("signal server version %s", version.NetbirdVersion())
 			log.Infof("started Signal Service")
 
 			SetupCloseHandler()
 
 			stopCode := <-stopCh
-			if certListener != nil {
-				_ = certListener.Close()
-				log.Infof("stopped LetsEncrypt challenge server")
-			}
-			if grpcListener != nil {
-				_ = grpcListener.Close()
-				log.Infof("stopped gRPC server")
-			}
-			if httpListener != nil {
-				_ = httpListener.Close()
-				log.Infof("stopped HTTP server")
-			}
-			if compatListener != nil {
-				_ = compatListener.Close()
-				log.Infof("stopped gRPC backward compatibility server")
-			}
+			drainSignalServer(cmd.Context(), srv, grpcServer, httpServers, []net.Listener{certListener, httpListener, compatListener}, ha)
+			log.Infof("stopped Signal listeners and drained active streams")
 
 			ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Second)
 			defer cancel()
@@ -297,23 +302,28 @@ func getTLSConfigurations() ([]grpc.ServerOption, *autocert.Manager, *tls.Config
 }
 
 func startServerWithCertManager(certManager *autocert.Manager, grpcRootHandler http.Handler) (net.Listener, error) {
+	ln, _, err := startServerWithCertManagerTracked(certManager, grpcRootHandler)
+	return ln, err
+}
+
+func startServerWithCertManagerTracked(certManager *autocert.Manager, grpcRootHandler http.Handler) (net.Listener, *http.Server, error) {
 	if signalPort == 443 {
 		// a call to certManager.Listener() always creates a new listener so we do it once
 		httpListener := certManager.Listener()
 		// running gRPC and HTTP cert manager on the same port
-		serveHTTP(httpListener, certManager.HTTPHandler(grpcRootHandler))
+		httpSrv := serveHTTP(httpListener, certManager.HTTPHandler(grpcRootHandler))
 		log.Infof("running HTTP server (LetsEncrypt challenge handler) and gRPC server on the same port: %s", httpListener.Addr().String())
-		return httpListener, nil
+		return httpListener, httpSrv, nil
 	}
 
 	httpListener, err := tls.Listen("tcp", signalLetsencryptListen, certManager.TLSConfig())
 	if err != nil {
-		return nil, fmt.Errorf("create LetsEncrypt challenge listener on %s: %w", signalLetsencryptListen, err)
+		return nil, nil, fmt.Errorf("create LetsEncrypt challenge listener on %s: %w", signalLetsencryptListen, err)
 	}
 	// Start the HTTP cert manager server separately
-	serveHTTP(httpListener, certManager.HTTPHandler(nil))
+	httpSrv := serveHTTP(httpListener, certManager.HTTPHandler(nil))
 	log.Infof("running HTTP server (LetsEncrypt challenge handler): %s", httpListener.Addr().String())
-	return httpListener, nil
+	return httpListener, httpSrv, nil
 }
 
 func grpcHandlerFunc(grpcServer *grpc.Server, meter metric.Meter) http.Handler {
@@ -338,19 +348,20 @@ func notifyStop(msg string) {
 	}
 }
 
-func serveHTTP(httpListener net.Listener, handler http.Handler) {
+func serveHTTP(httpListener net.Listener, handler http.Handler) *http.Server {
+	// Use h2c to support HTTP/2 without TLS (needed for gRPC)
+	h1s := &http.Server{
+		//nolint:staticcheck // h2c also handles the HTTP/1 Upgrade mechanism, which http.Server's UnencryptedHTTP2 does not
+		Handler: h2c.NewHandler(handler, &http2.Server{MaxReadFrameSize: h2cMaxReadFrameSize}),
+	}
 	go func() {
-		// Use h2c to support HTTP/2 without TLS (needed for gRPC)
-		h1s := &http.Server{
-			//nolint:staticcheck // h2c also handles the HTTP/1 Upgrade mechanism, which http.Server's UnencryptedHTTP2 does not
-			Handler: h2c.NewHandler(handler, &http2.Server{MaxReadFrameSize: h2cMaxReadFrameSize}),
-		}
 		err := h1s.Serve(httpListener)
-		// Closing the listener on shutdown is not a failure.
-		if err != nil && !errors.Is(err, net.ErrClosed) {
+		// Closing the listener or graceful shutdown is not a failure.
+		if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, http.ErrServerClosed) {
 			notifyStop(fmt.Sprintf("failed running HTTP server %v", err))
 		}
 	}()
+	return h1s
 }
 
 func serveGRPC(grpcServer *grpc.Server, port int) (net.Listener, error) {

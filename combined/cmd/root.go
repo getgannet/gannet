@@ -35,12 +35,15 @@ import (
 	relayServer "github.com/netbirdio/netbird/relay/server"
 	"github.com/netbirdio/netbird/relay/server/listener"
 	"github.com/netbirdio/netbird/relay/server/listener/ws"
+	"github.com/netbirdio/netbird/shared/ha/health"
+	hanats "github.com/netbirdio/netbird/shared/ha/nats"
 	"github.com/netbirdio/netbird/shared/ha/redact"
 	syncgrpc "github.com/netbirdio/netbird/shared/management/grpc"
 	sharedMetrics "github.com/netbirdio/netbird/shared/metrics"
 	"github.com/netbirdio/netbird/shared/peerauth"
 	"github.com/netbirdio/netbird/shared/relay/auth"
 	"github.com/netbirdio/netbird/shared/signal/proto"
+	signaldispatcher "github.com/netbirdio/netbird/signal/dispatcher"
 	signalServer "github.com/netbirdio/netbird/signal/server"
 	"github.com/netbirdio/netbird/stun"
 	"github.com/netbirdio/netbird/util"
@@ -111,6 +114,9 @@ func execute(cmd *cobra.Command, _ []string) error {
 	// Start management server (this also starts the HTTP listener)
 	if servers.mgmtSrv != nil {
 		if err := servers.mgmtSrv.Start(cmd.Context()); err != nil {
+			if servers.signalSrv != nil {
+				servers.signalSrv.Stop()
+			}
 			cleanupSTUNListeners(servers.stunListeners)
 			return fmt.Errorf("failed to start management server: %w", err)
 		}
@@ -204,6 +210,7 @@ type serverInstances struct {
 	relaySrv      *relayServer.Server
 	mgmtSrv       mgmtServer.Server
 	signalSrv     *signalServer.Server
+	signalNATS    *hanats.Client
 	healthcheck   *healthcheck.Server
 	stunServer    *stun.Server
 	stunListeners []*net.UDPConn
@@ -242,6 +249,9 @@ func createAllServers(ctx context.Context, cfg *CombinedConfig) (*serverInstance
 	}
 
 	if err := servers.createHealthcheckServer(cfg); err != nil {
+		if servers.signalSrv != nil {
+			servers.signalSrv.Stop()
+		}
 		return nil, err
 	}
 
@@ -359,8 +369,50 @@ func (s *serverInstances) createSignalServer(ctx context.Context, cfg *CombinedC
 		Required:  cfg.Server.PeerAuth.Required,
 		CheckTime: cfg.Server.PeerAuth.CheckTime,
 	}
-	s.signalSrv, err = signalServer.NewServerWithPeerAuth(ctx, s.metricsServer.Meter, pa, "signal_")
+
+	opts := []signalServer.Option{
+		signalServer.WithPeerAuth(pa),
+		signalServer.WithMetricsPrefix("signal_"),
+	}
+
+	var natsDisp *signaldispatcher.NATSDispatcher
+	if cfg.Server.HA.Enabled {
+		natsClient, err := hanats.Connect(hanats.Config{
+			Endpoints: cfg.Server.HA.NATSEndpoints,
+			Name:      "gannet-combined-signal",
+		})
+		if err != nil {
+			cleanupSTUNListeners(s.stunListeners)
+			return fmt.Errorf("connect signal HA NATS client: %w", err)
+		}
+
+		queueSize := signaldispatcher.PeerQueueSizeFromEnv()
+		natsDisp, err = signaldispatcher.NewNATSDispatcher(
+			ctx,
+			s.metricsServer.Meter,
+			signaldispatcher.NewClientBus(natsClient),
+			signaldispatcher.WithPeerQueueSize(queueSize),
+			signaldispatcher.WithMetricsPrefix("signal_"),
+			signaldispatcher.WithOwnedCloser(natsClient),
+		)
+		if err != nil {
+			_ = natsClient.Close()
+			cleanupSTUNListeners(s.stunListeners)
+			return fmt.Errorf("create signal HA NATS dispatcher: %w", err)
+		}
+
+		s.signalNATS = natsClient
+		opts = append(opts, signalServer.WithMessageDispatcher(natsDisp))
+		log.Infof("Combined Signal HA NATS dispatcher enabled (nats=%s, peerQueueSize=%d)",
+			redact.URLList(cfg.Server.HA.NATSEndpoints), queueSize)
+	}
+
+	s.signalSrv, err = signalServer.NewServerWithOptions(ctx, s.metricsServer.Meter, opts...)
 	if err != nil {
+		if natsDisp != nil {
+			_ = natsDisp.Close()
+			s.signalNATS = nil
+		}
 		cleanupSTUNListeners(s.stunListeners)
 		return fmt.Errorf("failed to create signal server: %w", err)
 	}
@@ -419,6 +471,12 @@ func setupServerHooks(servers *serverInstances, cfg *CombinedConfig) {
 					log.Infof("Signal server registered on port %s", cfg.Server.ListenAddress)
 				}
 
+				if servers.signalNATS != nil {
+					if healthHandler := s.HAHealthHandler(); healthHandler != nil {
+						registerCombinedNATSHealth(healthHandler, s.HANATSClient(), servers.signalNATS)
+					}
+				}
+
 				s.SetHandlerFunc(createCombinedHandler(grpcSrv, s.APIHandler(), s.IDPHandler(), servers.relaySrv, servers.metricsServer.Meter, cfg))
 				if servers.relaySrv != nil {
 					log.Infof("Relay WebSocket handler added (path: /relay)")
@@ -426,6 +484,26 @@ func setupServerHooks(servers *serverInstances, cfg *CombinedConfig) {
 			})
 		}
 	}
+}
+
+func registerCombinedNATSHealth(h *health.Handler, mgmtNATS, signalNATS *hanats.Client) {
+	if h == nil {
+		return
+	}
+	h.RegisterDependency(health.DependencyNATS, func(ctx context.Context) error {
+		var errs []error
+		if mgmtNATS != nil {
+			if err := mgmtNATS.HealthCheck(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("management: %w", err))
+			}
+		}
+		if signalNATS != nil {
+			if err := signalNATS.HealthCheck(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("signal: %w", err))
+			}
+		}
+		return errors.Join(errs...)
+	})
 }
 
 func startServers(wg *sync.WaitGroup, srv *relayServer.Server, httpHealthcheck *healthcheck.Server, stunServer *stun.Server, metricsServer *sharedMetrics.Metrics) {
@@ -477,6 +555,11 @@ func shutdownServers(ctx context.Context, srv *relayServer.Server, httpHealthche
 		if err := srv.Shutdown(ctx); err != nil {
 			errs = multierror.Append(errs, fmt.Errorf("failed to close relay server: %w", err))
 		}
+	}
+
+	if signalSrv != nil {
+		signalSrv.StartDraining()
+		signalSrv.DisconnectPeers()
 	}
 
 	if mgmtSrv != nil {
