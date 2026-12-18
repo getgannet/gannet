@@ -63,14 +63,14 @@ func (s *datadogSender) Send(ctx context.Context, integration *Integration, even
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return &deliveryError{retryable: false, msg: "create datadog request", cause: err}
+		return &deliveryError{retryable: false, msg: "create datadog request", cause: sanitizeTransportError(err)}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("DD-API-KEY", apiKey)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return &deliveryError{retryable: true, msg: "send datadog request", cause: err}
+		return &deliveryError{retryable: true, msg: "send datadog request", cause: sanitizeTransportError(err)}
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainResponseBytes))

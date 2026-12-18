@@ -198,7 +198,7 @@ func (r *sqlRepository) encryptConfig(cfg map[string]string) (string, error) {
 		return "", fmt.Errorf("marshal config: %w", err)
 	}
 	if r.fieldEncrypt == nil {
-		return string(raw), nil
+		return "", errors.New("encryption key is required to store event streaming config")
 	}
 	ciphertext, err := r.fieldEncrypt.Encrypt(string(raw))
 	if err != nil {

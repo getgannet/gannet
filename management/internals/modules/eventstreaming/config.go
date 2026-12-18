@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"text/template/parse"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -22,25 +23,32 @@ const (
 	// EnvAllowInsecureHTTP allows plain http:// destination URLs when set to a truthy boolean.
 	EnvAllowInsecureHTTP = "NB_EVENT_STREAMING_ALLOW_INSECURE_HTTP"
 
-	cfgKeyAPIKey          = "api_key"
-	cfgKeyAPIURL          = "api_url"
-	cfgKeySite            = "site"
-	cfgKeyAccessKey       = "access_key"
-	cfgKeyAccessKeyID     = "access_key_id"
-	cfgKeySecretKey       = "secret_key"
-	cfgKeySecretAccessKey = "secret_access_key"
-	cfgKeySessionToken    = "session_token"
-	cfgKeyBucketName      = "bucket_name"
-	cfgKeyStreamName      = "stream_name"
-	cfgKeyRegion          = "region"
-	cfgKeyEndpoint        = "endpoint"
-	cfgKeyPrefix          = "prefix"
-	cfgKeyURL             = "url"
-	cfgKeyHeaders         = "headers"
-	cfgKeyBodyTemplate    = "body_template"
+	cfgKeyAPIKey             = "api_key"
+	cfgKeyAPIURL             = "api_url"
+	cfgKeySite               = "site"
+	cfgKeyAccessKey          = "access_key"
+	cfgKeyAccessKeyID        = "access_key_id"
+	cfgKeySecretKey          = "secret_key"
+	cfgKeySecretAccessKey    = "secret_access_key"
+	cfgKeySessionToken       = "session_token"
+	cfgKeyBucketName         = "bucket_name"
+	cfgKeyStreamName         = "stream_name"
+	cfgKeyDeliveryStreamName = "delivery_stream_name"
+	cfgKeyRegion             = "region"
+	cfgKeyEndpoint           = "endpoint"
+	cfgKeyPrefix             = "prefix"
+	cfgKeyURL                = "url"
+	cfgKeyHeaders            = "headers"
+	cfgKeyBodyTemplate       = "body_template"
 
 	authSchemeBasic  = "Basic "
 	authSchemeBearer = "Bearer "
+
+	maxBodyTemplateBytes = 64 << 10 // 64 KiB
+	maxHeadersJSONBytes  = 16 << 10 // 16 KiB
+	maxHeaderCount       = 64
+	maxHeaderNameBytes   = 256
+	maxHeaderValueBytes  = 4096
 )
 
 var (
@@ -66,6 +74,9 @@ var (
 		"credential",
 		"api-key",
 		"apikey",
+		"x-api_key",
+		"x-auth",
+		"x-access-key",
 		"x-key",
 		"cookie",
 	}
@@ -150,7 +161,7 @@ func validateS3Config(cfg map[string]string, opts ValidationOptions) error {
 	if bucket == "" {
 		return errors.New("s3 bucket_name is required")
 	}
-	if strings.ContainsAny(bucket, " \t\r\n/\\") {
+	if strings.ContainsAny(bucket, " \t\r\n/\\?#@:") || strings.Contains(bucket, "..") {
 		return errors.New("s3 bucket_name contains invalid characters")
 	}
 
@@ -161,7 +172,7 @@ func validateS3Config(cfg map[string]string, opts ValidationOptions) error {
 }
 
 func validateFirehoseConfig(cfg map[string]string, opts ValidationOptions) error {
-	stream := strings.TrimSpace(cfg[cfgKeyStreamName])
+	stream := firstNonEmpty(cfg[cfgKeyStreamName], cfg[cfgKeyDeliveryStreamName])
 	if stream == "" {
 		return errors.New("firehose stream_name is required")
 	}
@@ -200,6 +211,10 @@ func validateAWSCommon(cfg map[string]string, opts ValidationOptions) error {
 		return errors.New("secret_key must not be a masked placeholder")
 	}
 
+	if strings.TrimSpace(cfg[cfgKeySessionToken]) == MaskedValue {
+		return errors.New("session_token must not be a masked placeholder")
+	}
+
 	if endpoint := strings.TrimSpace(cfg[cfgKeyEndpoint]); endpoint != "" {
 		if err := validateDestinationURL(endpoint, opts); err != nil {
 			return fmt.Errorf("endpoint: %w", err)
@@ -218,8 +233,14 @@ func validateGenericHTTPConfig(cfg map[string]string, opts ValidationOptions) er
 	}
 
 	if rawHeaders := strings.TrimSpace(cfg[cfgKeyHeaders]); rawHeaders != "" {
-		if _, err := parseAndValidateHeaders(rawHeaders); err != nil {
+		headers, err := parseAndValidateHeaders(rawHeaders)
+		if err != nil {
 			return fmt.Errorf("generic_http headers: %w", err)
+		}
+		for k, v := range headers {
+			if isSensitiveHeader(k) && isMaskedHeaderValue(v) {
+				return fmt.Errorf("generic_http headers: header %q must not be a masked placeholder", k)
+			}
 		}
 	}
 
@@ -273,13 +294,25 @@ func validateHostname(host string) error {
 }
 
 func parseAndValidateHeaders(raw string) (map[string]string, error) {
+	if len(raw) > maxHeadersJSONBytes {
+		return nil, fmt.Errorf("headers JSON exceeds maximum size of %d bytes", maxHeadersJSONBytes)
+	}
 	var headers map[string]string
 	if err := json.Unmarshal([]byte(raw), &headers); err != nil {
 		return nil, fmt.Errorf("must be a JSON object of string key-value pairs: %w", err)
 	}
+	if len(headers) > maxHeaderCount {
+		return nil, fmt.Errorf("too many headers (max %d)", maxHeaderCount)
+	}
 	for k, v := range headers {
 		if strings.TrimSpace(k) == "" {
 			return nil, errors.New("header name must not be empty")
+		}
+		if len(k) > maxHeaderNameBytes {
+			return nil, fmt.Errorf("header name exceeds maximum length of %d bytes", maxHeaderNameBytes)
+		}
+		if len(v) > maxHeaderValueBytes {
+			return nil, fmt.Errorf("header %q value exceeds maximum length of %d bytes", k, maxHeaderValueBytes)
 		}
 		if strings.ContainsAny(k, "\r\n:") {
 			return nil, fmt.Errorf("header name %q contains invalid characters", k)
@@ -292,7 +325,57 @@ func parseAndValidateHeaders(raw string) (map[string]string, error) {
 }
 
 func parseBodyTemplate(raw string) (*template.Template, error) {
-	return template.New("event_body").Option("missingkey=zero").Parse(raw)
+	if len(raw) > maxBodyTemplateBytes {
+		return nil, fmt.Errorf("body template exceeds maximum size of %d bytes", maxBodyTemplateBytes)
+	}
+	tpl, err := template.New("event_body").Option("missingkey=zero").Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(tpl.Templates()) > 1 {
+		return nil, errors.New("sub-template definitions are not allowed")
+	}
+	if tpl.Tree != nil && tpl.Tree.Root != nil {
+		if err := rejectTemplateNodes(tpl.Tree.Root); err != nil {
+			return nil, err
+		}
+	}
+	return tpl, nil
+}
+
+func rejectTemplateNodes(node parse.Node) error {
+	if node == nil {
+		return nil
+	}
+	switch n := node.(type) {
+	case *parse.TemplateNode:
+		return errors.New("template invocations are not allowed")
+	case *parse.ListNode:
+		if n == nil {
+			return nil
+		}
+		for _, child := range n.Nodes {
+			if err := rejectTemplateNodes(child); err != nil {
+				return err
+			}
+		}
+	case *parse.IfNode:
+		if err := rejectTemplateNodes(n.List); err != nil {
+			return err
+		}
+		return rejectTemplateNodes(n.ElseList)
+	case *parse.RangeNode:
+		if err := rejectTemplateNodes(n.List); err != nil {
+			return err
+		}
+		return rejectTemplateNodes(n.ElseList)
+	case *parse.WithNode:
+		if err := rejectTemplateNodes(n.List); err != nil {
+			return err
+		}
+		return rejectTemplateNodes(n.ElseList)
+	}
+	return nil
 }
 
 // MaskConfig returns a copy of cfg with all secret fields and sensitive HTTP headers masked.
@@ -317,7 +400,9 @@ func MaskConfig(platform Platform, cfg map[string]string) map[string]string {
 }
 
 // MergeConfig merges an incoming update config with existing stored config so omitted
-// or masked secret values do not overwrite stored credentials.
+// or masked secret values do not overwrite stored credentials. When the destination
+// endpoint changes, stored secrets and headers are never carried over so write-only
+// credentials cannot be redirected to a new host.
 func MergeConfig(platform Platform, existing, incoming map[string]string) (map[string]string, error) {
 	if len(incoming) == 0 {
 		return maps.Clone(existing), nil
@@ -328,9 +413,36 @@ func MergeConfig(platform Platform, existing, incoming map[string]string) (map[s
 		merged[k] = v
 	}
 
-	// Preserve existing secret keys when omitted, empty, or sent back masked.
+	if destinationChanged(platform, existing, incoming) {
+		if err := rejectMaskedOnDestinationChange(platform, incoming); err != nil {
+			return nil, err
+		}
+		// Copy only non-secret, non-credential, non-header fields omitted from partial updates.
+		for k, oldVal := range existing {
+			if isSecretConfigKey(k) || k == cfgKeyAccessKey || k == cfgKeyAccessKeyID || (platform == PlatformGenericHTTP && k == cfgKeyHeaders) {
+				continue
+			}
+			if _, present := merged[k]; !present {
+				if hasReplacementAWSAlias(k, merged) {
+					continue
+				}
+				merged[k] = oldVal
+			}
+		}
+		return merged, nil
+	}
+
+	// Preserve existing secret keys when omitted or sent back masked.
+	// Optional session_token can be explicitly cleared with "".
 	for k, oldVal := range existing {
 		if oldVal == "" {
+			continue
+		}
+		if k == cfgKeySessionToken {
+			newVal, present := merged[k]
+			if !present || newVal == MaskedValue {
+				merged[k] = oldVal
+			}
 			continue
 		}
 		if isSecretConfigKey(k) || k == cfgKeyAccessKey || k == cfgKeyAccessKeyID {
@@ -365,6 +477,49 @@ func MergeConfig(platform Platform, existing, incoming map[string]string) (map[s
 	return merged, nil
 }
 
+func destinationChanged(platform Platform, existing, incoming map[string]string) bool {
+	changed := func(key string) bool {
+		newVal, present := incoming[key]
+		if !present {
+			return false
+		}
+		return strings.TrimSpace(newVal) != strings.TrimSpace(existing[key])
+	}
+
+	switch platform {
+	case PlatformGenericHTTP:
+		return changed(cfgKeyURL)
+	case PlatformDatadog:
+		return changed(cfgKeyAPIURL) || changed(cfgKeySite)
+	case PlatformS3, PlatformFirehose:
+		return changed(cfgKeyEndpoint)
+	default:
+		return false
+	}
+}
+
+func rejectMaskedOnDestinationChange(platform Platform, incoming map[string]string) error {
+	for k, v := range incoming {
+		if (isSecretConfigKey(k) || k == cfgKeyAccessKey || k == cfgKeyAccessKeyID) && v == MaskedValue {
+			return fmt.Errorf("%s must be provided when changing destination endpoint", k)
+		}
+	}
+	if platform == PlatformGenericHTTP {
+		if rawHeaders := strings.TrimSpace(incoming[cfgKeyHeaders]); rawHeaders != "" {
+			headers, err := parseAndValidateHeaders(rawHeaders)
+			if err != nil {
+				return fmt.Errorf("generic_http headers: %w", err)
+			}
+			for k, v := range headers {
+				if isMaskedHeaderValue(v) {
+					return fmt.Errorf("header %q must be provided when changing destination endpoint", k)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func hasReplacementAWSAlias(key string, incoming map[string]string) bool {
 	switch key {
 	case cfgKeyAccessKey:
@@ -379,6 +534,10 @@ func hasReplacementAWSAlias(key string, incoming map[string]string) bool {
 	case cfgKeySecretAccessKey:
 		v := incoming[cfgKeySecretKey]
 		return v != "" && v != MaskedValue
+	case cfgKeyStreamName:
+		return strings.TrimSpace(incoming[cfgKeyDeliveryStreamName]) != ""
+	case cfgKeyDeliveryStreamName:
+		return strings.TrimSpace(incoming[cfgKeyStreamName]) != ""
 	default:
 		return false
 	}

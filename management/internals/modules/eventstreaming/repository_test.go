@@ -154,6 +154,28 @@ func TestSqlRepository_FailClosedWithoutEncryptionKey(t *testing.T) {
 	_, err = unencryptedRepo.Get(ctx, "acc-1", created.ID)
 	require.Error(t, err)
 
+	// Writing without an encryption key must also fail closed and never store plaintext.
+	_, err = unencryptedRepo.Create(ctx, &Integration{
+		AccountID: "acc-2",
+		Platform:  PlatformDatadog,
+		Enabled:   true,
+		Config:    map[string]string{"api_key": "never-store-plaintext", "site": "datadoghq.com"},
+	})
+	require.Error(t, err)
+
+	_, err = unencryptedRepo.Update(ctx, &Integration{
+		ID:        created.ID,
+		AccountID: "acc-1",
+		Platform:  PlatformDatadog,
+		Enabled:   false,
+		Config:    map[string]string{"api_key": "never-store-plaintext", "site": "datadoghq.com"},
+	})
+	require.Error(t, err)
+
+	var acc2Count int64
+	require.NoError(t, conn.DB(nil).Model(&Integration{}).Where("account_id = ?", "acc-2").Count(&acc2Count).Error)
+	assert.Zero(t, acc2Count, "failed unencrypted Create must not insert a row")
+
 	// Reading with a different key must also fail closed.
 	wrongKeyRepo := NewRepository(conn, newTestFieldEncrypt(t))
 	_, err = wrongKeyRepo.Get(ctx, "acc-1", created.ID)

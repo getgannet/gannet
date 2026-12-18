@@ -47,7 +47,7 @@ func newFirehoseSender(client *http.Client, opts ValidationOptions) *firehoseSen
 
 func (s *firehoseSender) Send(ctx context.Context, integration *Integration, event StreamEvent) error {
 	cfg := integration.Config
-	streamName := strings.TrimSpace(cfg[cfgKeyStreamName])
+	streamName := firstNonEmpty(cfg[cfgKeyStreamName], cfg[cfgKeyDeliveryStreamName])
 	region := strings.TrimSpace(cfg[cfgKeyRegion])
 	accessKey := firstNonEmpty(cfg[cfgKeyAccessKey], cfg[cfgKeyAccessKeyID])
 	secretKey := firstNonEmpty(cfg[cfgKeySecretKey], cfg[cfgKeySecretAccessKey])
@@ -55,6 +55,9 @@ func (s *firehoseSender) Send(ctx context.Context, integration *Integration, eve
 
 	if streamName == "" || !awsRegionRe.MatchString(region) || accessKey == "" || secretKey == "" {
 		return &deliveryError{retryable: false, msg: "incomplete firehose configuration"}
+	}
+	if accessKey == MaskedValue || secretKey == MaskedValue || sessionToken == MaskedValue {
+		return &deliveryError{retryable: false, msg: "firehose credentials must not be masked placeholders"}
 	}
 
 	endpoint := strings.TrimSpace(cfg[cfgKeyEndpoint])
@@ -81,7 +84,7 @@ func (s *firehoseSender) Send(ctx context.Context, integration *Integration, eve
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return &deliveryError{retryable: false, msg: "create firehose request", cause: err}
+		return &deliveryError{retryable: false, msg: "create firehose request", cause: sanitizeTransportError(err)}
 	}
 	req.Header.Set("Content-Type", firehoseContentType)
 	req.Header.Set("X-Amz-Target", firehosePutRecordOp)
@@ -100,7 +103,7 @@ func (s *firehoseSender) Send(ctx context.Context, integration *Integration, eve
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return &deliveryError{retryable: true, msg: "send firehose request", cause: err}
+		return &deliveryError{retryable: true, msg: "send firehose request", cause: sanitizeTransportError(err)}
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainResponseBytes))

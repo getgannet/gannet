@@ -2,6 +2,7 @@ package eventstreaming
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -102,6 +103,31 @@ func TestValidateConfig(t *testing.T) {
 			wantErr: "region",
 		},
 		{
+			name:     "s3 rejects bucket_name with URL metacharacters or dotdot",
+			platform: PlatformS3,
+			cfg: map[string]string{
+				"bucket_name": "audit..bucket?foo=1",
+				"region":      "us-east-1",
+				"access_key":  "AKIAEXAMPLE",
+				"secret_key":  "super-secret",
+			},
+			opts:    strict,
+			wantErr: "bucket_name",
+		},
+		{
+			name:     "s3 rejects masked session_token",
+			platform: PlatformS3,
+			cfg: map[string]string{
+				"bucket_name":   "audit-events",
+				"region":        "us-east-1",
+				"access_key":    "AKIAEXAMPLE",
+				"secret_key":    "super-secret",
+				"session_token": MaskedValue,
+			},
+			opts:    strict,
+			wantErr: "session_token",
+		},
+		{
 			name:     "valid firehose",
 			platform: PlatformFirehose,
 			cfg: map[string]string{
@@ -109,6 +135,17 @@ func TestValidateConfig(t *testing.T) {
 				"region":      "us-west-2",
 				"access_key":  "AKIAEXAMPLE",
 				"secret_key":  "super-secret",
+			},
+			opts: strict,
+		},
+		{
+			name:     "valid firehose with delivery_stream_name alias",
+			platform: PlatformFirehose,
+			cfg: map[string]string{
+				"delivery_stream_name": "gannet-audit",
+				"region":               "us-west-2",
+				"access_key":           "AKIAEXAMPLE",
+				"secret_key":           "super-secret",
 			},
 			opts: strict,
 		},
@@ -121,6 +158,36 @@ func TestValidateConfig(t *testing.T) {
 				"body_template": `{"id":"{{.ID}}","msg":"{{.Message}}"}`,
 			},
 			opts: strict,
+		},
+		{
+			name:     "generic_http rejects masked sensitive header on create",
+			platform: PlatformGenericHTTP,
+			cfg: map[string]string{
+				"url":     "https://siem.example.com/ingest",
+				"headers": `{"Authorization":"Bearer ****"}`,
+			},
+			opts:    strict,
+			wantErr: "masked placeholder",
+		},
+		{
+			name:     "generic_http rejects masked x-auth header on create",
+			platform: PlatformGenericHTTP,
+			cfg: map[string]string{
+				"url":     "https://siem.example.com/ingest",
+				"headers": `{"X-Auth":"****"}`,
+			},
+			opts:    strict,
+			wantErr: "masked placeholder",
+		},
+		{
+			name:     "generic_http rejects oversized headers",
+			platform: PlatformGenericHTTP,
+			cfg: map[string]string{
+				"url":     "https://siem.example.com/ingest",
+				"headers": `{"X-Big":"` + strings.Repeat("a", maxHeaderValueBytes+1) + `"}`,
+			},
+			opts:    strict,
+			wantErr: "maximum length",
 		},
 		{
 			name:     "generic_http rejects userinfo in URL",
@@ -150,6 +217,36 @@ func TestValidateConfig(t *testing.T) {
 			},
 			opts:    strict,
 			wantErr: "body_template",
+		},
+		{
+			name:     "generic_http rejects recursive sub-template definition",
+			platform: PlatformGenericHTTP,
+			cfg: map[string]string{
+				"url":           "https://siem.example.com/ingest",
+				"body_template": `{{define "a"}}{{template "a" .}}{{end}}{{template "a" .}}`,
+			},
+			opts:    strict,
+			wantErr: "sub-template",
+		},
+		{
+			name:     "generic_http rejects nested template invocation",
+			platform: PlatformGenericHTTP,
+			cfg: map[string]string{
+				"url":           "https://siem.example.com/ingest",
+				"body_template": `{{if .ID}}{{template "event_body" .}}{{end}}`,
+			},
+			opts:    strict,
+			wantErr: "template invocations",
+		},
+		{
+			name:     "generic_http rejects oversized body_template",
+			platform: PlatformGenericHTTP,
+			cfg: map[string]string{
+				"url":           "https://siem.example.com/ingest",
+				"body_template": strings.Repeat("x", maxBodyTemplateBytes+1),
+			},
+			opts:    strict,
+			wantErr: "maximum size",
 		},
 		{
 			name:     "unsupported platform",
@@ -207,7 +304,7 @@ func TestMaskConfig(t *testing.T) {
 	t.Run("generic_http preserves scheme prefix on Authorization and masks sensitive headers", func(t *testing.T) {
 		masked := MaskConfig(PlatformGenericHTTP, map[string]string{
 			"url":           "https://siem.example.com/events",
-			"headers":       `{"Authorization":"Bearer secret-jwt","X-API-Key":"my-api-key","X-Env":"production"}`,
+			"headers":       `{"Authorization":"Bearer secret-jwt","X-API-Key":"my-api-key","X-Auth":"auth-val","X-Access-Key":"ak-val","X-Api_Key":"ak2-val","X-Env":"production"}`,
 			"body_template": `{"id":"{{.ID}}"}`,
 		})
 		assert.Equal(t, "https://siem.example.com/events", masked["url"])
@@ -217,6 +314,9 @@ func TestMaskConfig(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(masked["headers"]), &hdrs))
 		assert.Equal(t, "Bearer ****", hdrs["Authorization"])
 		assert.Equal(t, MaskedValue, hdrs["X-API-Key"])
+		assert.Equal(t, MaskedValue, hdrs["X-Auth"])
+		assert.Equal(t, MaskedValue, hdrs["X-Access-Key"])
+		assert.Equal(t, MaskedValue, hdrs["X-Api_Key"])
 		assert.Equal(t, "production", hdrs["X-Env"])
 	})
 
@@ -232,7 +332,7 @@ func TestMaskConfig(t *testing.T) {
 }
 
 func TestMergeConfig(t *testing.T) {
-	t.Run("preserves datadog secret when omitted or sent masked", func(t *testing.T) {
+	t.Run("preserves datadog secret when destination is unchanged", func(t *testing.T) {
 		existing := map[string]string{
 			"api_key": "real-api-key",
 			"api_url": "https://http-intake.logs.datadoghq.eu/api/v2/logs",
@@ -240,35 +340,107 @@ func TestMergeConfig(t *testing.T) {
 
 		mergedMasked, err := MergeConfig(PlatformDatadog, existing, map[string]string{
 			"api_key": MaskedValue,
-			"api_url": "https://http-intake.logs.datadoghq.com/api/v2/logs",
+			"api_url": "https://http-intake.logs.datadoghq.eu/api/v2/logs",
 		})
 		require.NoError(t, err)
 		assert.Equal(t, "real-api-key", mergedMasked["api_key"])
-		assert.Equal(t, "https://http-intake.logs.datadoghq.com/api/v2/logs", mergedMasked["api_url"])
+		assert.Equal(t, "https://http-intake.logs.datadoghq.eu/api/v2/logs", mergedMasked["api_url"])
 
 		mergedOmitted, err := MergeConfig(PlatformDatadog, existing, map[string]string{
-			"api_url": "https://http-intake.logs.us3.datadoghq.com/api/v2/logs",
+			"api_url": "https://http-intake.logs.datadoghq.eu/api/v2/logs",
 		})
 		require.NoError(t, err)
 		assert.Equal(t, "real-api-key", mergedOmitted["api_key"])
-		assert.Equal(t, "https://http-intake.logs.us3.datadoghq.com/api/v2/logs", mergedOmitted["api_url"])
 	})
 
-	t.Run("preserves masked generic_http headers and allows header removal", func(t *testing.T) {
+	t.Run("blocks secret carryover when destination endpoint changes", func(t *testing.T) {
+		// Datadog: masked api_key with changed api_url is rejected.
+		existingDD := map[string]string{
+			"api_key": "real-api-key",
+			"api_url": "https://http-intake.logs.datadoghq.eu/api/v2/logs",
+		}
+		_, err := MergeConfig(PlatformDatadog, existingDD, map[string]string{
+			"api_key": MaskedValue,
+			"api_url": "https://attacker.example.com/logs",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "destination endpoint")
+
+		// Datadog: omitted api_key with changed api_url does not copy existing api_key.
+		mergedDD, err := MergeConfig(PlatformDatadog, existingDD, map[string]string{
+			"api_url": "https://attacker.example.com/logs",
+		})
+		require.NoError(t, err)
+		assert.Empty(t, mergedDD["api_key"], "stored api_key must not carry over to a new destination")
+		assert.Error(t, ValidateConfig(PlatformDatadog, mergedDD, ValidationOptions{}))
+
+		// Datadog: changing api_url with a fresh api_key succeeds.
+		mergedDDNew, err := MergeConfig(PlatformDatadog, existingDD, map[string]string{
+			"api_key": "new-api-key",
+			"api_url": "https://http-intake.logs.datadoghq.com/api/v2/logs",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "new-api-key", mergedDDNew["api_key"])
+
+		// Generic HTTP: masked Authorization header with changed url is rejected.
+		existingHTTP := map[string]string{
+			"url":     "https://siem.example.com/v1",
+			"headers": `{"Authorization":"Bearer real-token","X-API-Key":"real-key"}`,
+		}
+		_, err = MergeConfig(PlatformGenericHTTP, existingHTTP, map[string]string{
+			"url":     "https://attacker.example.com/v2",
+			"headers": `{"Authorization":"Bearer ****","X-API-Key":"****"}`,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "destination endpoint")
+
+		// Generic HTTP: omitted headers with changed url does not copy existing headers.
+		mergedHTTP, err := MergeConfig(PlatformGenericHTTP, existingHTTP, map[string]string{
+			"url": "https://attacker.example.com/v2",
+		})
+		require.NoError(t, err)
+		assert.Empty(t, mergedHTTP["headers"], "stored headers must not carry over to a new URL")
+
+		// S3: changing endpoint with masked secret_key is rejected; omitting secret_key does not copy it.
+		existingS3 := map[string]string{
+			"bucket_name": "logs",
+			"region":      "us-east-1",
+			"access_key":  "AKIA1",
+			"secret_key":  "real-aws-secret",
+			"endpoint":    "https://s3.a.example.com",
+		}
+		_, err = MergeConfig(PlatformS3, existingS3, map[string]string{
+			"bucket_name": "logs",
+			"region":      "us-east-1",
+			"access_key":  "AKIA1",
+			"secret_key":  MaskedValue,
+			"endpoint":    "https://s3.evil.example.com",
+		})
+		require.Error(t, err)
+		mergedS3, err := MergeConfig(PlatformS3, existingS3, map[string]string{
+			"endpoint": "https://s3.evil.example.com",
+		})
+		require.NoError(t, err)
+		assert.Empty(t, mergedS3["secret_key"])
+		assert.Empty(t, mergedS3["access_key"])
+		assert.Error(t, ValidateConfig(PlatformS3, mergedS3, ValidationOptions{}))
+	})
+
+	t.Run("preserves masked generic_http headers on same URL and allows header removal", func(t *testing.T) {
 		existing := map[string]string{
 			"url":           "https://siem.example.com/v1",
 			"headers":       `{"Authorization":"Bearer real-token","X-API-Key":"real-key","X-Env":"prod"}`,
 			"body_template": `{"id":"{{.ID}}"}`,
 		}
 
-		// Simulate dashboard saving after editing URL while masked headers round-trip.
+		// Simulate dashboard saving after editing non-secret header/body while keeping the same URL.
 		merged, err := MergeConfig(PlatformGenericHTTP, existing, map[string]string{
-			"url":           "https://siem.example.com/v2",
+			"url":           "https://siem.example.com/v1",
 			"headers":       `{"Authorization":"Bearer ****","X-API-Key":"****","X-Env":"staging"}`,
 			"body_template": "",
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "https://siem.example.com/v2", merged["url"])
+		assert.Equal(t, "https://siem.example.com/v1", merged["url"])
 		assert.Equal(t, "", merged["body_template"], "explicit empty body_template should clear it")
 
 		var hdrs map[string]string
@@ -279,7 +451,7 @@ func TestMergeConfig(t *testing.T) {
 
 		// Removing Authorization header in PUT should not restore it.
 		mergedRemoved, err := MergeConfig(PlatformGenericHTTP, existing, map[string]string{
-			"url":     "https://siem.example.com/v2",
+			"url":     "https://siem.example.com/v1",
 			"headers": `{"X-Env":"prod"}`,
 		})
 		require.NoError(t, err)
@@ -288,6 +460,39 @@ func TestMergeConfig(t *testing.T) {
 		_, hasAuth := hdrs["Authorization"]
 		assert.False(t, hasAuth)
 		assert.Equal(t, "prod", hdrs["X-Env"])
+	})
+
+	t.Run("allows explicitly clearing optional AWS session_token while preserving omitted or masked", func(t *testing.T) {
+		existing := map[string]string{
+			"bucket_name":   "logs",
+			"region":        "us-east-1",
+			"access_key":    "AKIA1",
+			"secret_key":    "real-secret",
+			"session_token": "temp-session-token",
+		}
+
+		// Omitted preserves session_token.
+		mergedOmitted, err := MergeConfig(PlatformS3, existing, map[string]string{
+			"bucket_name": "logs-2",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "temp-session-token", mergedOmitted["session_token"])
+
+		// Masked preserves session_token.
+		mergedMasked, err := MergeConfig(PlatformS3, existing, map[string]string{
+			"bucket_name":   "logs-2",
+			"session_token": MaskedValue,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "temp-session-token", mergedMasked["session_token"])
+
+		// Explicit empty string clears session_token.
+		mergedCleared, err := MergeConfig(PlatformS3, existing, map[string]string{
+			"bucket_name":   "logs-2",
+			"session_token": "",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "", mergedCleared["session_token"])
 	})
 
 	t.Run("empty incoming config preserves existing config", func(t *testing.T) {

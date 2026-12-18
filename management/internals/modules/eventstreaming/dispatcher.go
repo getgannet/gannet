@@ -105,10 +105,11 @@ type Dispatcher struct {
 	delivered atomic.Int64
 	failed    atomic.Int64
 
-	mu      sync.RWMutex
-	stopped bool
-	cancel  context.CancelFunc
-	cache   map[string]cachedIntegrations
+	mu       sync.RWMutex
+	stopped  bool
+	cancel   context.CancelFunc
+	cache    map[string]cachedIntegrations
+	cacheGen uint64
 
 	wg sync.WaitGroup
 }
@@ -215,6 +216,7 @@ func (d *Dispatcher) Enqueue(event *activity.Event) bool {
 func (d *Dispatcher) InvalidateAccount(accountID string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.cacheGen++
 	if !d.stopped && d.cache != nil {
 		delete(d.cache, accountID)
 	}
@@ -224,14 +226,13 @@ func (d *Dispatcher) InvalidateAccount(accountID string) {
 // Stop is idempotent and safe to call concurrently.
 func (d *Dispatcher) Stop() {
 	d.mu.Lock()
-	if d.stopped {
-		d.mu.Unlock()
-		return
+	var cancel context.CancelFunc
+	if !d.stopped {
+		d.stopped = true
+		cancel = d.cancel
+		d.cancel = nil
+		d.cache = nil
 	}
-	d.stopped = true
-	cancel := d.cancel
-	d.cancel = nil
-	d.cache = nil
 	d.mu.Unlock()
 
 	if cancel != nil {
@@ -304,6 +305,7 @@ func (d *Dispatcher) getEnabledIntegrations(ctx context.Context, accountID strin
 		d.mu.RUnlock()
 		return items, nil
 	}
+	gen := d.cacheGen
 	d.mu.RUnlock()
 
 	items, err := d.repo.ListEnabledByAccount(ctx, accountID)
@@ -312,7 +314,7 @@ func (d *Dispatcher) getEnabledIntegrations(ctx context.Context, accountID strin
 	}
 
 	d.mu.Lock()
-	if !d.stopped && d.cache != nil {
+	if !d.stopped && d.cache != nil && d.cacheGen == gen {
 		d.cache[accountID] = cachedIntegrations{
 			items:     items,
 			expiresAt: time.Now().Add(d.cacheTTL),

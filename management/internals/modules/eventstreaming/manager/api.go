@@ -2,6 +2,7 @@ package manager
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -17,6 +18,7 @@ import (
 const (
 	openAPIPathPrefix   = "/event-streaming"
 	dashboardPathPrefix = "/integrations/event-streaming"
+	maxRequestBodyBytes = 128 << 10 // 128 KiB
 )
 
 type handler struct {
@@ -85,9 +87,8 @@ func (h *handler) createIntegration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req api.CreateIntegrationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		util.WriteErrorResponse("couldn't parse JSON request", http.StatusBadRequest, w)
+	req, ok := decodeIntegrationRequest(w, r)
+	if !ok {
 		return
 	}
 
@@ -119,9 +120,8 @@ func (h *handler) updateIntegration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req api.CreateIntegrationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		util.WriteErrorResponse("couldn't parse JSON request", http.StatusBadRequest, w)
+	req, ok := decodeIntegrationRequest(w, r)
+	if !ok {
 		return
 	}
 
@@ -159,6 +159,21 @@ func (h *handler) deleteIntegration(w http.ResponseWriter, r *http.Request) {
 	}
 
 	util.WriteJSONObject(r.Context(), w, util.EmptyObject{})
+}
+
+func decodeIntegrationRequest(w http.ResponseWriter, r *http.Request) (api.CreateIntegrationRequest, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req api.CreateIntegrationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			util.WriteErrorResponse("request body too large", http.StatusRequestEntityTooLarge, w)
+			return api.CreateIntegrationRequest{}, false
+		}
+		util.WriteErrorResponse("couldn't parse JSON request", http.StatusBadRequest, w)
+		return api.CreateIntegrationRequest{}, false
+	}
+	return req, true
 }
 
 func integrationIDFromRequest(w http.ResponseWriter, r *http.Request) (eventstreaming.IntegrationID, bool) {

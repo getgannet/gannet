@@ -36,7 +36,7 @@ func (s *genericHTTPSender) Send(ctx context.Context, integration *Integration, 
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
 	if err != nil {
-		return &deliveryError{retryable: false, msg: "create generic_http request", cause: err}
+		return &deliveryError{retryable: false, msg: "create generic_http request", cause: sanitizeTransportError(err)}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "gannet-event-streaming/1.0")
@@ -53,7 +53,7 @@ func (s *genericHTTPSender) Send(ctx context.Context, integration *Integration, 
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return &deliveryError{retryable: true, msg: "send generic_http request", cause: err}
+		return &deliveryError{retryable: true, msg: "send generic_http request", cause: sanitizeTransportError(err)}
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainResponseBytes))

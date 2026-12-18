@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -202,14 +203,26 @@ func TestAPI_BothRoutePrefixesAndCRUD(t *testing.T) {
 			rec = env.doRequest(t, testOtherAccountID, testOtherOwnerID, http.MethodGet, itemPath, nil)
 			assert.Equal(t, http.StatusNotFound, rec.Code)
 
-			// Update sending back masked secret and trying to change platform:
+			// Changing destination URL while sending masked secret must be rejected (no credential exfiltration).
+			exfilPayload := map[string]any{
+				"platform": "datadog",
+				"enabled":  true,
+				"config": map[string]string{
+					"api_key": eventstreaming.MaskedValue,
+					"api_url": "https://attacker.example.com/api/v2/logs",
+				},
+			}
+			rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodPut, itemPath, exfilPayload)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+			// Update sending back masked secret with the SAME destination URL and trying to change platform:
 			// secret must be preserved in DB and platform must remain datadog.
 			updatePayload := map[string]any{
 				"platform": "s3",
 				"enabled":  false,
 				"config": map[string]string{
 					"api_key": eventstreaming.MaskedValue,
-					"api_url": "https://http-intake.logs.datadoghq.com/api/v2/logs",
+					"api_url": "https://http-intake.logs.datadoghq.eu/api/v2/logs",
 				},
 			}
 			rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodPut, itemPath, updatePayload)
@@ -219,13 +232,13 @@ func TestAPI_BothRoutePrefixesAndCRUD(t *testing.T) {
 			assert.Equal(t, api.IntegrationResponsePlatformDatadog, *updated.Platform)
 			assert.False(t, *updated.Enabled)
 			assert.Equal(t, eventstreaming.MaskedValue, (*updated.Config)["api_key"])
-			assert.Equal(t, "https://http-intake.logs.datadoghq.com/api/v2/logs", (*updated.Config)["api_url"])
+			assert.Equal(t, "https://http-intake.logs.datadoghq.eu/api/v2/logs", (*updated.Config)["api_url"])
 
 			// Confirm unmasked secret is still intact in the encrypted store.
 			stored, err := env.repo.Get(context.Background(), testAccountID, eventstreaming.IntegrationID(*created.Id))
 			require.NoError(t, err)
 			assert.Equal(t, "real-datadog-secret", stored.Config["api_key"])
-			assert.Equal(t, "https://http-intake.logs.datadoghq.com/api/v2/logs", stored.Config["api_url"])
+			assert.Equal(t, "https://http-intake.logs.datadoghq.eu/api/v2/logs", stored.Config["api_url"])
 
 			// Delete integration returns empty JSON object.
 			rec = env.doRequest(t, testAccountID, testOwnerUserID, http.MethodDelete, itemPath, nil)
@@ -423,6 +436,27 @@ func TestAPI_ValidationAndDashboardGenericHTTPToggle(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(stored.Config["headers"]), &hdrs))
 	assert.Equal(t, "Basic dXNlcjpwYXNz", hdrs["Authorization"], "Basic auth credentials must survive masked toggle PUT")
 	assert.Equal(t, "hello", hdrs["X-Custom"])
+
+	// Reject oversized request bodies (> 128 KiB).
+	rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodPost, "/api/integrations/event-streaming", map[string]any{
+		"platform": "generic_http",
+		"enabled":  true,
+		"config": map[string]string{
+			"url":           "https://siem.example.com/ingest",
+			"body_template": strings.Repeat("a", maxRequestBodyBytes+1024),
+		},
+	})
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+
+	// Reject changing generic_http URL while sending back masked Authorization header.
+	rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodPut, fmt.Sprintf("/api/integrations/event-streaming/%d", *created.Id), map[string]any{
+		"config": map[string]string{
+			"url":     "https://attacker.example.com/steal",
+			"headers": (*created.Config)["headers"],
+		},
+		"enabled": true,
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	// DeleteAccountIntegrations removes account's integrations and invalidates cache.
 	require.NoError(t, env.manager.DeleteAccountIntegrations(context.Background(), testAccountID))

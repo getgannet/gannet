@@ -41,6 +41,9 @@ func (s *s3Sender) Send(ctx context.Context, integration *Integration, event Str
 	if bucket == "" || !awsRegionRe.MatchString(region) || accessKey == "" || secretKey == "" {
 		return &deliveryError{retryable: false, msg: "incomplete s3 configuration"}
 	}
+	if accessKey == MaskedValue || secretKey == MaskedValue || sessionToken == MaskedValue {
+		return &deliveryError{retryable: false, msg: "s3 credentials must not be masked placeholders"}
+	}
 	if endpoint != "" {
 		if err := validateDestinationURL(endpoint, s.opts); err != nil {
 			return &deliveryError{retryable: false, msg: "invalid s3 endpoint", cause: err}
@@ -62,6 +65,7 @@ func (s *s3Sender) Send(ctx context.Context, integration *Integration, event Str
 	if endpoint != "" {
 		s3Opts.BaseEndpoint = aws.String(endpoint)
 		s3Opts.UsePathStyle = true
+		s3Opts.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 	}
 
 	client := s3.New(s3Opts)
@@ -91,7 +95,7 @@ func (s *s3Sender) Send(ctx context.Context, integration *Integration, event Str
 	return &deliveryError{
 		retryable: true,
 		msg:       "s3 PutObject transport error",
-		cause:     err,
+		cause:     sanitizeTransportError(err),
 	}
 }
 

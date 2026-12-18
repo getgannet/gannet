@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -441,4 +442,233 @@ func TestDispatcher_QueueSaturationAndCleanShutdown(t *testing.T) {
 	}
 
 	assert.False(t, d.Enqueue(sampleActivityEvent("acc-sat", 99)), "Enqueue after Stop must return false")
+}
+
+func TestSenders_RedirectsDisabledAndErrorsSanitized(t *testing.T) {
+	ctx := context.Background()
+	event := NewStreamEvent(sampleActivityEvent("acc-1", 88))
+	opts := ValidationOptions{AllowInsecureHTTP: true}
+
+	t.Run("307 redirect is not followed and does not leak secret headers", func(t *testing.T) {
+		var targetHits atomic.Int32
+		targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer targetSrv.Close()
+
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer redirectSrv.Close()
+
+		client := newDefaultHTTPClient(2 * time.Second)
+		sender := newRouterSender(client, opts)
+
+		err := sender.Send(ctx, &Integration{
+			Platform: PlatformDatadog,
+			Config: map[string]string{
+				"api_key": "dd-super-secret",
+				"api_url": redirectSrv.URL + "/api/v2/logs",
+			},
+		}, event)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "307")
+		assert.False(t, isRetryableError(err))
+
+		err = sender.Send(ctx, &Integration{
+			Platform: PlatformGenericHTTP,
+			Config: map[string]string{
+				"url":     redirectSrv.URL + "/webhook",
+				"headers": `{"X-API-Key":"custom-secret","Authorization":"Bearer secret-jwt"}`,
+			},
+		}, event)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "307")
+		assert.Zero(t, targetHits.Load(), "redirect target must never be contacted")
+	})
+
+	t.Run("transport errors sanitize URLs and query tokens", func(t *testing.T) {
+		// Reserve and immediately close a local port to force a deterministic connection refused error.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		closedAddr := ln.Addr().String()
+		require.NoError(t, ln.Close())
+
+		secretQuery := "super-secret-query-token-999"
+		client := newDefaultHTTPClient(2 * time.Second)
+		sender := newRouterSender(client, opts)
+
+		err = sender.Send(ctx, &Integration{
+			Platform: PlatformGenericHTTP,
+			Config: map[string]string{
+				"url": "http://" + closedAddr + "/ingest?token=" + secretQuery,
+			},
+		}, event)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secretQuery, "error message must not leak URL query tokens")
+		assert.NotContains(t, err.Error(), "/ingest?token=", "error message must not leak webhook URL path/query")
+	})
+
+	t.Run("s3 and firehose reject masked placeholder credentials in sender", func(t *testing.T) {
+		client := newDefaultHTTPClient(2 * time.Second)
+		sender := newRouterSender(client, opts)
+
+		err := sender.Send(ctx, &Integration{
+			Platform: PlatformS3,
+			Config: map[string]string{
+				"bucket_name": "logs",
+				"region":      "us-east-1",
+				"access_key":  "AKIA1",
+				"secret_key":  MaskedValue,
+			},
+		}, event)
+		require.Error(t, err)
+		assert.False(t, isRetryableError(err))
+
+		err = sender.Send(ctx, &Integration{
+			Platform: PlatformFirehose,
+			Config: map[string]string{
+				"delivery_stream_name": "audit-stream",
+				"region":               "us-east-1",
+				"access_key":           "AKIA1",
+				"secret_key":           "real-secret",
+				"session_token":        MaskedValue,
+			},
+		}, event)
+		require.Error(t, err)
+		assert.False(t, isRetryableError(err))
+	})
+}
+
+type blockingListRepo struct {
+	Repository
+	mu        sync.Mutex
+	calls     int
+	started   chan struct{}
+	release   chan struct{}
+	firstList []*Integration
+	nextList  []*Integration
+}
+
+func (r *blockingListRepo) ListEnabledByAccount(_ context.Context, _ string) ([]*Integration, error) {
+	r.mu.Lock()
+	r.calls++
+	callNum := r.calls
+	r.mu.Unlock()
+
+	if callNum == 1 {
+		close(r.started)
+		<-r.release
+		return r.firstList, nil
+	}
+	return r.nextList, nil
+}
+
+func TestDispatcher_CacheInvalidationGenerationAndConcurrentStop(t *testing.T) {
+	t.Run("invalidation during in-flight repo load prevents stale cache fill", func(t *testing.T) {
+		stale := []*Integration{{ID: 1, AccountID: "acc-race", Platform: PlatformGenericHTTP, Enabled: true}}
+		fresh := []*Integration{{ID: 2, AccountID: "acc-race", Platform: PlatformGenericHTTP, Enabled: true}}
+		repo := &blockingListRepo{
+			started:   make(chan struct{}),
+			release:   make(chan struct{}),
+			firstList: stale,
+			nextList:  fresh,
+		}
+
+		d := NewDispatcher(repo, DispatcherOptions{
+			QueueSize: 4,
+			Workers:   1,
+			CacheTTL:  time.Minute,
+		})
+		defer d.Stop()
+
+		firstDone := make(chan []*Integration, 1)
+		go func() {
+			items, err := d.getEnabledIntegrations(context.Background(), "acc-race")
+			if err == nil {
+				firstDone <- items
+			}
+		}()
+
+		<-repo.started
+		// Invalidate while the stale DB query is still in flight.
+		d.InvalidateAccount("acc-race")
+		close(repo.release)
+
+		gotFirst := <-firstDone
+		require.Len(t, gotFirst, 1)
+		assert.Equal(t, IntegrationID(1), gotFirst[0].ID)
+
+		// Next lookup must NOT see the stale cached entry; it must query the repo again.
+		gotSecond, err := d.getEnabledIntegrations(context.Background(), "acc-race")
+		require.NoError(t, err)
+		require.Len(t, gotSecond, 1)
+		assert.Equal(t, IntegrationID(2), gotSecond[0].ID)
+	})
+
+	t.Run("concurrent Stop callers all wait for workers to exit", func(t *testing.T) {
+		conn := dbtest.NewConn(t, &Integration{})
+		repo := NewRepository(conn, newTestFieldEncrypt(t))
+		_, err := repo.Create(context.Background(), &Integration{
+			AccountID: "acc-stop",
+			Platform:  PlatformGenericHTTP,
+			Enabled:   true,
+			Config:    map[string]string{"url": "https://example.com"},
+		})
+		require.NoError(t, err)
+
+		workerRunning := make(chan struct{})
+		releaseWorker := make(chan struct{})
+		var workerExited atomic.Bool
+
+		slowSender := senderFunc(func(ctx context.Context, _ *Integration, _ StreamEvent) error {
+			close(workerRunning)
+			<-releaseWorker
+			workerExited.Store(true)
+			return nil
+		})
+
+		d := NewDispatcher(repo, DispatcherOptions{
+			QueueSize: 4,
+			Workers:   1,
+			Sender:    slowSender,
+		})
+
+		require.True(t, d.Enqueue(sampleActivityEvent("acc-stop", 1)))
+		<-workerRunning
+
+		stop1Done := make(chan struct{})
+		stop2Done := make(chan struct{})
+		go func() {
+			d.Stop()
+			assert.True(t, workerExited.Load(), "Stop caller 1 must not return before worker exits")
+			close(stop1Done)
+		}()
+		go func() {
+			d.Stop()
+			assert.True(t, workerExited.Load(), "Stop caller 2 must not return before worker exits")
+			close(stop2Done)
+		}()
+
+		// Give both goroutines a moment to enter Stop(), then ensure neither returned early.
+		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-stop1Done:
+			t.Fatal("Stop caller 1 returned before worker exited")
+		case <-stop2Done:
+			t.Fatal("Stop caller 2 returned before worker exited")
+		default:
+		}
+
+		close(releaseWorker)
+		<-stop1Done
+		<-stop2Done
+	})
+}
+
+type senderFunc func(ctx context.Context, integration *Integration, event StreamEvent) error
+
+func (f senderFunc) Send(ctx context.Context, integration *Integration, event StreamEvent) error {
+	return f(ctx, integration, event)
 }
