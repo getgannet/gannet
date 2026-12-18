@@ -59,6 +59,8 @@ type Config struct {
 
 	AgentNetwork AgentNetwork
 
+	SMTP *SMTPConfig
+
 	// disable default all-to-all policy
 	DisableDefaultPolicy bool
 
@@ -245,4 +247,16 @@ type ReverseProxy struct {
 	// AccessLogCleanupIntervalHours specifies how often (in hours) to run the cleanup routine.
 	// Defaults to 24 hours if not set or set to 0.
 	AccessLogCleanupIntervalHours int
+}
+
+// SMTPConfig holds optional SMTP settings for email audit notifications.
+// Environment variables (NB_SMTP_HOST, NB_SMTP_PORT, NB_SMTP_USERNAME,
+// NB_SMTP_PASSWORD, NB_SMTP_FROM, NB_SMTP_TLS) take precedence over values here.
+type SMTPConfig struct {
+	Host     string
+	Port     uint16
+	Username string
+	Password string
+	From     string
+	TLS      *bool
 }

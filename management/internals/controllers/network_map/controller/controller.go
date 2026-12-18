@@ -232,7 +232,7 @@ func (c *Controller) sendUpdatesFromData(ctx context.Context, accountID string, 
 
 			start := time.Now()
 
-			postureChecks := peerPostureChecksFromData(nmData, p.ID)
+			postureChecks := peerUpdatePostureChecksFromData(nmData, p.ID)
 
 			c.metrics.CountCalcPostureChecksDuration(time.Since(start))
 			start = time.Now()
@@ -392,6 +392,18 @@ func peerPostureChecksFromData(nmData *networkmap.NetworkMapData, peerID string)
 	return maps.Values(peerPostureChecks)
 }
 
+// peerUpdatePostureChecksFromData leaves out posture checks for a peer the
+// validator has not accepted. A nil ValidatedPeers set means every peer is
+// accepted, matching the network map data fixture contract.
+func peerUpdatePostureChecksFromData(nmData *networkmap.NetworkMapData, peerID string) []*nmdata.PostureChecks {
+	if nmData.ValidatedPeers != nil {
+		if _, validated := nmData.ValidatedPeers[peerID]; !validated {
+			return nil
+		}
+	}
+	return peerPostureChecksFromData(nmData, peerID)
+}
+
 func isPeerInPolicySourcesFromData(nmData *networkmap.NetworkMapData, peerID string, policy *nmdata.Policy) bool {
 	for _, rule := range policy.Rules {
 		if rule == nil || !rule.Enabled {
@@ -542,7 +554,10 @@ func (c *Controller) GetValidatedPeerWithComponents(ctx context.Context, isRequi
 		if err != nil {
 			return nil, nil, nil, 0, err
 		}
-		return peer, &types.NetworkMapComponents{Network: types.TwinNetwork(network)}, nil, 0, nil
+		return peer, types.EmptyNetworkMapComponents(&types.NetworkMapComponents{
+			PeerID:  peer.ID,
+			Network: types.TwinNetwork(network),
+		}), nil, 0, nil
 	}
 
 	nmData, err := c.getNetworkMapData(ctx, accountID)
@@ -550,7 +565,7 @@ func (c *Controller) GetValidatedPeerWithComponents(ctx context.Context, isRequi
 		return nil, nil, nil, 0, err
 	}
 
-	postureChecks := peerPostureChecksFromData(nmData, peer.ID)
+	postureChecks := peerUpdatePostureChecksFromData(nmData, peer.ID)
 
 	dnsDomain := c.getDNSDomainFromData(nmData.AccountSettings)
 	peersCustomZone := networkmap.PeersCustomZone(ctx, accountID, dnsDomain, nmData.Peers, IPv6AllowedPeersFromData(nmData))
@@ -677,7 +692,7 @@ func (c *Controller) GetValidatedPeerWithMap(ctx context.Context, isRequiresAppr
 		return nil, nil, 0, err
 	}
 
-	postureChecks := peerPostureChecksFromData(nmData, peerID)
+	postureChecks := peerUpdatePostureChecksFromData(nmData, peerID)
 
 	dnsDomain := c.getDNSDomainFromData(nmData.AccountSettings)
 	peersCustomZone := networkmap.PeersCustomZone(ctx, accountID, dnsDomain, nmData.Peers, IPv6AllowedPeersFromData(nmData))
