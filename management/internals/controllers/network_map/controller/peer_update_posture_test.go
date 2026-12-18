@@ -10,10 +10,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map/update_channel"
 	"github.com/netbirdio/netbird/management/internals/server/config"
+	nbgrpc "github.com/netbirdio/netbird/management/internals/shared/grpc"
+	nbpeer "github.com/netbirdio/netbird/management/server/peer"
 	"github.com/netbirdio/netbird/management/server/settings"
+	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/management/server/telemetry"
 	"github.com/netbirdio/netbird/management/server/types"
 	"github.com/netbirdio/netbird/shared/management/networkmap"
@@ -126,4 +130,73 @@ func TestSendUpdatesFromDataSuppressesPostureChecksForUnvalidatedPeer(t *testing
 			}
 		})
 	}
+}
+
+func TestGetValidatedPeerWithComponents_PendingPeerRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+
+	key, err := wgtypes.GeneratePrivateKey()
+	require.NoError(t, err)
+
+	mockStore := store.NewMockStore(ctrl)
+	mockStore.EXPECT().
+		GetAccountNetwork(gomock.Any(), store.LockingStrengthNone, "account-1").
+		Return(&types.Network{
+			Identifier: "network-1",
+			Serial:     7,
+			Net:        net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net.CIDRMask(16, 32)},
+		}, nil)
+
+	c := &Controller{
+		repo: newRepository(mockStore),
+	}
+
+	peer := &nbpeer.Peer{
+		ID:        "peer-1",
+		AccountID: "account-1",
+		Key:       key.PublicKey().String(),
+		Name:      "pending-peer",
+		IP:        netip.MustParseAddr("100.64.0.2"),
+		Meta: nbpeer.PeerSystemMeta{
+			Hostname:  "pending-peer",
+			WtVersion: "0.59.0",
+		},
+		Status: &nbpeer.PeerStatus{RequiresApproval: true},
+	}
+
+	gotPeer, components, postureChecks, dnsFwdPort, err := c.GetValidatedPeerWithComponents(ctx, true, "account-1", peer)
+	require.NoError(t, err)
+	assert.Same(t, peer, gotPeer)
+	require.NotNil(t, components)
+	assert.True(t, components.IsEmpty(), "pending peer components must be marked empty for envelope encoding")
+	assert.Equal(t, peer.ID, components.PeerID)
+	assert.Nil(t, postureChecks)
+	assert.Equal(t, int64(0), dnsFwdPort)
+
+	accountSettings := &types.Settings{Extra: &types.ExtraSettings{PeerApprovalEnabled: true}}
+	resp := nbgrpc.ToComponentSyncResponse(
+		ctx,
+		&config.Config{},
+		nil,
+		nil,
+		types.TwinPeer(gotPeer),
+		nil,
+		nil,
+		components,
+		"netbird.cloud",
+		postureChecks,
+		types.TwinAccountSettings(accountSettings),
+		accountSettings.Extra,
+		[]string{"all"},
+		dnsFwdPort,
+	)
+	require.NotNil(t, resp.NetworkMapEnvelope)
+
+	decoded, err := networkmap.EnvelopeToNetworkMap(ctx, resp.NetworkMapEnvelope, peer.Key, "netbird.cloud", true)
+	require.NoError(t, err, "client must decode restricted component envelope for a pending peer")
+	require.NotNil(t, decoded.NetworkMap)
+	assert.Empty(t, decoded.NetworkMap.RemotePeers, "pending peer must receive no remote peers")
+	assert.Empty(t, decoded.NetworkMap.OfflinePeers, "pending peer must receive no offline peers")
+	assert.NotNil(t, decoded.NetworkMap.PeerConfig)
 }

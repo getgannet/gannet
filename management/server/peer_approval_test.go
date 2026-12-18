@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -468,7 +469,7 @@ func TestPeerApproval_AccountSettingsEventsAutoApprovalAndDisabledAdmission(t *t
 }
 
 func TestPeerApproval_RequiresApprovalFlagIgnoredWhileDisabled(t *testing.T) {
-	manager, _, _ := createPeerApprovalTestManager(t)
+	manager, _, eventStore := createPeerApprovalTestManager(t)
 	ctx := context.Background()
 	const accountID = "peer-approval-disabled"
 	const ownerID = "peer-approval-owner"
@@ -490,10 +491,118 @@ func TestPeerApproval_RequiresApprovalFlagIgnoredWhileDisabled(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, stored.Status.RequiresApproval, "approval flag must be persisted")
 
+	require.Never(t, func() bool {
+		return len(peerApprovalEvents(eventStore, account.Id)) > 0
+	}, 200*time.Millisecond, 10*time.Millisecond, "toggling approval while disabled must not emit approval audit events")
+
 	mapA, _, _ := syncPeerMap(t, manager, account.Id, peerA)
 	assert.Contains(t, networkMapPeerIDs(mapA.Peers), peerB.ID, "flagged peer must not be restricted while approval is disabled")
 	mapB, _, _ := syncPeerMap(t, manager, account.Id, peerB)
 	assert.Contains(t, networkMapPeerIDs(mapB.Peers), peerA.ID, "flagged peer must stay in other peers' maps while approval is disabled")
+}
+
+func TestPeerApproval_UpdateWithoutStatusPreservesPendingFlag(t *testing.T) {
+	manager, _, eventStore := createPeerApprovalTestManager(t)
+	ctx := context.Background()
+	const accountID = "peer-approval-nil-status"
+	const ownerID = "peer-approval-owner"
+
+	account := createPeerApprovalAccount(t, manager, accountID, ownerID)
+	setupKey := createPeerApprovalSetupKey(t, manager, account.Id, ownerID)
+	setPeerApprovalEnabled(t, manager, account.Id, ownerID, true)
+	pendingPeer := addPeerWithSetupKey(t, manager, setupKey.Key)
+	require.True(t, pendingPeer.Status.RequiresApproval)
+
+	rename := pendingPeer.Copy()
+	rename.Name = "renamed-pending-peer"
+	rename.Status = nil
+	updated, err := manager.UpdatePeer(ctx, account.Id, ownerID, rename)
+	require.NoError(t, err)
+	require.NotNil(t, updated.Status)
+	assert.Equal(t, "renamed-pending-peer", updated.Name)
+	assert.True(t, updated.Status.RequiresApproval, "omitting Status in UpdatePeer must not approve a pending peer")
+
+	stored, err := manager.Store.GetPeerByID(ctx, store.LockingStrengthNone, account.Id, pendingPeer.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored.Status)
+	assert.True(t, stored.Status.RequiresApproval, "pending flag must remain persisted after rename")
+
+	require.Never(t, func() bool {
+		for _, event := range peerApprovalEvents(eventStore, account.Id) {
+			if event.Activity == activity.PeerApproved {
+				return true
+			}
+		}
+		return false
+	}, 200*time.Millisecond, 10*time.Millisecond, "rename with nil Status must not emit PeerApproved")
+}
+
+type nilExtraSettingsStore struct {
+	store.Store
+	clearOnce *atomic.Bool
+}
+
+func (s *nilExtraSettingsStore) ExecuteInTransaction(ctx context.Context, operation func(tx store.Store) error) error {
+	return s.Store.ExecuteInTransaction(ctx, func(tx store.Store) error {
+		return operation(&nilExtraSettingsStore{Store: tx, clearOnce: s.clearOnce})
+	})
+}
+
+func (s *nilExtraSettingsStore) GetAccountSettings(ctx context.Context, lockStrength store.LockingStrength, accountID string) (*types.Settings, error) {
+	accountSettings, err := s.Store.GetAccountSettings(ctx, lockStrength, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if s.clearOnce.CompareAndSwap(true, false) {
+		accountSettings.Extra = nil
+	}
+	return accountSettings, nil
+}
+
+func TestPeerApproval_EnableFromNilExtraSettingsRefreshesMaps(t *testing.T) {
+	manager, updateManager, eventStore := createPeerApprovalTestManager(t)
+	ctx := context.Background()
+	const accountID = "peer-approval-nil-extra"
+	const ownerID = "peer-approval-owner"
+
+	account := createPeerApprovalAccount(t, manager, accountID, ownerID)
+	setupKey := createPeerApprovalSetupKey(t, manager, account.Id, ownerID)
+	pendingPeer := addPeerWithSetupKey(t, manager, setupKey.Key)
+	approvedPeer := addPeerWithSetupKey(t, manager, setupKey.Key)
+
+	flag := pendingPeer.Copy()
+	flag.Status = &nbpeer.PeerStatus{RequiresApproval: true}
+	_, err := manager.UpdatePeer(ctx, account.Id, ownerID, flag)
+	require.NoError(t, err)
+
+	pendingUpdates := updateManager.CreateChannel(ctx, pendingPeer.ID)
+	t.Cleanup(func() { updateManager.CloseChannel(context.Background(), pendingPeer.ID) })
+	approvedUpdates := updateManager.CreateChannel(ctx, approvedPeer.ID)
+	t.Cleanup(func() { updateManager.CloseChannel(context.Background(), approvedPeer.ID) })
+
+	clearOnce := &atomic.Bool{}
+	clearOnce.Store(true)
+	origStore := manager.Store
+	manager.Store = &nilExtraSettingsStore{Store: origStore, clearOnce: clearOnce}
+	t.Cleanup(func() { manager.Store = origStore })
+
+	newSettings, err := origStore.GetAccountSettings(ctx, store.LockingStrengthNone, account.Id)
+	require.NoError(t, err)
+	newSettings.Extra = &types.ExtraSettings{PeerApprovalEnabled: true}
+	_, err = manager.UpdateAccountSettings(ctx, account.Id, ownerID, newSettings)
+	require.NoError(t, err)
+	require.False(t, clearOnce.Load(), "precondition: UpdateAccountSettings must have observed nil oldSettings.Extra")
+
+	event := waitForPeerApprovalEvent(t, eventStore, account.Id, activity.AccountPeerApprovalEnabled)
+	assert.Equal(t, account.Id, event.TargetID)
+
+	peerShouldReceiveUpdate(t, pendingUpdates)
+	peerShouldReceiveUpdate(t, approvedUpdates)
+
+	pendingMap, _, _ := syncPeerMap(t, manager, account.Id, pendingPeer)
+	assert.Empty(t, pendingMap.Peers, "enabling approval from nil Extra settings must restrict pending peer")
+	approvedMap, _, _ := syncPeerMap(t, manager, account.Id, approvedPeer)
+	assert.NotContains(t, networkMapPeerIDs(approvedMap.Peers), pendingPeer.ID)
 }
 
 func TestPeerApproval_EnablingRefreshesMapsForPendingPeers(t *testing.T) {

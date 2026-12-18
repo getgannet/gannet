@@ -430,7 +430,7 @@ func (am *DefaultAccountManager) UpdatePeer(ctx context.Context, accountID, user
 		}
 	}
 
-	if approvalChanged {
+	if approvalChanged && settings.Extra != nil && settings.Extra.PeerApprovalEnabled {
 		event := activity.PeerApproved
 		if peer.Status.RequiresApproval {
 			event = activity.PeerApprovalRevoked

@@ -30,7 +30,7 @@ func (v *IntegratedValidatorImpl) ValidatePeer(_ context.Context, update *nbpeer
 
 func (v *IntegratedValidatorImpl) PreparePeer(_ context.Context, _ string, peer *nbpeer.Peer, _ []string, extraSettings *types.ExtraSettings, temporary bool) *nbpeer.Peer {
 	prepared := peer.Copy()
-	if temporary || !peerApprovalEnabled(extraSettings) {
+	if temporary || isEmbeddedPeer(prepared) || !peerApprovalEnabled(extraSettings) {
 		return prepared
 	}
 	if prepared.Status == nil {

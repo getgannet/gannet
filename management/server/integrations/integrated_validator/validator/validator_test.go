@@ -35,6 +35,15 @@ func TestPreparePeerPeerApproval(t *testing.T) {
 	assert.False(t, prepared.Status.RequiresApproval, "temporary peer must not require approval")
 	assert.False(t, temporaryPeer.Status.RequiresApproval, "PreparePeer must not mutate a temporary peer")
 
+	embeddedPeer := &nbpeer.Peer{
+		ID:        "peer-embedded",
+		Status:    &nbpeer.PeerStatus{Connected: true},
+		ProxyMeta: nbpeer.ProxyMeta{Embedded: true},
+	}
+	prepared = v.PreparePeer(context.Background(), "account-1", embeddedPeer, nil, &types.ExtraSettings{PeerApprovalEnabled: true}, false)
+	assert.False(t, prepared.Status.RequiresApproval, "embedded proxy peer must not require approval")
+	assert.False(t, embeddedPeer.Status.RequiresApproval, "PreparePeer must not mutate an embedded peer")
+
 	peer.Status = nil
 	prepared = v.PreparePeer(context.Background(), "account-1", peer, nil, &types.ExtraSettings{PeerApprovalEnabled: true}, false)
 	require.NotNil(t, prepared.Status)

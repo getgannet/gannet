@@ -21,6 +21,7 @@ import (
 	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/management/server/types"
 	sharedgrpc "github.com/netbirdio/netbird/shared/management/grpc"
+	"github.com/netbirdio/netbird/shared/management/networkmap"
 	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
 	"github.com/netbirdio/netbird/shared/management/proto"
 )
@@ -105,4 +106,8 @@ func TestSendInitialSync_ComponentPathUsesValidatorApproval(t *testing.T) {
 	full := resp.NetworkMapEnvelope.GetFull()
 	require.NotNil(t, full)
 	assert.Len(t, full.Peers, 1, "restricted initial sync must include only the requesting peer")
+
+	decoded, err := networkmap.EnvelopeToNetworkMap(ctx, resp.NetworkMapEnvelope, peer.Key, "netbird.cloud", true)
+	require.NoError(t, err, "restricted initial sync envelope must decode on the client")
+	assert.Empty(t, decoded.NetworkMap.RemotePeers)
 }

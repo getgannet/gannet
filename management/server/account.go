@@ -405,12 +405,13 @@ func (am *DefaultAccountManager) UpdateAccountSettings(ctx context.Context, acco
 		}
 		effectiveOldNetworkRange = prefixFromIPNet(network.Net)
 
-		if oldSettings.Extra != nil && newSettings.Extra != nil &&
-			oldSettings.Extra.PeerApprovalEnabled != newSettings.Extra.PeerApprovalEnabled {
-			if oldSettings.Extra.PeerApprovalEnabled {
+		oldPeerApprovalEnabled := oldSettings.Extra != nil && oldSettings.Extra.PeerApprovalEnabled
+		newPeerApprovalEnabled := newSettings.Extra != nil && newSettings.Extra.PeerApprovalEnabled
+		if newSettings.Extra != nil && oldPeerApprovalEnabled != newPeerApprovalEnabled {
+			if oldPeerApprovalEnabled {
 				approvedCount, err := transaction.ApproveAccountPeers(ctx, accountID)
 				if err != nil {
-					return fmt.Errorf("failed to approve pending peers: %w", err)
+					return fmt.Errorf("approve pending peers: %w", err)
 				}
 
 				if approvedCount > 0 {
