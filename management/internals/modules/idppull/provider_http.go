@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -182,13 +183,13 @@ func (c *ProviderClient) doValidatedRequest(
 		return nil, fmt.Errorf("provider returned disallowed redirect (status %d)", resp.StatusCode)
 	}
 
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("provider request rejected (status %d)", resp.StatusCode)
+	}
+
 	data, err := readBoundedBody(resp.Body, c.maxResponseBytes)
 	if err != nil {
 		return nil, err
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("provider request rejected (status %d)", resp.StatusCode)
 	}
 
 	return data, nil
@@ -215,8 +216,9 @@ func SanitizeError(err error) string {
 	cleaned = strings.ReplaceAll(cleaned, "\r", " ")
 	cleaned = strings.ReplaceAll(cleaned, "\n", " ")
 	cleaned = strings.TrimSpace(cleaned)
-	if len(cleaned) > maxSanitizedErrorLen {
-		cleaned = cleaned[:maxSanitizedErrorLen]
+	if utf8.RuneCountInString(cleaned) > maxSanitizedErrorLen {
+		runes := []rune(cleaned)
+		cleaned = string(runes[:maxSanitizedErrorLen])
 	}
 	return cleaned
 }

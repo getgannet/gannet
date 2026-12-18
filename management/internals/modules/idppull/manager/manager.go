@@ -26,6 +26,7 @@ import (
 const (
 	defaultSchedulerTickInterval = 15 * time.Second
 	defaultSyncTimeout           = 2 * time.Minute
+	defaultFailureBackoffBase    = 60 * time.Second
 	defaultSyncWorkers           = 4
 	defaultJobQueueSize          = 256
 )
@@ -35,6 +36,7 @@ type Options struct {
 	Fetcher               idppull.Fetcher
 	SchedulerTickInterval time.Duration
 	SyncTimeout           time.Duration
+	FailureBackoffBase    time.Duration
 	Workers               int
 	Now                   func() time.Time
 }
@@ -47,22 +49,27 @@ type managerImpl struct {
 	permissionsManager permissions.Manager
 	fetcher            idppull.Fetcher
 
-	tickInterval time.Duration
-	syncTimeout  time.Duration
-	workers      int
-	now          func() time.Time
+	tickInterval       time.Duration
+	syncTimeout        time.Duration
+	failureBackoffBase time.Duration
+	workers            int
+	now                func() time.Time
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 	jobCh      chan idppull.IntegrationSchedule
 
-	mu              sync.Mutex
-	started         bool
-	stopped         bool
-	accountLocks    map[string]*sync.Mutex
-	integrationSems map[idppull.IntegrationID]chan struct{}
-	accountCtxs     map[string]context.Context
-	accountCancels  map[string]context.CancelFunc
+	mu                  sync.Mutex
+	started             bool
+	stopped             bool
+	accountLocks        map[string]*sync.Mutex
+	integrationSems     map[idppull.IntegrationID]chan struct{}
+	accountIntegrations map[string]map[idppull.IntegrationID]struct{}
+	accountCtxs         map[string]context.Context
+	accountCancels      map[string]context.CancelFunc
+	deletingAccounts    map[string]struct{}
+	nextAttemptAt       map[idppull.IntegrationID]time.Time
+	failureStreak       map[idppull.IntegrationID]int
 
 	stopOnce sync.Once
 	wg       sync.WaitGroup
@@ -89,6 +96,10 @@ func NewManager(
 	if syncTimeout <= 0 {
 		syncTimeout = defaultSyncTimeout
 	}
+	failureBackoffBase := opts.FailureBackoffBase
+	if failureBackoffBase <= 0 {
+		failureBackoffBase = defaultFailureBackoffBase
+	}
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = defaultSyncWorkers
@@ -101,23 +112,28 @@ func NewManager(
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 
 	return &managerImpl{
-		repo:               repo,
-		conn:               conn,
-		store:              st,
-		accountManager:     accountManager,
-		permissionsManager: permissionsManager,
-		fetcher:            fetcher,
-		tickInterval:       tickInterval,
-		syncTimeout:        syncTimeout,
-		workers:            workers,
-		now:                nowFn,
-		rootCtx:            rootCtx,
-		rootCancel:         rootCancel,
-		jobCh:              make(chan idppull.IntegrationSchedule, defaultJobQueueSize),
-		accountLocks:       make(map[string]*sync.Mutex),
-		integrationSems:    make(map[idppull.IntegrationID]chan struct{}),
-		accountCtxs:        make(map[string]context.Context),
-		accountCancels:     make(map[string]context.CancelFunc),
+		repo:                repo,
+		conn:                conn,
+		store:               st,
+		accountManager:      accountManager,
+		permissionsManager:  permissionsManager,
+		fetcher:             fetcher,
+		tickInterval:        tickInterval,
+		syncTimeout:         syncTimeout,
+		failureBackoffBase:  failureBackoffBase,
+		workers:             workers,
+		now:                 nowFn,
+		rootCtx:             rootCtx,
+		rootCancel:          rootCancel,
+		jobCh:               make(chan idppull.IntegrationSchedule, defaultJobQueueSize),
+		accountLocks:        make(map[string]*sync.Mutex),
+		integrationSems:     make(map[idppull.IntegrationID]chan struct{}),
+		accountIntegrations: make(map[string]map[idppull.IntegrationID]struct{}),
+		accountCtxs:         make(map[string]context.Context),
+		accountCancels:      make(map[string]context.CancelFunc),
+		deletingAccounts:    make(map[string]struct{}),
+		nextAttemptAt:       make(map[idppull.IntegrationID]time.Time),
+		failureStreak:       make(map[idppull.IntegrationID]int),
 	}
 }
 
@@ -160,25 +176,79 @@ func (m *managerImpl) Stop() {
 		m.mu.Lock()
 		m.accountLocks = make(map[string]*sync.Mutex)
 		m.integrationSems = make(map[idppull.IntegrationID]chan struct{})
+		m.accountIntegrations = make(map[string]map[idppull.IntegrationID]struct{})
 		m.accountCtxs = make(map[string]context.Context)
 		m.accountCancels = make(map[string]context.CancelFunc)
+		m.deletingAccounts = make(map[string]struct{})
+		m.nextAttemptAt = make(map[idppull.IntegrationID]time.Time)
+		m.failureStreak = make(map[idppull.IntegrationID]int)
 		m.mu.Unlock()
 	})
 }
 
-// OnAccountDeleted cancels in-flight syncs for accountID and releases its in-memory state.
+// OnAccountDeleted cancels in-flight syncs for accountID, waits for any active
+// reconciliation holding the per-account lock, and releases all in-memory state.
 func (m *managerImpl) OnAccountDeleted(_ context.Context, accountID string) error {
 	m.mu.Lock()
+	m.deletingAccounts[accountID] = struct{}{}
 	cancel := m.accountCancels[accountID]
 	delete(m.accountCancels, accountID)
 	delete(m.accountCtxs, accountID)
-	delete(m.accountLocks, accountID)
+	existingLock := m.accountLocks[accountID]
+	m.cleanupAccountIntegrationsLocked(accountID)
 	m.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
+	if existingLock != nil {
+		// Barrier: wait for any in-flight reconciliation on this account to exit.
+		existingLock.Lock()
+		existingLock.Unlock() //nolint:staticcheck // deliberate barrier wait before releasing map entry
+	}
+
+	m.mu.Lock()
+	if m.accountLocks[accountID] == existingLock {
+		delete(m.accountLocks, accountID)
+	}
+	m.cleanupAccountIntegrationsLocked(accountID)
+	delete(m.deletingAccounts, accountID)
+	m.mu.Unlock()
 	return nil
+}
+
+func (m *managerImpl) cleanupAccountIntegrationsLocked(accountID string) {
+	intIDs, ok := m.accountIntegrations[accountID]
+	if !ok {
+		return
+	}
+	for id := range intIDs {
+		delete(m.integrationSems, id)
+		delete(m.nextAttemptAt, id)
+		delete(m.failureStreak, id)
+	}
+	delete(m.accountIntegrations, accountID)
+}
+
+func (m *managerImpl) trackIntegrationLocked(accountID string, id idppull.IntegrationID) {
+	intIDs, ok := m.accountIntegrations[accountID]
+	if !ok {
+		intIDs = make(map[idppull.IntegrationID]struct{})
+		m.accountIntegrations[accountID] = intIDs
+	}
+	intIDs[id] = struct{}{}
+}
+
+func (m *managerImpl) untrackIntegrationLocked(accountID string, id idppull.IntegrationID) {
+	delete(m.integrationSems, id)
+	delete(m.nextAttemptAt, id)
+	delete(m.failureStreak, id)
+	if intIDs, ok := m.accountIntegrations[accountID]; ok {
+		delete(intIDs, id)
+		if len(intIDs) == 0 {
+			delete(m.accountIntegrations, accountID)
+		}
+	}
 }
 
 func (m *managerImpl) runScheduler(ctx context.Context) {
@@ -208,7 +278,7 @@ func (m *managerImpl) enqueueDueIntegrations(ctx context.Context) {
 
 	now := m.now().UTC()
 	for _, sched := range schedules {
-		if !isSyncDue(sched, now) {
+		if !isSyncDue(sched, now) || m.isBackedOff(sched.ID, now) {
 			continue
 		}
 		select {
@@ -233,6 +303,54 @@ func isSyncDue(sched idppull.IntegrationSchedule, now time.Time) bool {
 		interval = idppull.MinSyncInterval
 	}
 	return !now.Before(sched.LastSyncedAt.UTC().Add(time.Duration(interval) * time.Second))
+}
+
+func (m *managerImpl) isBackedOff(id idppull.IntegrationID, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next, ok := m.nextAttemptAt[id]
+	return ok && now.Before(next)
+}
+
+func (m *managerImpl) recordFailureBackoff(accountID string, id idppull.IntegrationID, syncInterval int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
+	if _, deleting := m.deletingAccounts[accountID]; deleting {
+		return
+	}
+
+	streak := m.failureStreak[id] + 1
+	m.failureStreak[id] = streak
+
+	interval := syncInterval
+	if interval < idppull.MinSyncInterval {
+		interval = idppull.MinSyncInterval
+	}
+	maxDelay := time.Duration(interval) * time.Second
+	delay := m.failureBackoffBase
+	for i := 1; i < streak && delay < maxDelay; i++ {
+		if delay > maxDelay/2 {
+			delay = maxDelay
+			break
+		}
+		delay *= 2
+	}
+	if delay > maxDelay {
+		delay = maxDelay
+	}
+
+	m.nextAttemptAt[id] = m.now().UTC().Add(delay)
+	m.trackIntegrationLocked(accountID, id)
+}
+
+func (m *managerImpl) clearBackoff(id idppull.IntegrationID) {
+	m.mu.Lock()
+	delete(m.nextAttemptAt, id)
+	delete(m.failureStreak, id)
+	m.mu.Unlock()
 }
 
 func (m *managerImpl) runWorker(ctx context.Context) {
@@ -261,6 +379,10 @@ func (m *managerImpl) lockAccount(accountID string) func() {
 	m.mu.Lock()
 	mu, ok := m.accountLocks[accountID]
 	if !ok {
+		if _, deleting := m.deletingAccounts[accountID]; deleting {
+			m.mu.Unlock()
+			return func() {}
+		}
 		mu = &sync.Mutex{}
 		m.accountLocks[accountID] = mu
 	}
@@ -270,21 +392,28 @@ func (m *managerImpl) lockAccount(accountID string) func() {
 	return mu.Unlock
 }
 
-func (m *managerImpl) getIntegrationSem(id idppull.IntegrationID) chan struct{} {
+func (m *managerImpl) getIntegrationSem(accountID string, id idppull.IntegrationID) chan struct{} {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	sem, ok := m.integrationSems[id]
-	if !ok {
-		sem = make(chan struct{}, 1)
-		m.integrationSems[id] = sem
+	if sem, ok := m.integrationSems[id]; ok {
+		return sem
 	}
+	sem := make(chan struct{}, 1)
+	if m.stopped {
+		return sem
+	}
+	if _, deleting := m.deletingAccounts[accountID]; deleting {
+		return sem
+	}
+	m.integrationSems[id] = sem
+	m.trackIntegrationLocked(accountID, id)
 	return sem
 }
 
 func (m *managerImpl) getAccountContext(accountID string) context.Context {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.stopped {
+	if _, deleting := m.deletingAccounts[accountID]; m.stopped || deleting {
 		ctx, cancel := context.WithCancel(m.rootCtx)
 		cancel()
 		return ctx
@@ -440,6 +569,7 @@ func (m *managerImpl) UpdateGoogleIntegration(ctx context.Context, accountID, us
 	if err := m.repo.UpdateIntegration(ctx, updated); err != nil {
 		return nil, err
 	}
+	m.clearBackoff(updated.ID)
 
 	m.accountManager.StoreEvent(ctx, userID, strconv.FormatInt(int64(updated.ID), 10), accountID, activity.IntegrationUpdated, map[string]any{
 		"type":     "idp_pull",
@@ -616,6 +746,7 @@ func (m *managerImpl) UpdateAzureIntegration(ctx context.Context, accountID, use
 	if err := m.repo.UpdateIntegration(ctx, updated); err != nil {
 		return nil, err
 	}
+	m.clearBackoff(updated.ID)
 
 	m.accountManager.StoreEvent(ctx, userID, strconv.FormatInt(int64(updated.ID), 10), accountID, activity.IntegrationUpdated, map[string]any{
 		"type":     "idp_pull",
@@ -671,7 +802,7 @@ func (m *managerImpl) deleteIntegration(ctx context.Context, accountID, userID s
 	}
 
 	m.mu.Lock()
-	delete(m.integrationSems, id)
+	m.untrackIntegrationLocked(accountID, id)
 	m.mu.Unlock()
 
 	m.accountManager.StoreEvent(ctx, userID, strconv.FormatInt(int64(id), 10), accountID, activity.IntegrationDeleted, map[string]any{
@@ -705,6 +836,7 @@ func (m *managerImpl) runManualSync(ctx context.Context, accountID string, id id
 	m.mu.Unlock()
 	defer m.wg.Done()
 
+	m.clearBackoff(id)
 	return m.syncIntegration(ctx, accountID, id, provider, false)
 }
 

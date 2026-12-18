@@ -298,6 +298,9 @@ func (r *sqlRepository) UpdateUserMapping(ctx context.Context, mapping *idppull.
 		log.WithContext(ctx).WithFields(log.Fields{"account_id": mapping.AccountID, "integration_id": mapping.IntegrationID}).Errorf("update IdP pull user mapping: %v", res.Error)
 		return status.Errorf(status.Internal, "failed to update IdP user mapping")
 	}
+	if res.RowsAffected == 0 {
+		return status.Errorf(status.NotFound, "IdP user mapping %s not found", mapping.ID)
+	}
 	return nil
 }
 
@@ -341,6 +344,9 @@ func (r *sqlRepository) UpdateGroupMapping(ctx context.Context, mapping *idppull
 	if res.Error != nil {
 		log.WithContext(ctx).WithFields(log.Fields{"account_id": mapping.AccountID, "integration_id": mapping.IntegrationID}).Errorf("update IdP pull group mapping: %v", res.Error)
 		return status.Errorf(status.Internal, "failed to update IdP group mapping")
+	}
+	if res.RowsAffected == 0 {
+		return status.Errorf(status.NotFound, "IdP group mapping %s not found", mapping.ID)
 	}
 	return nil
 }

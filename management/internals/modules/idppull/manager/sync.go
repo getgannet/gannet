@@ -37,7 +37,7 @@ func (m *managerImpl) syncIntegration(
 	provider idppull.Provider,
 	nonBlocking bool,
 ) error {
-	sem := m.getIntegrationSem(id)
+	sem := m.getIntegrationSem(accountID, id)
 	if nonBlocking {
 		select {
 		case sem <- struct{}{}:
@@ -56,6 +56,13 @@ func (m *managerImpl) syncIntegration(
 	defer func() { <-sem }()
 
 	accountCtx := m.getAccountContext(accountID)
+	if accountCtx.Err() != nil {
+		if nonBlocking {
+			return nil
+		}
+		return status.Errorf(status.PreconditionFailed, "account was deleted or sync manager stopped")
+	}
+
 	syncCtx, cancel := context.WithTimeout(ctx, m.syncTimeout)
 	defer cancel()
 
@@ -76,13 +83,23 @@ func (m *managerImpl) syncIntegration(
 
 	remoteSnap, fetchErr := m.fetchRemoteDirectory(syncCtx, snap)
 	if fetchErr != nil {
-		return m.handleSyncFetchError(syncCtx, snap, fetchErr, nonBlocking)
+		return m.handleSyncFetchError(syncCtx, accountCtx, snap, fetchErr, nonBlocking)
+	}
+
+	if accountCtx.Err() != nil || m.rootCtx.Err() != nil {
+		if nonBlocking {
+			return nil
+		}
+		return status.Errorf(status.PreconditionFailed, "account was deleted during synchronization")
 	}
 
 	unlock := m.lockAccount(accountID)
 	defer unlock()
 
-	if accountCtx.Err() != nil {
+	if accountCtx.Err() != nil || m.rootCtx.Err() != nil {
+		if nonBlocking {
+			return nil
+		}
 		return status.Errorf(status.PreconditionFailed, "account was deleted during synchronization")
 	}
 
@@ -108,12 +125,20 @@ func (m *managerImpl) syncIntegration(
 	}
 
 	stats, err := m.reconcileSnapshot(syncCtx, fresh, remoteSnap)
+	if accountCtx.Err() != nil || m.rootCtx.Err() != nil {
+		if nonBlocking {
+			return nil
+		}
+		return status.Errorf(status.PreconditionFailed, "account was deleted or sync manager stopped during synchronization")
+	}
 	if err != nil {
+		m.recordFailureBackoff(fresh.AccountID, fresh.ID, fresh.SyncInterval)
 		sanitized := idppull.SanitizeError(err)
 		m.recordSyncLog(syncCtx, fresh, idppull.LogLevelError, fmt.Sprintf("synchronization failed: %s", sanitized), false)
 		return status.Errorf(status.Internal, "synchronization failed: %s", sanitized)
 	}
 
+	m.clearBackoff(fresh.ID)
 	msg := fmt.Sprintf(
 		"synchronized %d users (%d offboarded) and %d groups (%d removed)",
 		stats.usersSynced, stats.usersOffboard, stats.groupsSynced, stats.groupsRemoved,
@@ -145,17 +170,28 @@ func (m *managerImpl) fetchRemoteDirectory(ctx context.Context, integration *idp
 	}
 }
 
-func (m *managerImpl) handleSyncFetchError(ctx context.Context, snap *idppull.Integration, fetchErr error, nonBlocking bool) error {
+func (m *managerImpl) handleSyncFetchError(ctx, accountCtx context.Context, snap *idppull.Integration, fetchErr error, nonBlocking bool) error {
+	// Return before touching per-account locks or storage if the account is deleting or shutting down.
+	if accountCtx.Err() != nil || m.rootCtx.Err() != nil {
+		if nonBlocking {
+			return nil
+		}
+		return status.Errorf(status.PreconditionFailed, "account was deleted or sync manager stopped during synchronization")
+	}
+
 	unlock := m.lockAccount(snap.AccountID)
 	defer unlock()
 
-	// Do not write a stale error log if the integration was deleted, disabled, or changed mid-sync.
-	if m.rootCtx.Err() != nil {
-		return status.Errorf(status.Internal, "IdP sync manager is shutting down")
+	if accountCtx.Err() != nil || m.rootCtx.Err() != nil {
+		if nonBlocking {
+			return nil
+		}
+		return status.Errorf(status.PreconditionFailed, "account was deleted or sync manager stopped during synchronization")
 	}
+
 	checkCtx := ctx
 	if checkCtx.Err() != nil {
-		checkCtx = m.rootCtx
+		checkCtx = accountCtx
 	}
 	fresh, err := m.repo.GetIntegration(checkCtx, snap.AccountID, snap.ID, snap.Provider)
 	if err != nil || !fresh.Enabled || !sameSyncSnapshot(snap, fresh) {
@@ -165,6 +201,7 @@ func (m *managerImpl) handleSyncFetchError(ctx context.Context, snap *idppull.In
 		return status.Errorf(status.PreconditionFailed, "integration changed or was removed during synchronization")
 	}
 
+	m.recordFailureBackoff(fresh.AccountID, fresh.ID, fresh.SyncInterval)
 	sanitized := idppull.SanitizeError(fetchErr)
 	m.recordSyncLog(checkCtx, fresh, idppull.LogLevelError, fmt.Sprintf("synchronization failed: %s", sanitized), false)
 	return status.Errorf(status.Internal, "synchronization failed: %s", sanitized)
@@ -231,7 +268,7 @@ func (m *managerImpl) reconcileSnapshot(
 	stats.ownersSkipped = userStats.ownersSkipped
 
 	for _, removed := range groupRes.removedGroups {
-		if kept := m.deleteGannetGroupBestEffort(ctx, integration, removed.groupID, removed.displayName); kept {
+		if kept := m.deleteGannetGroupBestEffort(ctx, integration, removed.groupID, removed.displayName, ref); kept {
 			stats.groupsRetained++
 		}
 	}
@@ -272,6 +309,9 @@ func (m *managerImpl) reconcileGroups(
 			continue
 		}
 		if !integration.MatchesGroupPrefix(name) {
+			continue
+		}
+		if _, dup := seenMatchedExtIDs[extID]; dup {
 			continue
 		}
 		seenMatchedExtIDs[extID] = struct{}{}
@@ -321,6 +361,7 @@ func (m *managerImpl) reconcileGroups(
 			return nil, err
 		}
 
+		mappingsByExtID[extID] = newMapping
 		res.groupIDByExtID[extID] = gannetGroup.ID
 		res.managedGroupIDs[gannetGroup.ID] = struct{}{}
 		res.syncedCount++
@@ -438,6 +479,7 @@ func (m *managerImpl) reconcileUsers(
 	}
 
 	activeMappedExtIDs := make(map[string]struct{})
+	activeUserIDs := make(map[string]struct{})
 	now := m.now().UTC()
 
 	for _, ru := range snapshot.Users {
@@ -455,18 +497,27 @@ func (m *managerImpl) reconcileUsers(
 		if !qualifies {
 			continue
 		}
+		if _, dup := activeMappedExtIDs[extID]; dup {
+			continue
+		}
 
 		mapping := mappingsByExtID[extID]
-		targetUserID, existingUser, skipProtected, err := m.resolveTargetUser(ctx, integration, mapping, extID, email, usersByID, usersByEmail)
+		targetUserID, existingUser, skipProtected, err := m.resolveTargetUser(ctx, integration, mapping, extID, email, usersByID, usersByEmail, activeUserIDs)
 		if err != nil {
 			return stats, err
 		}
 		if skipProtected {
+			if existingUser != nil && existingUser.Role == types.UserRoleOwner {
+				if relErr := m.releaseDanglingOwnerOwnership(ctx, integration, existingUser, ref); relErr != nil {
+					return stats, relErr
+				}
+			}
 			stats.ownersSkipped++
 			continue
 		}
 
 		activeMappedExtIDs[extID] = struct{}{}
+		activeUserIDs[targetUserID] = struct{}{}
 
 		preservedGroups := make([]string, 0)
 		role := types.UserRoleUser
@@ -498,10 +549,21 @@ func (m *managerImpl) reconcileUsers(
 			Name:                 name,
 		}
 
-		if _, err := m.accountManager.SaveOrAddUser(ctx, integration.AccountID, activity.SystemInitiator, userUpdate, true); err != nil {
-			return stats, fmt.Errorf("sync user %s: %w", extID, err)
+		if userNeedsUpdate(existingUser, userUpdate) {
+			if _, err := m.accountManager.SaveOrAddUser(ctx, integration.AccountID, activity.SystemInitiator, userUpdate, true); err != nil {
+				return stats, fmt.Errorf("sync user %s: %w", extID, err)
+			}
 		}
 
+		if existingUser != nil {
+			oldEmailKey := strings.ToLower(strings.TrimSpace(existingUser.Email))
+			newEmailKey := strings.ToLower(email)
+			if oldEmailKey != "" && oldEmailKey != newEmailKey {
+				if indexed := usersByEmail[oldEmailKey]; indexed != nil && indexed.Id == targetUserID {
+					delete(usersByEmail, oldEmailKey)
+				}
+			}
+		}
 		usersByID[targetUserID] = userUpdate
 		usersByEmail[strings.ToLower(email)] = userUpdate
 
@@ -520,6 +582,7 @@ func (m *managerImpl) reconcileUsers(
 			if err := m.repo.CreateUserMapping(ctx, newMapping); err != nil {
 				return stats, err
 			}
+			mappingsByExtID[extID] = newMapping
 		} else if mapping.UserID != targetUserID || mapping.Email != email || mapping.Name != name {
 			mapping.UserID = targetUserID
 			mapping.Email = email
@@ -537,16 +600,41 @@ func (m *managerImpl) reconcileUsers(
 		if _, kept := activeMappedExtIDs[mapping.ExternalID]; kept {
 			continue
 		}
-		if err := m.offboardMappedUser(ctx, integration, mapping, usersByID[mapping.UserID], groupRes.managedGroupIDs); err != nil {
+		if _, stillActive := activeUserIDs[mapping.UserID]; stillActive {
+			// User was re-linked under a new external ID in this snapshot; drop only the stale mapping.
+			if err := m.repo.DeleteUserMapping(ctx, integration.AccountID, integration.ID, mapping.ID); err != nil {
+				return stats, err
+			}
+			continue
+		}
+		offboarded, err := m.offboardMappedUser(ctx, integration, mapping, usersByID[mapping.UserID], groupRes.managedGroupIDs, ref)
+		if err != nil {
 			return stats, err
 		}
 		if err := m.repo.DeleteUserMapping(ctx, integration.AccountID, integration.ID, mapping.ID); err != nil {
 			return stats, err
 		}
-		stats.usersOffboard++
+		if offboarded {
+			stats.usersOffboard++
+		}
 	}
 
 	return stats, nil
+}
+
+func userNeedsUpdate(existing, desired *types.User) bool {
+	if existing == nil {
+		return true
+	}
+	if existing.Role != desired.Role ||
+		existing.Blocked != desired.Blocked ||
+		existing.Issued != desired.Issued ||
+		existing.IntegrationReference != desired.IntegrationReference ||
+		existing.Email != desired.Email ||
+		existing.Name != desired.Name {
+		return true
+	}
+	return !slices.Equal(dedupeStrings(existing.AutoGroups), desired.AutoGroups)
 }
 
 func (m *managerImpl) resolveTargetUser(
@@ -557,50 +645,85 @@ func (m *managerImpl) resolveTargetUser(
 	email string,
 	usersByID map[string]*types.User,
 	usersByEmail map[string]*types.User,
+	activeUserIDs map[string]struct{},
 ) (userID string, existing *types.User, skipProtected bool, err error) {
 	if mapping != nil {
 		if existingUser := usersByID[mapping.UserID]; existingUser != nil {
 			if existingUser.Role == types.UserRoleOwner || existingUser.IsServiceUser {
-				return "", nil, true, nil
+				return existingUser.Id, existingUser, true, nil
 			}
-			return existingUser.Id, existingUser, false, nil
+			if _, claimed := activeUserIDs[existingUser.Id]; !claimed {
+				return existingUser.Id, existingUser, false, nil
+			}
+			return uuid.New().String(), nil, false, nil
 		}
-		// User was deleted out-of-band; check if another user with the same email exists.
+		// User was deleted out-of-band; check if another unclaimed user with the same email exists.
 		if byEmail := usersByEmail[strings.ToLower(email)]; byEmail != nil {
 			if byEmail.Role == types.UserRoleOwner || byEmail.IsServiceUser {
-				return "", nil, true, nil
+				return byEmail.Id, byEmail, true, nil
 			}
-			return byEmail.Id, byEmail, false, nil
+			if _, claimed := activeUserIDs[byEmail.Id]; !claimed {
+				return byEmail.Id, byEmail, false, nil
+			}
+			return uuid.New().String(), nil, false, nil
 		}
-		return mapping.UserID, nil, false, nil
+		if _, claimed := activeUserIDs[mapping.UserID]; !claimed {
+			return mapping.UserID, nil, false, nil
+		}
+		return uuid.New().String(), nil, false, nil
 	}
 
 	if byEmail := usersByEmail[strings.ToLower(email)]; byEmail != nil {
 		if byEmail.Role == types.UserRoleOwner || byEmail.IsServiceUser {
-			return "", nil, true, nil
+			return byEmail.Id, byEmail, true, nil
 		}
-		return byEmail.Id, byEmail, false, nil
+		if _, claimed := activeUserIDs[byEmail.Id]; !claimed {
+			return byEmail.Id, byEmail, false, nil
+		}
 	}
 
 	if integration.ConnectorID != "" && extID != "" {
 		candidate := dex.EncodeDexUserID(extID, integration.ConnectorID)
-		found, lookupErr := m.store.GetUserByUserID(ctx, store.LockingStrengthNone, candidate)
-		if lookupErr == nil && found != nil {
-			if found.AccountID != integration.AccountID || found.IsServiceUser {
-				return uuid.New().String(), nil, false, nil
+		if _, claimed := activeUserIDs[candidate]; !claimed {
+			found, lookupErr := m.store.GetUserByUserID(ctx, store.LockingStrengthNone, candidate)
+			if lookupErr == nil && found != nil {
+				if found.AccountID != integration.AccountID || found.IsServiceUser {
+					return uuid.New().String(), nil, false, nil
+				}
+				if found.Role == types.UserRoleOwner {
+					return found.Id, found, true, nil
+				}
+				return found.Id, found, false, nil
 			}
-			if found.Role == types.UserRoleOwner {
-				return "", nil, true, nil
+			if lookupErr != nil && !isNotFoundError(lookupErr) {
+				return "", nil, false, lookupErr
 			}
-			return found.Id, found, false, nil
+			return candidate, nil, false, nil
 		}
-		if lookupErr != nil && !isNotFoundError(lookupErr) {
-			return "", nil, false, lookupErr
-		}
-		return candidate, nil, false, nil
 	}
 
 	return uuid.New().String(), nil, false, nil
+}
+
+func (m *managerImpl) releaseDanglingOwnerOwnership(
+	ctx context.Context,
+	integration *idppull.Integration,
+	owner *types.User,
+	ref integration_reference.IntegrationReference,
+) error {
+	if owner == nil || owner.Role != types.UserRoleOwner {
+		return nil
+	}
+	if owner.Issued != types.UserIssuedIntegration || owner.IntegrationReference != ref {
+		return nil
+	}
+	updated := owner.Copy()
+	updated.Issued = types.UserIssuedAPI
+	updated.IntegrationReference = integration_reference.IntegrationReference{}
+	if _, err := m.accountManager.SaveOrAddUser(ctx, integration.AccountID, activity.SystemInitiator, updated, false); err != nil {
+		return fmt.Errorf("release owner integration ownership: %w", err)
+	}
+	return nil
 }
 
 func (m *managerImpl) offboardMappedUser(
@@ -609,23 +732,29 @@ func (m *managerImpl) offboardMappedUser(
 	mapping *idppull.UserMapping,
 	existingUser *types.User,
 	managedGroupIDs map[string]struct{},
-) error {
+	ref integration_reference.IntegrationReference,
+) (bool, error) {
 	if existingUser == nil {
 		loaded, err := m.store.GetUserByUserID(ctx, store.LockingStrengthNone, mapping.UserID)
 		if isNotFoundError(err) {
-			return nil
+			return false, nil
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		existingUser = loaded
 	}
 	if existingUser.AccountID != integration.AccountID {
-		return nil
+		return false, nil
 	}
-	// Never block or modify account owners or service users.
-	if existingUser.Role == types.UserRoleOwner || existingUser.IsServiceUser {
-		return nil
+	if existingUser.Role == types.UserRoleOwner {
+		if err := m.releaseDanglingOwnerOwnership(ctx, integration, existingUser, ref); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if existingUser.IsServiceUser {
+		return false, nil
 	}
 
 	remainingGroups := make([]string, 0, len(existingUser.AutoGroups))
@@ -642,16 +771,38 @@ func (m *managerImpl) offboardMappedUser(
 	updated.IntegrationReference = integration_reference.IntegrationReference{}
 
 	if _, err := m.accountManager.SaveOrAddUser(ctx, integration.AccountID, activity.SystemInitiator, updated, false); err != nil {
-		return fmt.Errorf("offboard user %s: %w", mapping.ExternalID, err)
+		return false, fmt.Errorf("offboard user %s: %w", mapping.ExternalID, err)
 	}
-	return nil
+	return true, nil
 }
 
-func (m *managerImpl) deleteGannetGroupBestEffort(ctx context.Context, integration *idppull.Integration, groupID, displayName string) bool {
+func (m *managerImpl) deleteGannetGroupBestEffort(
+	ctx context.Context,
+	integration *idppull.Integration,
+	groupID string,
+	displayName string,
+	ref integration_reference.IntegrationReference,
+) bool {
 	err := m.accountManager.DeleteGroup(ctx, integration.AccountID, activity.SystemInitiator, groupID)
 	if err == nil || isNotFoundError(err) {
 		return false
 	}
+
+	// Release integration ownership on the retained group so admins can delete it after unlinking.
+	existing, loadErr := m.store.GetGroupByID(ctx, store.LockingStrengthNone, integration.AccountID, groupID)
+	if loadErr == nil && existing != nil && existing.Issued == types.GroupIssuedIntegration && existing.IntegrationReference == ref {
+		updated := existing.Copy()
+		updated.Issued = types.GroupIssuedAPI
+		updated.IntegrationReference = integration_reference.IntegrationReference{}
+		if updErr := m.accountManager.UpdateGroup(ctx, integration.AccountID, activity.SystemInitiator, updated); updErr != nil {
+			log.WithContext(ctx).WithFields(log.Fields{
+				"account_id":     integration.AccountID,
+				"integration_id": integration.ID,
+				"group_id":       groupID,
+			}).Warnf("release ownership on retained Gannet group: %v", updErr)
+		}
+	}
+
 	log.WithContext(ctx).WithFields(log.Fields{
 		"account_id":     integration.AccountID,
 		"integration_id": integration.ID,

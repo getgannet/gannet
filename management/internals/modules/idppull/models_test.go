@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -223,6 +224,12 @@ func TestSanitizeErrorStripsURLs(t *testing.T) {
 	assert.NotContains(t, sanitized, "leaked-value")
 	assert.NotContains(t, sanitized, "graph.microsoft.com")
 	assert.Contains(t, sanitized, "Get request failed: connection refused")
+
+	// Multi-byte UTF-8 truncation must always remain valid UTF-8.
+	longUTF8 := strings.Repeat("åäö日", 100)
+	truncated := SanitizeError(errors.New(longUTF8))
+	assert.True(t, utf8.ValidString(truncated), "truncated error must be valid UTF-8")
+	assert.Equal(t, maxSanitizedErrorLen, utf8.RuneCountInString(truncated))
 }
 
 func TestValidateEndpointURLSecurity(t *testing.T) {

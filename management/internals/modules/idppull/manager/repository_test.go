@@ -157,3 +157,37 @@ func TestRepository_SyncLogsOrderingAndRetention(t *testing.T) {
 	assert.Equal(t, "entry-4", logs[1].Message)
 	assert.Equal(t, "entry-3", logs[2].Message)
 }
+
+func TestRepository_UpdateMissingMappingReturnsNotFound(t *testing.T) {
+	ctx := context.Background()
+	sqlStore, err := store.NewSqliteStore(ctx, t.TempDir(), nil, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlStore.Close(ctx) })
+
+	repo := NewRepository(sqlStore.Conn(), newTestFieldEncrypt(t))
+
+	err = repo.UpdateUserMapping(ctx, &idppull.UserMapping{
+		ID:            "nonexistent-user-map",
+		IntegrationID: 1,
+		AccountID:     "acc-1",
+		UserID:        "u-1",
+		UpdatedAt:     time.Now().UTC(),
+	})
+	require.Error(t, err)
+	s, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, status.NotFound, s.Type())
+
+	err = repo.UpdateGroupMapping(ctx, &idppull.GroupMapping{
+		ID:            "nonexistent-group-map",
+		IntegrationID: 1,
+		AccountID:     "acc-1",
+		GroupID:       "g-1",
+		DisplayName:   "Missing",
+		UpdatedAt:     time.Now().UTC(),
+	})
+	require.Error(t, err)
+	s, ok = status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, status.NotFound, s.Type())
+}

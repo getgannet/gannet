@@ -62,6 +62,8 @@ type testEnv struct {
 	events           []recordedEvent
 	mu               sync.Mutex
 	failGroupDeletes map[string]bool
+	saveUserCalls    atomic.Int32
+	onSaveUser       func()
 }
 
 func makeTestGoogleKeyB64(t *testing.T, email string) string {
@@ -145,6 +147,13 @@ func newTestEnv(t *testing.T, opts Options, withEncrypt bool) *testEnv {
 			})
 		},
 		SaveOrAddUserFunc: func(ctx context.Context, accountID, _ string, update *types.User, addIfNotExists bool) (*types.UserInfo, error) {
+			env.saveUserCalls.Add(1)
+			env.mu.Lock()
+			hook := env.onSaveUser
+			env.mu.Unlock()
+			if hook != nil {
+				hook()
+			}
 			existing, err := sqlStore.GetUserByUserID(ctx, store.LockingStrengthNone, update.Id)
 			if err != nil {
 				if !addIfNotExists {
@@ -763,4 +772,374 @@ func TestManager_OnAccountDeletedCancelsInFlightSyncAndSanitizedErrorLogs(t *tes
 		assert.NotContains(t, logs[0].Message, "graph.microsoft.com")
 		assert.Contains(t, logs[0].Message, "connection refused")
 	})
+}
+
+func TestManager_OnAccountDeletedCleanupBarrierAndNoStaleLogs(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("handleSyncFetchError does not recreate locks or write logs after OnAccountDeleted", func(t *testing.T) {
+		started := make(chan struct{})
+		releaseErr := make(chan struct{})
+		fetcher := &stubFetcher{
+			azureFn: func(_ context.Context, _ idppull.AzureFetchConfig) (*idppull.RemoteDirectorySnapshot, error) {
+				close(started)
+				<-releaseErr
+				return nil, errors.New("simulated remote error during account deletion")
+			},
+		}
+
+		env := newTestEnv(t, Options{Fetcher: fetcher}, true)
+		created, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
+			ClientSecret: base64.StdEncoding.EncodeToString([]byte("secret-1")),
+			ClientID:     "client-1",
+			TenantID:     "tenant-1",
+		})
+		require.NoError(t, err)
+
+		syncDone := make(chan error, 1)
+		go func() {
+			syncDone <- env.mgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, created.ID)
+		}()
+
+		<-started
+		require.NoError(t, env.mgr.OnAccountDeleted(ctx, testAccountID))
+		close(releaseErr)
+		require.Error(t, <-syncDone)
+
+		// Verify no error sync log was written after account deletion.
+		logs, err := env.repo.ListSyncLogs(ctx, testAccountID, created.ID, 10)
+		require.NoError(t, err)
+		assert.Empty(t, logs, "handleSyncFetchError must not write error log after account deletion")
+
+		// Verify all per-account and per-integration in-memory maps were cleaned up and not recreated.
+		impl := env.mgr.(*managerImpl)
+		impl.mu.Lock()
+		assert.NotContains(t, impl.accountLocks, testAccountID)
+		assert.NotContains(t, impl.accountIntegrations, testAccountID)
+		assert.NotContains(t, impl.integrationSems, created.ID)
+		assert.NotContains(t, impl.nextAttemptAt, created.ID)
+		assert.NotContains(t, impl.failureStreak, created.ID)
+		impl.mu.Unlock()
+	})
+
+	t.Run("OnAccountDeleted waits for in-flight reconciliation barrier", func(t *testing.T) {
+		reconcileEntered := make(chan struct{})
+		releaseReconcile := make(chan struct{})
+		var enterOnce sync.Once
+
+		fetcher := &stubFetcher{
+			azureFn: func(_ context.Context, _ idppull.AzureFetchConfig) (*idppull.RemoteDirectorySnapshot, error) {
+				return &idppull.RemoteDirectorySnapshot{
+					Users: []idppull.RemoteUser{{ExternalID: "u-bar", Email: "barrier@example.com", Name: "Barrier", Active: true}},
+				}, nil
+			},
+		}
+		env := newTestEnv(t, Options{Fetcher: fetcher}, true)
+		env.onSaveUser = func() {
+			enterOnce.Do(func() {
+				close(reconcileEntered)
+				<-releaseReconcile
+			})
+		}
+
+		created, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
+			ClientSecret: base64.StdEncoding.EncodeToString([]byte("secret-1")),
+			ClientID:     "client-1",
+			TenantID:     "tenant-1",
+		})
+		require.NoError(t, err)
+
+		syncDone := make(chan error, 1)
+		go func() {
+			syncDone <- env.mgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, created.ID)
+		}()
+
+		<-reconcileEntered
+
+		deleteDone := make(chan error, 1)
+		go func() {
+			deleteDone <- env.mgr.OnAccountDeleted(ctx, testAccountID)
+		}()
+
+		// OnAccountDeleted must stay blocked while reconciliation holds the account lock.
+		select {
+		case <-deleteDone:
+			t.Fatal("OnAccountDeleted returned before in-flight reconciliation released account lock")
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(releaseReconcile)
+
+		select {
+		case err := <-deleteDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("OnAccountDeleted did not unblock after reconciliation completed")
+		}
+		<-syncDone
+	})
+}
+
+func TestManager_DuplicateExternalIDsRelinkedUsersAndUnchangedSkip(t *testing.T) {
+	ctx := context.Background()
+
+	var phase atomic.Int32
+	phase.Store(1)
+
+	fetcher := &stubFetcher{
+		azureFn: func(_ context.Context, _ idppull.AzureFetchConfig) (*idppull.RemoteDirectorySnapshot, error) {
+			switch phase.Load() {
+			case 1:
+				// Duplicate ExternalIDs across pages for both groups and users must not fail unique constraints.
+				return &idppull.RemoteDirectorySnapshot{
+					Users: []idppull.RemoteUser{
+						{ExternalID: "ext-alice", Email: "alice@example.com", Name: "Alice", Active: true},
+						{ExternalID: "ext-alice", Email: "alice@example.com", Name: "Alice Duplicate Page", Active: true},
+						{ExternalID: "ext-dup-1", Email: "shared@example.com", Name: "Shared One", Active: true},
+						{ExternalID: "ext-dup-2", Email: "shared@example.com", Name: "Shared Two", Active: true},
+					},
+					Groups: []idppull.RemoteGroup{
+						{ExternalID: "ext-g1", Name: "Team-Core", MemberExternalIDs: []string{"ext-alice"}},
+						{ExternalID: "ext-g1", Name: "Team-Core", MemberExternalIDs: []string{"ext-alice"}},
+					},
+				}, nil
+			case 2:
+				// Identical effective state: SaveOrAddUser must be skipped for unchanged users.
+				return &idppull.RemoteDirectorySnapshot{
+					Users: []idppull.RemoteUser{
+						{ExternalID: "ext-alice", Email: "alice@example.com", Name: "Alice", Active: true},
+						{ExternalID: "ext-dup-1", Email: "shared@example.com", Name: "Shared One", Active: true},
+						{ExternalID: "ext-dup-2", Email: "shared@example.com", Name: "Shared Two", Active: true},
+					},
+					Groups: []idppull.RemoteGroup{
+						{ExternalID: "ext-g1", Name: "Team-Core", MemberExternalIDs: []string{"ext-alice"}},
+					},
+				}, nil
+			default:
+				// Phase 3: Alice is re-hired / re-linked with a brand new ExternalID and same email;
+				// ext-dup-1 changes email while ext-dup-2 keeps shared@example.com.
+				return &idppull.RemoteDirectorySnapshot{
+					Users: []idppull.RemoteUser{
+						{ExternalID: "ext-alice-v2", Email: "alice@example.com", Name: "Alice", Active: true},
+						{ExternalID: "ext-dup-1", Email: "renamed@example.com", Name: "Shared One", Active: true},
+						{ExternalID: "ext-dup-2", Email: "shared@example.com", Name: "Shared Two", Active: true},
+					},
+					Groups: []idppull.RemoteGroup{
+						{ExternalID: "ext-g1", Name: "Team-Core", MemberExternalIDs: []string{"ext-alice-v2"}},
+					},
+				}, nil
+			}
+		},
+	}
+
+	env := newTestEnv(t, Options{Fetcher: fetcher}, true)
+	created, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
+		ClientSecret: base64.StdEncoding.EncodeToString([]byte("secret-1")),
+		ClientID:     "client-1",
+		TenantID:     "tenant-1",
+	})
+	require.NoError(t, err)
+
+	// Phase 1: duplicate ExternalIDs and duplicate emails succeed cleanly.
+	require.NoError(t, env.mgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, created.ID))
+	assert.Equal(t, int32(3), env.saveUserCalls.Load(), "phase 1 creates 3 distinct users")
+
+	mappings, err := env.repo.ListUserMappings(ctx, testAccountID, created.ID)
+	require.NoError(t, err)
+	require.Len(t, mappings, 3)
+
+	var aliceUserID string
+	sharedUserIDs := map[string]struct{}{}
+	for _, m := range mappings {
+		if m.ExternalID == "ext-alice" {
+			aliceUserID = m.UserID
+		}
+		if m.ExternalID == "ext-dup-1" || m.ExternalID == "ext-dup-2" {
+			sharedUserIDs[m.UserID] = struct{}{}
+		}
+	}
+	require.NotEmpty(t, aliceUserID)
+	assert.Len(t, sharedUserIDs, 2, "two distinct external users with the same email must map to distinct Gannet users")
+
+	// Phase 2: unchanged snapshot must NOT call SaveOrAddUser at all.
+	phase.Store(2)
+	env.saveUserCalls.Store(0)
+	require.NoError(t, env.mgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, created.ID))
+	assert.Equal(t, int32(0), env.saveUserCalls.Load(), "unchanged users must skip SaveOrAddUser")
+
+	// Phase 3: re-linked Alice must stay active/unblocked and stale mapping must be removed without offboarding.
+	phase.Store(3)
+	require.NoError(t, env.mgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, created.ID))
+
+	aliceUser, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, aliceUserID)
+	require.NoError(t, err)
+	assert.False(t, aliceUser.Blocked, "re-linked user must not be blocked")
+	assert.Equal(t, types.UserIssuedIntegration, aliceUser.Issued)
+
+	mappingsAfter, err := env.repo.ListUserMappings(ctx, testAccountID, created.ID)
+	require.NoError(t, err)
+	require.Len(t, mappingsAfter, 3)
+	extIDs := make([]string, 0, len(mappingsAfter))
+	for _, m := range mappingsAfter {
+		extIDs = append(extIDs, m.ExternalID)
+	}
+	assert.Contains(t, extIDs, "ext-alice-v2")
+	assert.NotContains(t, extIDs, "ext-alice", "stale ext-alice mapping must be removed")
+
+	logs, err := env.mgr.GetAzureSyncLogs(ctx, testAccountID, testAdminUserID, created.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, logs)
+	assert.Contains(t, logs[0].Message, "(0 offboarded)", "re-linked user must not count as offboarded")
+}
+
+func TestManager_FailureBackoffPreventsHammeringAndResetsOnUpdate(t *testing.T) {
+	ctx := context.Background()
+
+	var fetchCalls atomic.Int32
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+
+	fetcher := &stubFetcher{
+		azureFn: func(_ context.Context, _ idppull.AzureFetchConfig) (*idppull.RemoteDirectorySnapshot, error) {
+			fetchCalls.Add(1)
+			if shouldFail.Load() {
+				return nil, errors.New("upstream 503 unavailable")
+			}
+			return &idppull.RemoteDirectorySnapshot{}, nil
+		},
+	}
+
+	env := newTestEnv(t, Options{
+		Fetcher:               fetcher,
+		SchedulerTickInterval: 10 * time.Millisecond,
+		FailureBackoffBase:    5 * time.Second,
+		Workers:               2,
+	}, true)
+
+	created, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
+		ClientSecret: base64.StdEncoding.EncodeToString([]byte("secret-1")),
+		ClientID:     "client-1",
+		TenantID:     "tenant-1",
+	})
+	require.NoError(t, err)
+
+	env.mgr.Start()
+
+	// Wait for the first periodic failure, then wait across several 10ms ticks.
+	require.Eventually(t, func() bool {
+		return fetchCalls.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+
+	assert.Equal(t, int32(1), fetchCalls.Load(), "backoff must stop scheduler from hammering failed integration on every tick")
+	logs, err := env.mgr.GetAzureSyncLogs(ctx, testAccountID, testAdminUserID, created.ID)
+	require.NoError(t, err)
+	assert.Len(t, logs, 1, "only 1 error sync log should exist during backoff window")
+
+	// Updating the integration resets backoff so the scheduler retries promptly.
+	shouldFail.Store(false)
+	newInterval := 305
+	_, err = env.mgr.UpdateAzureIntegration(ctx, testAccountID, testAdminUserID, created.ID, idppull.UpdateAzureInput{
+		SyncInterval: &newInterval,
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return fetchCalls.Load() >= 2
+	}, 2*time.Second, 10*time.Millisecond, "update must clear failure backoff")
+}
+
+func TestManager_RetainedGroupReleasesOwnershipAndPromotedOwnerCleanedUp(t *testing.T) {
+	ctx := context.Background()
+
+	var phase atomic.Int32
+	phase.Store(1)
+
+	fetcher := &stubFetcher{
+		azureFn: func(_ context.Context, _ idppull.AzureFetchConfig) (*idppull.RemoteDirectorySnapshot, error) {
+			switch phase.Load() {
+			case 1:
+				return &idppull.RemoteDirectorySnapshot{
+					Users: []idppull.RemoteUser{
+						{ExternalID: "ext-prom1", Email: "promoted1@example.com", Name: "Promoted Stay", Active: true},
+						{ExternalID: "ext-prom2", Email: "promoted2@example.com", Name: "Promoted Gone", Active: true},
+					},
+					Groups: []idppull.RemoteGroup{
+						{ExternalID: "ext-linked-g", Name: "LinkedGroup", MemberExternalIDs: []string{"ext-prom1"}},
+					},
+				}, nil
+			default:
+				// Phase 2: LinkedGroup removed from IdP; ext-prom1 still in directory, ext-prom2 removed.
+				return &idppull.RemoteDirectorySnapshot{
+					Users: []idppull.RemoteUser{
+						{ExternalID: "ext-prom1", Email: "promoted1@example.com", Name: "Promoted Stay", Active: true},
+					},
+					Groups: []idppull.RemoteGroup{},
+				}, nil
+			}
+		},
+	}
+
+	env := newTestEnv(t, Options{Fetcher: fetcher}, true)
+	created, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
+		ClientSecret: base64.StdEncoding.EncodeToString([]byte("secret-1")),
+		ClientID:     "client-1",
+		TenantID:     "tenant-1",
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, env.mgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, created.ID))
+
+	// Find synced group and mark its DeleteGroup as failing (simulating a group linked to a policy).
+	gMappings, err := env.repo.ListGroupMappings(ctx, testAccountID, created.ID)
+	require.NoError(t, err)
+	require.Len(t, gMappings, 1)
+	linkedGroupID := gMappings[0].GroupID
+	env.mu.Lock()
+	env.failGroupDeletes[linkedGroupID] = true
+	env.mu.Unlock()
+
+	// Promote both synced users to Account Owner.
+	uMappings, err := env.repo.ListUserMappings(ctx, testAccountID, created.ID)
+	require.NoError(t, err)
+	require.Len(t, uMappings, 2)
+	promotedIDs := make([]string, 0, 2)
+	for _, m := range uMappings {
+		u, getErr := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, m.UserID)
+		require.NoError(t, getErr)
+		assert.Equal(t, types.UserIssuedIntegration, u.Issued)
+		promoted := u.Copy()
+		promoted.Role = types.UserRoleOwner
+		require.NoError(t, env.store.SaveUser(ctx, promoted))
+		promotedIDs = append(promotedIDs, promoted.Id)
+	}
+
+	// Phase 2 sync: retained group releases ownership; promoted owners keep owner role/unblocked,
+	// release dangling UserIssuedIntegration, drop stale mappings, and report 0 offboarded.
+	phase.Store(2)
+	require.NoError(t, env.mgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, created.ID))
+
+	retainedGroup, err := env.store.GetGroupByID(ctx, store.LockingStrengthNone, testAccountID, linkedGroupID)
+	require.NoError(t, err)
+	assert.Equal(t, types.GroupIssuedAPI, retainedGroup.Issued, "retained group must release GroupIssuedIntegration ownership")
+	assert.Empty(t, retainedGroup.IntegrationReference.IntegrationType)
+	assert.Equal(t, 0, retainedGroup.IntegrationReference.ID)
+
+	for _, uid := range promotedIDs {
+		u, getErr := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, uid)
+		require.NoError(t, getErr)
+		assert.Equal(t, types.UserRoleOwner, u.Role)
+		assert.False(t, u.Blocked, "promoted owner must never be blocked")
+		assert.Equal(t, types.UserIssuedAPI, u.Issued, "dangling UserIssuedIntegration must be released on promoted owner")
+		assert.Empty(t, u.IntegrationReference.IntegrationType)
+	}
+
+	remainingMappings, err := env.repo.ListUserMappings(ctx, testAccountID, created.ID)
+	require.NoError(t, err)
+	assert.Empty(t, remainingMappings, "stale mappings for promoted owners must be cleaned up")
+
+	logs, err := env.mgr.GetAzureSyncLogs(ctx, testAccountID, testAdminUserID, created.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, logs)
+	assert.Contains(t, logs[0].Message, "(0 offboarded)", "promoted owners must not inflate usersOffboard count")
 }

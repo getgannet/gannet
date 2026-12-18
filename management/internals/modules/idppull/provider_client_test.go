@@ -267,6 +267,79 @@ func TestProviderClient_FetchGoogle_PaginationLimitAndRedirectRefusal(t *testing
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "exceeded maximum size")
 	})
+
+	t.Run("non-2xx status checked before reading oversized body", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(strings.Repeat("e", 4096)))
+		}))
+		t.Cleanup(srv.Close)
+
+		client := NewProviderClient(ProviderClientOptions{
+			HTTPClient:       srv.Client(),
+			MaxResponseBytes: 128,
+			TestEndpoints: &TestEndpoints{
+				GoogleTokenURL:         srv.URL + "/token",
+				GoogleDirectoryBaseURL: srv.URL + "/admin/directory/v1",
+			},
+		})
+
+		_, err := client.FetchGoogle(context.Background(), GoogleFetchConfig{
+			CustomerID:        "C01234567",
+			ServiceAccountKey: saJSON,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "status 500", "status code error must be returned without hitting body cap")
+		assert.NotContains(t, err.Error(), "exceeded maximum size")
+	})
+
+	t.Run("malicious token_uri in service account JSON is ignored", func(t *testing.T) {
+		var evilHit atomic.Bool
+		evilSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			evilHit.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "evil"})
+		}))
+		t.Cleanup(evilSrv.Close)
+
+		// Inject an attacker-controlled token_uri into the service account JSON.
+		var rawMap map[string]string
+		require.NoError(t, json.Unmarshal([]byte(saJSON), &rawMap))
+		rawMap["token_uri"] = evilSrv.URL + "/steal"
+		injectedJSON, err := json.Marshal(rawMap)
+		require.NoError(t, err)
+
+		var legitTokenHit atomic.Bool
+		legitSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/token":
+				legitTokenHit.Store(true)
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "legit-tok"})
+			case "/admin/directory/v1/users":
+				_ = json.NewEncoder(w).Encode(map[string]any{"users": []any{}})
+			case "/admin/directory/v1/groups":
+				_ = json.NewEncoder(w).Encode(map[string]any{"groups": []any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(legitSrv.Close)
+
+		client := NewProviderClient(ProviderClientOptions{
+			HTTPClient: legitSrv.Client(),
+			TestEndpoints: &TestEndpoints{
+				GoogleTokenURL:         legitSrv.URL + "/token",
+				GoogleDirectoryBaseURL: legitSrv.URL + "/admin/directory/v1",
+			},
+		})
+
+		_, err = client.FetchGoogle(context.Background(), GoogleFetchConfig{
+			CustomerID:        "C01234567",
+			ServiceAccountKey: string(injectedJSON),
+		})
+		require.NoError(t, err)
+		assert.True(t, legitTokenHit.Load(), "configured OAuth endpoint must be used")
+		assert.False(t, evilHit.Load(), "attacker token_uri from service account JSON must never be contacted")
+	})
 }
 
 func TestProviderClient_FetchAzure_PaginationAndNextLinkValidation(t *testing.T) {
@@ -474,5 +547,42 @@ func TestProviderClient_FetchAzure_PaginationAndNextLinkValidation(t *testing.T)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "redirect")
 		assert.False(t, targetHit.Load())
+	})
+
+	t.Run("initial nextURL self-cycle detected immediately on page 1", func(t *testing.T) {
+		var userReqs atomic.Int32
+		var srv *httptest.Server
+		srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/token") {
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "azure-tok-1"})
+				return
+			}
+			userReqs.Add(1)
+			// Echo back the exact initial URL as @odata.nextLink.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value":           []any{},
+				"@odata.nextLink": srv.URL + r.URL.RequestURI(),
+			})
+		}))
+		t.Cleanup(srv.Close)
+
+		client := NewProviderClient(ProviderClientOptions{
+			HTTPClient: srv.Client(),
+			MaxPages:   10,
+			TestEndpoints: &TestEndpoints{
+				AzureTokenBaseURL: srv.URL,
+				AzureGraphBaseURL: srv.URL,
+			},
+		})
+
+		_, err := client.FetchAzure(context.Background(), AzureFetchConfig{
+			TenantID:     "tenant-123",
+			ClientID:     "client-id-1",
+			ClientSecret: "secret-xyz",
+			Host:         AzureHostMicrosoftCom,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pagination cycle detected")
+		assert.Equal(t, int32(1), userReqs.Load(), "self-cycle must abort after the first page without refetching")
 	})
 }

@@ -200,7 +200,7 @@ func (c *ProviderClient) listAzureUsers(
 		"$top":    {azureGraphPageSize},
 	}
 	nextURL := graphBase + "/users?" + query.Encode()
-	seenLinks := make(map[string]struct{})
+	seenLinks := map[string]struct{}{nextURL: {}}
 	users := make([]RemoteUser, 0)
 
 	for page := 0; page < c.maxPages; page++ {
@@ -270,7 +270,7 @@ func (c *ProviderClient) listAzureGroups(
 		"$top":    {azureGraphPageSize},
 	}
 	nextURL := graphBase + "/groups?" + query.Encode()
-	seenLinks := make(map[string]struct{})
+	seenLinks := map[string]struct{}{nextURL: {}}
 	groups := make([]RemoteGroup, 0)
 
 	for page := 0; page < c.maxPages; page++ {
@@ -328,7 +328,7 @@ func (c *ProviderClient) listAzureGroupMembers(
 		"$top":    {azureGraphPageSize},
 	}
 	nextURL := graphBase + "/groups/" + url.PathEscape(groupID) + "/members?" + query.Encode()
-	seenLinks := make(map[string]struct{})
+	seenLinks := map[string]struct{}{nextURL: {}}
 	seenMembers := make(map[string]struct{})
 	members := make([]string, 0)
 
