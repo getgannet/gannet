@@ -1272,4 +1272,28 @@ func TestCombinedConfigHAValidation(t *testing.T) {
 		require.NoError(t, err)
 		require.ErrorContains(t, cfg.Validate(), "reconcileInterval must be greater than 0")
 	})
+
+	t.Run("reference HA management-config.yaml.example loads and validates", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "infrastructure_files", "ha", "management-config.yaml.example"))
+		require.NoError(t, err)
+
+		// Replace secret placeholders with valid 32-byte base64 values for validation.
+		rendered := strings.ReplaceAll(string(raw), "CHANGE_ME_BASE64_32BYTE_STORE_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+		rendered = strings.ReplaceAll(rendered, "CHANGE_ME_BASE64_32BYTE_COOKIE_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+
+		path := writeCombinedConfig(t, "ha_reference_example.yaml", rendered)
+		cfg, err := LoadConfig(path)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate())
+
+		assert.False(t, cfg.Signal.Enabled, "external signalUri should disable embedded Signal on Management replicas")
+		assert.False(t, cfg.Relay.Enabled, "external relays should disable embedded Relay on Management replicas")
+		assert.True(t, cfg.Management.Enabled)
+
+		mgmtCfg, err := cfg.ToManagementConfig()
+		require.NoError(t, err)
+		assert.True(t, mgmtCfg.HA.Enabled)
+		assert.Equal(t, 30*time.Second, mgmtCfg.HA.EffectiveReconcileInterval())
+		assert.Equal(t, "0.0.0.0:9001", mgmtCfg.HA.HealthListenAddr)
+	})
 }

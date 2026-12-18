@@ -15,6 +15,7 @@ infrastructure_files/**/zitadel.env
 infrastructure_files/**/management.json
 infrastructure_files/**/management-*.json
 infrastructure_files/**/docker-compose.yml
+!infrastructure_files/ha/docker-compose.yml
 infrastructure_files/**/openid-configuration.json
 infrastructure_files/**/turnserver.conf
 infrastructure_files/**/management.json.bkp.**

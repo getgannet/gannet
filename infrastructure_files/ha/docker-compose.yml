@@ -1,0 +1,182 @@
+# Reference Docker Compose topology for Gannet active-active HA.
+#
+# Topology:
+# - PostgreSQL (reference container; replace with operator-managed HA PostgreSQL in production)
+# - Valkey (reference shared cache store; Redis 7+ works as a drop-in alternative)
+# - Three-node NATS cluster with JetStream enabled
+# - Two active-active Management replicas
+# - Two active-active Signal replicas
+# - HAProxy HTTP/2 + gRPC load balancer with local-serving health probes
+#
+# Usage:
+#   cp .env.example .env
+#   cp management-config.yaml.example management-config.yaml
+#   # Replace every CHANGE_ME_* secret in .env and management-config.yaml.
+#   docker compose up -d
+
+x-common: &common
+  restart: unless-stopped
+  networks:
+    - gannet-ha
+
+services:
+  postgres:
+    <<: *common
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  valkey:
+    <<: *common
+    image: valkey/valkey:8-alpine
+    environment:
+      REDISCLI_AUTH: ${VALKEY_PASSWORD}
+    command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD}", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  nats-1:
+    <<: *common
+    image: nats:2.10-alpine
+    command: ["-c", "/etc/nats/nats-server.conf", "--user", "${NATS_USER}", "--pass", "${NATS_PASSWORD}"]
+    volumes:
+      - ./nats/nats-node-1.conf:/etc/nats/nats-server.conf:ro
+      - nats-1-data:/data
+
+  nats-2:
+    <<: *common
+    image: nats:2.10-alpine
+    command: ["-c", "/etc/nats/nats-server.conf", "--user", "${NATS_USER}", "--pass", "${NATS_PASSWORD}"]
+    volumes:
+      - ./nats/nats-node-2.conf:/etc/nats/nats-server.conf:ro
+      - nats-2-data:/data
+
+  nats-3:
+    <<: *common
+    image: nats:2.10-alpine
+    command: ["-c", "/etc/nats/nats-server.conf", "--user", "${NATS_USER}", "--pass", "${NATS_PASSWORD}"]
+    volumes:
+      - ./nats/nats-node-3.conf:/etc/nats/nats-server.conf:ro
+      - nats-3-data:/data
+
+  management-1:
+    <<: *common
+    image: ${GANNET_MANAGEMENT_IMAGE}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      nats-1:
+        condition: service_started
+      nats-2:
+        condition: service_started
+      nats-3:
+        condition: service_started
+    environment:
+      NB_BLOCK_SAME_PEERS: ${NB_BLOCK_SAME_PEERS}
+    volumes:
+      - ./management-config.yaml:/etc/gannet/config.yaml:ro
+      - management-1-data:/var/lib/gannet
+    command: ["--config", "/etc/gannet/config.yaml"]
+    stop_grace_period: 20s
+
+  management-2:
+    <<: *common
+    image: ${GANNET_MANAGEMENT_IMAGE}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      nats-1:
+        condition: service_started
+      nats-2:
+        condition: service_started
+      nats-3:
+        condition: service_started
+    environment:
+      NB_BLOCK_SAME_PEERS: ${NB_BLOCK_SAME_PEERS}
+    volumes:
+      - ./management-config.yaml:/etc/gannet/config.yaml:ro
+      - management-2-data:/var/lib/gannet
+    command: ["--config", "/etc/gannet/config.yaml"]
+    stop_grace_period: 20s
+
+  signal-1:
+    <<: *common
+    image: ${GANNET_SIGNAL_IMAGE}
+    depends_on:
+      nats-1:
+        condition: service_started
+      nats-2:
+        condition: service_started
+      nats-3:
+        condition: service_started
+    environment:
+      SINGLE_NODE_MODE: "false"
+      NATS_ENDPOINTS: "nats://${NATS_USER}:${NATS_PASSWORD}@nats-1:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-2:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-3:4222"
+      NB_SIGNAL_PEER_QUEUE_SIZE: ${NB_SIGNAL_PEER_QUEUE_SIZE}
+      NB_SIGNAL_HEALTH_LISTEN_ADDR: "0.0.0.0:9001"
+    command: ["--port", "8080", "--log-file", "console", "--log-level", "info"]
+    stop_grace_period: 20s
+
+  signal-2:
+    <<: *common
+    image: ${GANNET_SIGNAL_IMAGE}
+    depends_on:
+      nats-1:
+        condition: service_started
+      nats-2:
+        condition: service_started
+      nats-3:
+        condition: service_started
+    environment:
+      SINGLE_NODE_MODE: "false"
+      NATS_ENDPOINTS: "nats://${NATS_USER}:${NATS_PASSWORD}@nats-1:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-2:4222,nats://${NATS_USER}:${NATS_PASSWORD}@nats-3:4222"
+      NB_SIGNAL_PEER_QUEUE_SIZE: ${NB_SIGNAL_PEER_QUEUE_SIZE}
+      NB_SIGNAL_HEALTH_LISTEN_ADDR: "0.0.0.0:9001"
+    command: ["--port", "8080", "--log-file", "console", "--log-level", "info"]
+    stop_grace_period: 20s
+
+  lb:
+    <<: *common
+    image: haproxy:3.0-alpine
+    depends_on:
+      - management-1
+      - management-2
+      - signal-1
+      - signal-2
+    ports:
+      # Management HTTP/2 gRPC + API + OIDC (terminate TLS before exposing publicly).
+      - "8080:8080"
+      - "8081:8081"
+      # Signal HTTP/2 gRPC + WebSocket proxy.
+      - "10000:10000"
+      - "10001:10001"
+    volumes:
+      - ./lb/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+
+networks:
+  gannet-ha:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  nats-1-data:
+  nats-2-data:
+  nats-3-data:
+  management-1-data:
+  management-2-data:

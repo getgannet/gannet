@@ -152,6 +152,16 @@ func (s *BaseServer) HAHealthServer() *health.Server {
 	return s.haState.healthServer
 }
 
+// ListenAddr returns the bound public HTTP/gRPC listener address, or empty if
+// not started. It is safe to call after Start returns; s.listener is assigned
+// once during Start and is never reassigned afterwards.
+func (s *BaseServer) ListenAddr() string {
+	if s.listener == nil {
+		return ""
+	}
+	return s.listener.Addr().String()
+}
+
 func (s *BaseServer) haServerKey() (wgtypes.Key, bool) {
 	if s.haState == nil || s.haState.serverKey == (wgtypes.Key{}) {
 		return wgtypes.Key{}, false
