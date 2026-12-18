@@ -3,8 +3,6 @@ package grpc
 import (
 	"context"
 
-	integrationsConfig "github.com/netbirdio/management-integrations/integrations/config"
-
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
 	"github.com/netbirdio/netbird/management/server/types"
 	sharedgrpc "github.com/netbirdio/netbird/shared/management/grpc"
@@ -71,7 +69,7 @@ func ToComponentSyncResponse(
 	}
 
 	nbConfig := toNetbirdConfig(config, turnCredentials, relayCredentials, extraSettings, settings)
-	resp.NetbirdConfig = integrationsConfig.ExtendNetBirdConfig(peer.ID, peerGroups, nbConfig, extraSettings)
+	resp.NetbirdConfig = extendNetBirdConfig(accountIDFromContext(ctx), peer.ID, peerGroups, nbConfig, extraSettings)
 
 	// settings == nil → field stays nil → "no info in this snapshot", client
 	// preserves the deadline it already had. settings non-nil → emit either a

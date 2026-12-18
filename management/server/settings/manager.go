@@ -106,8 +106,7 @@ func (m *managerImpl) GetExtraSettings(ctx context.Context, accountID string) (*
 		settings.Extra = &types.ExtraSettings{}
 	}
 
-	settings.Extra.FlowEnabled = extraSettings.FlowEnabled
-	settings.Extra.FlowGroups = extraSettings.FlowGroups
+	settings.Extra.CopyIntegrationFieldsFrom(extraSettings)
 
 	return settings.Extra, nil
 }
