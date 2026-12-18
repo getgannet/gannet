@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -298,6 +299,96 @@ func TestGRPCServer_AuthAndAuthorizationFailClosed(t *testing.T) {
 		assert.Equal(t, codes.PermissionDenied, st.Code())
 	})
 
+	t.Run("empty public key on flow event rejected", func(t *testing.T) {
+		payload, sig, err := env.signer.Sign(trafficflow.AccountID(env.accountID), trafficflow.PeerID(env.peerA.ID), time.Now())
+		require.NoError(t, err)
+		mdCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", fmt.Sprintf("Bearer %s.%s", sig, payload)))
+		stream, err := client.Events(mdCtx)
+		require.NoError(t, err)
+
+		evID := uuid.New()
+		require.NoError(t, stream.Send(&flowproto.FlowEvent{
+			EventId:   evID[:],
+			PublicKey: nil,
+			FlowFields: &flowproto.FlowFields{
+				Type: flowproto.Type_TYPE_START,
+			},
+		}))
+		_, recvErr := stream.Recv()
+		require.Error(t, recvErr)
+		st, ok := status.FromError(recvErr)
+		require.True(t, ok)
+		assert.Equal(t, codes.PermissionDenied, st.Code())
+	})
+
+	t.Run("malformed untrusted byte fields rejected with InvalidArgument", func(t *testing.T) {
+		payload, sig, err := env.signer.Sign(trafficflow.AccountID(env.accountID), trafficflow.PeerID(env.peerA.ID), time.Now())
+		require.NoError(t, err)
+
+		cases := []struct {
+			name  string
+			event *flowproto.FlowEvent
+		}{
+			{
+				name: "NUL byte in RuleId",
+				event: &flowproto.FlowEvent{
+					PublicKey:  env.peerAKey,
+					FlowFields: &flowproto.FlowFields{RuleId: []byte("rule\x00id")},
+				},
+			},
+			{
+				name: "invalid UTF-8 in DestResourceId",
+				event: &flowproto.FlowEvent{
+					PublicKey:  env.peerAKey,
+					FlowFields: &flowproto.FlowFields{DestResourceId: []byte{0xff, 0xfe}},
+				},
+			},
+			{
+				name: "oversized SourceResourceId",
+				event: &flowproto.FlowEvent{
+					PublicKey:  env.peerAKey,
+					FlowFields: &flowproto.FlowFields{SourceResourceId: bytes.Repeat([]byte("x"), maxFlowFieldIDBytes+1)},
+				},
+			},
+			{
+				name: "invalid EventId length",
+				event: &flowproto.FlowEvent{
+					EventId:    []byte("too-short"),
+					PublicKey:  env.peerAKey,
+					FlowFields: &flowproto.FlowFields{},
+				},
+			},
+			{
+				name: "invalid FlowId with NUL byte",
+				event: &flowproto.FlowEvent{
+					PublicKey:  env.peerAKey,
+					FlowFields: &flowproto.FlowFields{FlowId: []byte("bad\x00flow")},
+				},
+			},
+			{
+				name: "invalid SourceIp length",
+				event: &flowproto.FlowEvent{
+					PublicKey:  env.peerAKey,
+					FlowFields: &flowproto.FlowFields{SourceIp: []byte{1, 2, 3}},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mdCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", fmt.Sprintf("Bearer %s.%s", sig, payload)))
+				stream, err := client.Events(mdCtx)
+				require.NoError(t, err)
+				require.NoError(t, stream.Send(tc.event))
+				_, recvErr := stream.Recv()
+				require.Error(t, recvErr)
+				st, ok := status.FromError(recvErr)
+				require.True(t, ok)
+				assert.Equal(t, codes.InvalidArgument, st.Code())
+			})
+		}
+	})
+
 	t.Run("account flow disabled rejected", func(t *testing.T) {
 		require.NoError(t, env.repo.SaveFlowSettings(ctx, &trafficflow.FlowSettings{
 			AccountID:   trafficflow.AccountID(env.accountID),
@@ -348,4 +439,121 @@ func TestGRPCServer_BackpressureWithholdsAck(t *testing.T) {
 
 	_, err = stream.Recv()
 	require.Error(t, err, "unaccepted event must not be acknowledged")
+}
+
+func TestGRPCServer_DeletedPeerRejectedOnRecheckWithEmptyFlowGroups(t *testing.T) {
+	ctx := context.Background()
+	env := startTestFlowGRPCServer(t, 64)
+	env.grpcSrv.recheckInterval = 10 * time.Millisecond
+
+	// Empty FlowGroups means all peers in the account are enabled.
+	require.NoError(t, env.repo.SaveFlowSettings(ctx, &trafficflow.FlowSettings{
+		AccountID:   trafficflow.AccountID(env.accountID),
+		FlowEnabled: true,
+		FlowGroups:  []string{},
+	}))
+
+	payload, sig, err := env.signer.Sign(trafficflow.AccountID(env.accountID), trafficflow.PeerID(env.peerA.ID), time.Now())
+	require.NoError(t, err)
+
+	conn, err := grpc.NewClient(env.addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	client := flowproto.NewFlowServiceClient(conn)
+
+	mdCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", fmt.Sprintf("Bearer %s.%s", sig, payload)))
+	stream, err := client.Events(mdCtx)
+	require.NoError(t, err)
+
+	// Initial event succeeds.
+	ev1 := uuid.New()
+	require.NoError(t, stream.Send(&flowproto.FlowEvent{
+		EventId:   ev1[:],
+		PublicKey: env.peerAKey,
+		FlowFields: &flowproto.FlowFields{
+			Type:     flowproto.Type_TYPE_START,
+			SourceIp: env.peerA.IP.AsSlice(),
+			DestIp:   env.peerB.IP.AsSlice(),
+		},
+	}))
+	ack, err := stream.Recv()
+	require.NoError(t, err)
+	assert.Equal(t, ev1[:], ack.GetEventId())
+
+	// Delete the peer and wait past recheckInterval; next event must fail closed with PermissionDenied.
+	require.NoError(t, env.store.DeletePeer(ctx, env.accountID, env.peerA.ID))
+	time.Sleep(25 * time.Millisecond)
+
+	ev2 := uuid.New()
+	require.NoError(t, stream.Send(&flowproto.FlowEvent{
+		EventId:   ev2[:],
+		PublicKey: env.peerAKey,
+		FlowFields: &flowproto.FlowFields{
+			Type:     flowproto.Type_TYPE_END,
+			SourceIp: env.peerA.IP.AsSlice(),
+			DestIp:   env.peerB.IP.AsSlice(),
+		},
+	}))
+	_, recvErr := stream.Recv()
+	require.Error(t, recvErr)
+	st, ok := status.FromError(recvErr)
+	require.True(t, ok)
+	assert.Equal(t, codes.PermissionDenied, st.Code())
+}
+
+func TestGRPCServer_PerPeerConcurrentStreamCap(t *testing.T) {
+	ctx := context.Background()
+	env := startTestFlowGRPCServer(t, 64)
+	env.grpcSrv.maxStreamsPerPeer = 2
+
+	payload, sig, err := env.signer.Sign(trafficflow.AccountID(env.accountID), trafficflow.PeerID(env.peerA.ID), time.Now())
+	require.NoError(t, err)
+
+	conn, err := grpc.NewClient(env.addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	client := flowproto.NewFlowServiceClient(conn)
+
+	openStream := func(streamCtx context.Context) (flowproto.FlowService_EventsClient, error) {
+		mdCtx := metadata.NewOutgoingContext(streamCtx, metadata.Pairs("authorization", fmt.Sprintf("Bearer %s.%s", sig, payload)))
+		s, err := client.Events(mdCtx)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.Send(&flowproto.FlowEvent{IsInitiator: true}); err != nil {
+			return nil, err
+		}
+		if _, err := s.Recv(); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+
+	ctx1, cancel1 := context.WithCancel(ctx)
+	defer cancel1()
+	s1, err := openStream(ctx1)
+	require.NoError(t, err)
+
+	ctx2, cancel2 := context.WithCancel(ctx)
+	defer cancel2()
+	_, err = openStream(ctx2)
+	require.NoError(t, err)
+
+	// 3rd concurrent stream exceeds cap of 2.
+	_, err = openStream(ctx)
+	require.Error(t, err)
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, codes.ResourceExhausted, st.Code())
+
+	// Closing stream 1 releases its slot so a new stream succeeds.
+	require.NoError(t, s1.CloseSend())
+	cancel1()
+
+	require.Eventually(t, func() bool {
+		ctx3, cancel3 := context.WithCancel(ctx)
+		defer cancel3()
+		_, err := openStream(ctx3)
+		return err == nil
+	}, 2*time.Second, 20*time.Millisecond)
 }

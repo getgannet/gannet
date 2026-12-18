@@ -81,6 +81,22 @@ func TestManager_ExtraSettingsPersistenceAndChangeCallback(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, changed)
 
+	// Simulating PUT /api/accounts/{id} which omits FlowENCollectionEnabled and FlowDnsCollectionEnabled
+	// (zero values in REST request) must preserve the persisted true values.
+	changed, err = extraMgr.UpdateExtraSettings(ctx, "acc-settings", "user-1", &types.ExtraSettings{
+		FlowEnabled:              true,
+		FlowGroups:               []string{"grp-1", "grp-2"},
+		FlowPacketCounterEnabled: false,
+	})
+	require.NoError(t, err)
+	assert.True(t, changed)
+
+	got, err = extraMgr.GetExtraSettings(ctx, "acc-settings")
+	require.NoError(t, err)
+	assert.False(t, got.FlowPacketCounterEnabled)
+	assert.True(t, got.FlowENCollectionEnabled, "FlowENCollectionEnabled must be preserved when omitted by REST update")
+	assert.True(t, got.FlowDnsCollectionEnabled, "FlowDnsCollectionEnabled must be preserved when omitted by REST update")
+
 	// DeleteAccountData clears persisted settings and events.
 	require.NoError(t, mgr.DeleteAccountData(ctx, "acc-settings"))
 	got, err = extraMgr.GetExtraSettings(ctx, "acc-settings")

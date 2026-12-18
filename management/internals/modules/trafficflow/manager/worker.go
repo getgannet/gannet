@@ -21,8 +21,8 @@ type Worker struct {
 	queue  chan RawFlowEvent
 	stopCh chan struct{}
 
-	mu              sync.Mutex
-	stopped         bool
+	stopOnce        sync.Once
+	stopped         atomic.Bool
 	retentionCancel context.CancelFunc
 	wg              sync.WaitGroup
 
@@ -60,12 +60,9 @@ func NewWorker(repo trafficflow.Repository, enricher *Enricher, cfg Config) *Wor
 // Enqueue attempts to buffer a raw flow event for asynchronous enrichment and persistence.
 // It returns false when the worker is stopped or the bounded queue is full (backpressure).
 func (w *Worker) Enqueue(raw RawFlowEvent) bool {
-	w.mu.Lock()
-	if w.stopped {
-		w.mu.Unlock()
+	if w.stopped.Load() {
 		return false
 	}
-	w.mu.Unlock()
 
 	select {
 	case w.queue <- raw:
@@ -107,22 +104,17 @@ func (w *Worker) CleanupOnce(ctx context.Context) (int64, error) {
 	return deleted, nil
 }
 
-// Stop flushes pending queued events within the shutdown budget and waits for all
-// background goroutines to exit. Stop is idempotent.
+// Stop flushes pending queued events within a shared shutdown budget and waits for all
+// background goroutines to exit. Concurrent and repeated Stop calls all wait until
+// shutdown completes.
 func (w *Worker) Stop() {
-	w.mu.Lock()
-	if w.stopped {
-		w.mu.Unlock()
-		return
-	}
-	w.stopped = true
-	retentionCancel := w.retentionCancel
-	close(w.stopCh)
-	w.mu.Unlock()
-
-	if retentionCancel != nil {
-		retentionCancel()
-	}
+	w.stopOnce.Do(func() {
+		w.stopped.Store(true)
+		close(w.stopCh)
+		if w.retentionCancel != nil {
+			w.retentionCancel()
+		}
+	})
 	w.wg.Wait()
 }
 
@@ -133,14 +125,21 @@ func (w *Worker) runIngest() {
 	defer ticker.Stop()
 
 	batch := make([]RawFlowEvent, 0, w.cfg.BatchSize)
-	flush := func() {
+	flush := func(ctx context.Context) {
+		if len(batch) == 0 {
+			return
+		}
+		w.flushBatch(ctx, batch)
+		batch = batch[:0]
+	}
+
+	flushWithBudget := func() {
 		if len(batch) == 0 {
 			return
 		}
 		flushCtx, flushCancel := context.WithTimeout(context.Background(), w.cfg.ShutdownTimeout)
-		w.flushBatch(flushCtx, batch)
-		flushCancel()
-		batch = batch[:0]
+		defer flushCancel()
+		flush(flushCtx)
 	}
 
 	for {
@@ -148,23 +147,26 @@ func (w *Worker) runIngest() {
 		case raw := <-w.queue:
 			batch = append(batch, raw)
 			if len(batch) >= w.cfg.BatchSize {
-				flush()
+				flushWithBudget()
 			}
 		case <-ticker.C:
-			flush()
+			flushWithBudget()
 		case <-w.stopCh:
-			for {
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), w.cfg.ShutdownTimeout)
+			defer drainCancel()
+			for drainCtx.Err() == nil {
 				select {
 				case raw := <-w.queue:
 					batch = append(batch, raw)
 					if len(batch) >= w.cfg.BatchSize {
-						flush()
+						flush(drainCtx)
 					}
 				default:
-					flush()
+					flush(drainCtx)
 					return
 				}
 			}
+			return
 		}
 	}
 }

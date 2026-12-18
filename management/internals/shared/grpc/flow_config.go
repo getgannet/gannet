@@ -3,6 +3,7 @@ package grpc
 import (
 	"context"
 	"sync/atomic"
+	"time"
 
 	integrationsConfig "github.com/netbirdio/management-integrations/integrations/config"
 
@@ -16,11 +17,27 @@ type FlowConfigProvider interface {
 	BuildFlowConfig(accountID, peerID string, peerGroups []string, extraSettings *types.ExtraSettings) *proto.FlowConfig
 }
 
+type flowTokenTTLProvider interface {
+	TokenTTL() time.Duration
+}
+
 type flowConfigProviderHolder struct {
 	provider FlowConfigProvider
 }
 
 var defaultFlowConfigProvider atomic.Pointer[flowConfigProviderHolder]
+
+// defaultFlowTokenTTL returns the registered FlowConfigProvider's token TTL if available.
+func defaultFlowTokenTTL() time.Duration {
+	holder := defaultFlowConfigProvider.Load()
+	if holder == nil || holder.provider == nil {
+		return 0
+	}
+	if ttlProvider, ok := holder.provider.(flowTokenTTLProvider); ok {
+		return ttlProvider.TokenTTL()
+	}
+	return 0
+}
 
 // SetFlowConfigProvider installs the FlowConfigProvider used when constructing NetbirdConfig
 // responses and returns a function that restores the previous provider.

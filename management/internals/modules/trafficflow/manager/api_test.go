@@ -173,6 +173,9 @@ func TestAPI_ListNetworkTrafficEvents(t *testing.T) {
 	t.Run("invalid filter value rejected with 400", func(t *testing.T) {
 		rec := doRequest("/api/events/network-traffic?direction=INVALID", "acc-api", "user-owner")
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+		recOverflow := doRequest("/api/events/network-traffic?page=1000001", "acc-api", "user-owner")
+		assert.Equal(t, http.StatusBadRequest, recOverflow.Code)
 	})
 
 	t.Run("account isolation prevents cross-account leakage", func(t *testing.T) {

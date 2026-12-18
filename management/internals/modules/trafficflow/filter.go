@@ -12,6 +12,8 @@ import (
 const (
 	// DefaultPage is the default 1-indexed page number.
 	DefaultPage = 1
+	// MaxPage caps the maximum 1-indexed page number to prevent SQL OFFSET integer overflow.
+	MaxPage = 1_000_000
 	// DefaultPageSize is the default number of records returned per page.
 	DefaultPageSize = 100
 	// MaxPageSize caps the maximum number of records returned per page.
@@ -76,8 +78,8 @@ func ParseFilterFromRequest(r *http.Request) (TrafficEventFilter, error) {
 
 	if raw := strings.TrimSpace(q.Get("page")); raw != "" {
 		v, err := strconv.Atoi(raw)
-		if err != nil || v < 1 {
-			return TrafficEventFilter{}, fmt.Errorf("invalid page %q: must be a positive integer", raw)
+		if err != nil || v < 1 || v > MaxPage {
+			return TrafficEventFilter{}, fmt.Errorf("invalid page %q: must be an integer between 1 and %d", raw, MaxPage)
 		}
 		filter.Page = v
 	}
@@ -175,8 +177,8 @@ func (f *TrafficEventFilter) Validate() error {
 	if f.Page == 0 {
 		f.Page = DefaultPage
 	}
-	if f.Page < 1 {
-		return fmt.Errorf("invalid page %d: must be >= 1", f.Page)
+	if f.Page < 1 || f.Page > MaxPage {
+		return fmt.Errorf("invalid page %d: must be between 1 and %d", f.Page, MaxPage)
 	}
 
 	if f.PageSize == 0 {
@@ -248,12 +250,16 @@ func (f TrafficEventFilter) SortDirectionSQL() (string, error) {
 	}
 }
 
-// Offset returns the SQL OFFSET for pagination.
+// Offset returns the bounded SQL OFFSET for pagination.
 func (f TrafficEventFilter) Offset() int {
-	if f.Page < 1 {
+	page := f.Page
+	if page < 1 {
 		return 0
 	}
-	return (f.Page - 1) * f.Limit()
+	if page > MaxPage {
+		page = MaxPage
+	}
+	return (page - 1) * f.Limit()
 }
 
 // Limit returns the bounded SQL LIMIT for pagination.

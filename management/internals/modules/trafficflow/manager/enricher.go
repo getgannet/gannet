@@ -1,10 +1,12 @@
 package manager
 
 import (
+	"bytes"
 	"context"
 	"net/netip"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
@@ -21,6 +23,7 @@ import (
 
 const (
 	maxEnricherCacheAccounts = 256
+	maxFlowFieldIDBytes      = 256
 	maxUint16                = 65535
 )
 
@@ -52,6 +55,7 @@ type Enricher struct {
 
 	mu    sync.RWMutex
 	cache map[trafficflow.AccountID]*accountMetaSnapshot
+	gen   map[trafficflow.AccountID]uint64
 }
 
 // NewEnricher creates a flow event enricher backed by st and optional geo lookup.
@@ -64,12 +68,15 @@ func NewEnricher(st store.Store, geo geolocation.Geolocation, cacheTTL time.Dura
 		geo:   geo,
 		ttl:   cacheTTL,
 		cache: make(map[trafficflow.AccountID]*accountMetaSnapshot),
+		gen:   make(map[trafficflow.AccountID]uint64),
 	}
 }
 
-// InvalidateAccount evicts cached enrichment metadata for accountID.
+// InvalidateAccount evicts cached enrichment metadata for accountID and advances its
+// invalidation generation so an in-flight snapshot load cannot repopulate stale state.
 func (e *Enricher) InvalidateAccount(accountID trafficflow.AccountID) {
 	e.mu.Lock()
+	e.gen[accountID]++
 	delete(e.cache, accountID)
 	e.mu.Unlock()
 }
@@ -130,15 +137,15 @@ func (e *Enricher) Enrich(ctx context.Context, raw RawFlowEvent) *trafficflow.Tr
 
 	snap := e.getSnapshot(ctx, raw.AccountID)
 
-	srcEndpoint := e.resolveEndpoint(snap, string(ff.SourceResourceId), srcIP, srcIPValid, srcPort)
-	dstEndpoint := e.resolveEndpoint(snap, string(ff.DestResourceId), dstIP, dstIPValid, dstPort)
+	srcEndpoint := e.resolveEndpoint(snap, sanitizeUTF8ID(ff.SourceResourceId), srcIP, srcIPValid, srcPort)
+	dstEndpoint := e.resolveEndpoint(snap, sanitizeUTF8ID(ff.DestResourceId), dstIP, dstIPValid, dstPort)
 
 	connType := trafficflow.ConnectionTypeRouted
 	if srcEndpoint.id == string(raw.ReporterPeerID) || dstEndpoint.id == string(raw.ReporterPeerID) {
 		connType = trafficflow.ConnectionTypeP2P
 	}
 
-	policyID, policyName := resolvePolicy(snap, string(ff.RuleId))
+	policyID, policyName := resolvePolicy(snap, sanitizeUTF8ID(ff.RuleId))
 	userID, userEmail, userName := resolveUser(snap, srcEndpoint.peer, dstEndpoint.peer, string(raw.ReporterPeerID))
 
 	return &trafficflow.TrafficEvent{
@@ -276,18 +283,24 @@ func (e *Enricher) getSnapshot(ctx context.Context, accountID trafficflow.Accoun
 	now := time.Now()
 	e.mu.RLock()
 	cached := e.cache[accountID]
+	startGen := e.gen[accountID]
 	e.mu.RUnlock()
 	if cached != nil && now.Sub(cached.loadedAt) < e.ttl {
 		return cached
 	}
 
-	snap := e.loadSnapshot(ctx, accountID, now)
+	snap, complete := e.loadSnapshot(ctx, accountID, now)
+	if !complete {
+		return snap
+	}
 
 	e.mu.Lock()
-	if len(e.cache) >= maxEnricherCacheAccounts {
-		e.evictOldestLocked()
+	if e.gen[accountID] == startGen {
+		if len(e.cache) >= maxEnricherCacheAccounts {
+			e.evictOldestLocked()
+		}
+		e.cache[accountID] = snap
 	}
-	e.cache[accountID] = snap
 	e.mu.Unlock()
 
 	return snap
@@ -307,8 +320,9 @@ func (e *Enricher) evictOldestLocked() {
 	}
 }
 
-func (e *Enricher) loadSnapshot(ctx context.Context, accountID trafficflow.AccountID, now time.Time) *accountMetaSnapshot {
+func (e *Enricher) loadSnapshot(ctx context.Context, accountID trafficflow.AccountID, now time.Time) (*accountMetaSnapshot, bool) {
 	aid := string(accountID)
+	complete := true
 	snap := &accountMetaSnapshot{
 		loadedAt:      now,
 		peersByID:     make(map[string]*nbpeer.Peer),
@@ -334,6 +348,7 @@ func (e *Enricher) loadSnapshot(ctx context.Context, accountID trafficflow.Accou
 			}
 		}
 	} else {
+		complete = false
 		log.WithContext(ctx).WithField("account_id", aid).Debugf("enricher load peers: %v", err)
 	}
 
@@ -344,6 +359,7 @@ func (e *Enricher) loadSnapshot(ctx context.Context, accountID trafficflow.Accou
 			}
 		}
 	} else {
+		complete = false
 		log.WithContext(ctx).WithField("account_id", aid).Debugf("enricher load users: %v", err)
 	}
 
@@ -360,6 +376,7 @@ func (e *Enricher) loadSnapshot(ctx context.Context, accountID trafficflow.Accou
 			}
 		}
 	} else {
+		complete = false
 		log.WithContext(ctx).WithField("account_id", aid).Debugf("enricher load policies: %v", err)
 	}
 
@@ -370,6 +387,7 @@ func (e *Enricher) loadSnapshot(ctx context.Context, accountID trafficflow.Accou
 			}
 		}
 	} else {
+		complete = false
 		log.WithContext(ctx).WithField("account_id", aid).Debugf("enricher load resources: %v", err)
 	}
 
@@ -380,10 +398,11 @@ func (e *Enricher) loadSnapshot(ctx context.Context, accountID trafficflow.Accou
 			}
 		}
 	} else {
+		complete = false
 		log.WithContext(ctx).WithField("account_id", aid).Debugf("enricher load routes: %v", err)
 	}
 
-	return snap
+	return snap, complete
 }
 
 func resolvePolicy(snap *accountMetaSnapshot, ruleID string) (string, string) {
@@ -469,10 +488,29 @@ func parseUUIDOrFallback(raw []byte, fallback string) string {
 			return id.String()
 		}
 	}
-	if len(raw) > 0 {
-		return string(raw)
+	if s := sanitizeUTF8ID(raw); s != "" {
+		return s
 	}
 	return fallback
+}
+
+// isValidUTF8ID reports whether raw is valid UTF-8 within maxFlowFieldIDBytes and free of NUL bytes.
+func isValidUTF8ID(raw []byte) bool {
+	if len(raw) > maxFlowFieldIDBytes {
+		return false
+	}
+	if !utf8.Valid(raw) {
+		return false
+	}
+	return bytes.IndexByte(raw, 0) < 0
+}
+
+// sanitizeUTF8ID converts raw to a string when valid UTF-8 without NUL bytes and bounded in length.
+func sanitizeUTF8ID(raw []byte) string {
+	if len(raw) == 0 || !isValidUTF8ID(raw) {
+		return ""
+	}
+	return string(raw)
 }
 
 func clampUint16(v uint32) uint16 {

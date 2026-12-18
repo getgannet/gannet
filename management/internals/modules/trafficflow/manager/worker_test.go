@@ -166,12 +166,91 @@ type blockingBatchRepo struct {
 	onCreateBatch func()
 }
 
-func (r *blockingBatchRepo) CreateBatch(_ context.Context, _ []*trafficflow.TrafficEvent) error {
+func (r *blockingBatchRepo) CreateBatch(ctx context.Context, _ []*trafficflow.TrafficEvent) error {
 	r.mu.Lock()
 	fn := r.onCreateBatch
 	r.mu.Unlock()
 	if fn != nil {
 		fn()
 	}
-	return nil
+	return ctx.Err()
+}
+
+func TestWorker_ConcurrentStopWaitsForCompletionAndBoundsDrainBudget(t *testing.T) {
+	t.Run("concurrent Stop callers all wait for drain", func(t *testing.T) {
+		release := make(chan struct{})
+		started := make(chan struct{}, 1)
+		var flushFinished atomic.Bool
+
+		repo := &blockingBatchRepo{
+			onCreateBatch: func() {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-release
+				flushFinished.Store(true)
+			},
+		}
+
+		worker := NewWorker(repo, NewEnricher(nil, nil, time.Minute), Config{
+			QueueSize:       16,
+			BatchSize:       1,
+			FlushInterval:   10 * time.Millisecond,
+			RetentionDays:   -1,
+			ShutdownTimeout: 2 * time.Second,
+		})
+
+		require.True(t, worker.Enqueue(makeRawEvent("acc-c", "peer-1", time.Now().UTC())))
+		<-started
+
+		var returnedBeforeFlush atomic.Int32
+		var stopWG sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			stopWG.Add(1)
+			go func() {
+				defer stopWG.Done()
+				worker.Stop()
+				if !flushFinished.Load() {
+					returnedBeforeFlush.Add(1)
+				}
+			}()
+		}
+
+		time.Sleep(30 * time.Millisecond)
+		close(release)
+		stopWG.Wait()
+
+		assert.Equal(t, int32(0), returnedBeforeFlush.Load(), "every concurrent Stop caller must wait until flush completes")
+	})
+
+	t.Run("drain respects single shared ShutdownTimeout budget", func(t *testing.T) {
+		var batchCalls atomic.Int32
+		slowRepo := &blockingBatchRepo{
+			onCreateBatch: func() {
+				batchCalls.Add(1)
+				time.Sleep(60 * time.Millisecond)
+			},
+		}
+
+		worker := NewWorker(slowRepo, NewEnricher(nil, nil, time.Minute), Config{
+			QueueSize:       64,
+			BatchSize:       1,
+			FlushInterval:   time.Hour,
+			RetentionDays:   -1,
+			ShutdownTimeout: 100 * time.Millisecond,
+		})
+
+		now := time.Now().UTC()
+		for i := 0; i < 20; i++ {
+			worker.Enqueue(makeRawEvent("acc-budget", "peer-1", now))
+		}
+
+		start := time.Now()
+		worker.Stop()
+		elapsed := time.Since(start)
+
+		assert.Less(t, elapsed, 400*time.Millisecond, "drain must be bounded by single shared ShutdownTimeout")
+		assert.Less(t, batchCalls.Load(), int32(20), "drain must stop once shared ShutdownTimeout expires")
+	})
 }

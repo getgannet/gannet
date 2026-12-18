@@ -78,7 +78,6 @@ func (r *sqlRepository) DeleteFlowSettingsByAccount(ctx context.Context, account
 	if err := r.db.WithContext(ctx).
 		Where("account_id = ?", accountID).
 		Delete(&trafficflow.FlowSettings{}).Error; err != nil {
-		log.WithContext(ctx).WithField("account_id", accountID).Errorf("delete flow settings: %v", err)
 		return fmt.Errorf("delete flow settings for account %s: %w", accountID, err)
 	}
 	return nil
@@ -91,8 +90,7 @@ func (r *sqlRepository) CreateBatch(ctx context.Context, events []*trafficflow.T
 	if err := r.db.WithContext(ctx).
 		Clauses(clause.OnConflict{DoNothing: true}).
 		CreateInBatches(events, 100).Error; err != nil {
-		log.WithContext(ctx).Errorf("insert traffic events batch (count=%d): %v", len(events), err)
-		return fmt.Errorf("insert traffic events batch: %w", err)
+		return fmt.Errorf("insert traffic events batch (count=%d): %w", len(events), err)
 	}
 	return nil
 }
@@ -163,7 +161,6 @@ func (r *sqlRepository) DeleteOlderThan(ctx context.Context, cutoff time.Time) (
 			Where("id IN (?)", subQuery).
 			Delete(&trafficflow.TrafficEvent{})
 		if res.Error != nil {
-			log.WithContext(ctx).Errorf("delete expired traffic events: %v", res.Error)
 			return totalDeleted, fmt.Errorf("delete expired traffic events: %w", res.Error)
 		}
 
@@ -178,7 +175,6 @@ func (r *sqlRepository) DeleteEventsByAccount(ctx context.Context, accountID tra
 	if err := r.db.WithContext(ctx).
 		Where("account_id = ?", accountID).
 		Delete(&trafficflow.TrafficEvent{}).Error; err != nil {
-		log.WithContext(ctx).WithField("account_id", accountID).Errorf("delete traffic events for account: %v", err)
 		return fmt.Errorf("delete traffic events for account %s: %w", accountID, err)
 	}
 	return nil
@@ -201,7 +197,16 @@ func applyTrafficEventFilters(query *gorm.DB, filter trafficflow.TrafficEventFil
 		query = query.Where("protocol = ?", *filter.Protocol)
 	}
 	if filter.EventType != "" {
-		query = query.Where("event_type = ?", filter.EventType)
+		switch filter.EventType {
+		case trafficflow.EventTypeStart:
+			query = query.Where("(event_type = ? OR num_of_starts > 0)", filter.EventType)
+		case trafficflow.EventTypeEnd:
+			query = query.Where("(event_type = ? OR num_of_ends > 0)", filter.EventType)
+		case trafficflow.EventTypeDrop:
+			query = query.Where("(event_type = ? OR num_of_drops > 0)", filter.EventType)
+		default:
+			query = query.Where("event_type = ?", filter.EventType)
+		}
 	}
 	if filter.ConnectionType != "" {
 		query = query.Where("connection_type = ?", filter.ConnectionType)
@@ -218,16 +223,16 @@ func applyTrafficEventFilters(query *gorm.DB, filter trafficflow.TrafficEventFil
 	if filter.Search != "" {
 		pattern := "%" + escapeLike(strings.ToLower(filter.Search)) + "%"
 		query = query.Where(
-			"(LOWER(user_email) LIKE ? ESCAPE '\\' OR "+
-				"LOWER(user_name) LIKE ? ESCAPE '\\' OR "+
-				"LOWER(source_name) LIKE ? ESCAPE '\\' OR "+
-				"LOWER(source_address) LIKE ? ESCAPE '\\' OR "+
-				"LOWER(source_dns_label) LIKE ? ESCAPE '\\' OR "+
-				"LOWER(destination_name) LIKE ? ESCAPE '\\' OR "+
-				"LOWER(destination_address) LIKE ? ESCAPE '\\' OR "+
-				"LOWER(destination_dns_label) LIKE ? ESCAPE '\\' OR "+
-				"LOWER(policy_name) LIKE ? ESCAPE '\\' OR "+
-				"LOWER(flow_id) LIKE ? ESCAPE '\\')",
+			"(LOWER(user_email) LIKE ? ESCAPE '!' OR "+
+				"LOWER(user_name) LIKE ? ESCAPE '!' OR "+
+				"LOWER(source_name) LIKE ? ESCAPE '!' OR "+
+				"LOWER(source_address) LIKE ? ESCAPE '!' OR "+
+				"LOWER(source_dns_label) LIKE ? ESCAPE '!' OR "+
+				"LOWER(destination_name) LIKE ? ESCAPE '!' OR "+
+				"LOWER(destination_address) LIKE ? ESCAPE '!' OR "+
+				"LOWER(destination_dns_label) LIKE ? ESCAPE '!' OR "+
+				"LOWER(policy_name) LIKE ? ESCAPE '!' OR "+
+				"LOWER(flow_id) LIKE ? ESCAPE '!')",
 			pattern, pattern, pattern, pattern, pattern,
 			pattern, pattern, pattern, pattern, pattern,
 		)
@@ -236,6 +241,6 @@ func applyTrafficEventFilters(query *gorm.DB, filter trafficflow.TrafficEventFil
 }
 
 func escapeLike(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	r := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
 	return r.Replace(s)
 }

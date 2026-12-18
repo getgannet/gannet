@@ -84,6 +84,11 @@ func (m *managerImpl) GRPCServer() flowproto.FlowServiceServer {
 	return m.grpcServer
 }
 
+// TokenTTL returns the configured flow token validity duration for periodic peer refresh scheduling.
+func (m *managerImpl) TokenTTL() time.Duration {
+	return m.cfg.TokenTTL
+}
+
 // BuildFlowConfig constructs the wire FlowConfig advertised to a peer in NetbirdConfig.
 // It always populates Interval because the NetBird client rejects a non-nil FlowConfig with a nil Interval.
 // When flow logging is disabled, the peer is outside FlowGroups, the receiver URL is unset,

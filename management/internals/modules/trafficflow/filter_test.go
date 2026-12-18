@@ -74,6 +74,8 @@ func TestParseFilterFromRequest_FailClosedInvalidInputs(t *testing.T) {
 	}{
 		{"negative page", "page=-1"},
 		{"zero page", "page=0"},
+		{"overflow page above MaxPage", "page=1000001"},
+		{"extreme int64 overflow page", "page=999999999999999999999"},
 		{"non-int page", "page=abc"},
 		{"zero page_size", "page_size=0"},
 		{"negative page_size", "page_size=-5"},
@@ -113,4 +115,8 @@ func TestFilterValidate_ProgrammaticSQLiRejected(t *testing.T) {
 	require.Error(t, f2.Validate())
 	_, err = f2.SortDirectionSQL()
 	require.Error(t, err)
+
+	f3 := TrafficEventFilter{Page: MaxPage + 1, PageSize: MaxPageSize}
+	require.Error(t, f3.Validate())
+	assert.GreaterOrEqual(t, f3.Offset(), 0, "Offset must never overflow to negative")
 }

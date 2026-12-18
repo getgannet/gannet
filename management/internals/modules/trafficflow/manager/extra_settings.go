@@ -3,11 +3,14 @@ package manager
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/netbirdio/netbird/management/internals/modules/trafficflow"
 	"github.com/netbirdio/netbird/management/server/integrations/extra_settings"
 	"github.com/netbirdio/netbird/management/server/types"
 )
+
+const flowSettingsChangePushTimeout = 30 * time.Second
 
 type extraSettingsManager struct {
 	repo trafficflow.Repository
@@ -39,6 +42,8 @@ func (m *extraSettingsManager) GetExtraSettings(ctx context.Context, accountID s
 
 // UpdateExtraSettings persists flow settings for accountID and reports whether any flow
 // setting changed so callers can fan out peer updates.
+// FlowENCollectionEnabled and FlowDnsCollectionEnabled are not yet exposed in the OpenAPI
+// AccountExtraSettings schema, so existing true values are preserved when omitted as false.
 func (m *extraSettingsManager) UpdateExtraSettings(ctx context.Context, accountID, _ string, extraSettings *types.ExtraSettings) (bool, error) {
 	aid := trafficflow.AccountID(accountID)
 	existing, err := m.repo.GetFlowSettings(ctx, aid)
@@ -47,6 +52,13 @@ func (m *extraSettingsManager) UpdateExtraSettings(ctx context.Context, accountI
 	}
 
 	next := trafficflow.FlowSettingsFromExtra(aid, extraSettings)
+	if !next.ExitNodeCollection && existing.ExitNodeCollection {
+		next.ExitNodeCollection = true
+	}
+	if !next.DNSCollection && existing.DNSCollection {
+		next.DNSCollection = true
+	}
+
 	flowChanged := !trafficflow.FlowSettingsEqual(existing, next)
 	emailMappingChanged := existing.UserEmailMapping != next.UserEmailMapping
 
@@ -63,7 +75,11 @@ func (m *extraSettingsManager) UpdateExtraSettings(ctx context.Context, accountI
 		cb := m.onChanged
 		m.mu.RUnlock()
 		if cb != nil {
-			go cb(context.WithoutCancel(ctx), accountID)
+			go func(baseCtx context.Context, id string) {
+				pushCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), flowSettingsChangePushTimeout)
+				defer cancel()
+				cb(pushCtx, id)
+			}(ctx, accountID)
 		}
 	}
 

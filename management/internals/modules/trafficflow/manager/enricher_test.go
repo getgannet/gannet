@@ -1,8 +1,11 @@
 package manager
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,4 +235,115 @@ func TestEnricher_RoutedResourceRouteAndICMP(t *testing.T) {
 	assert.Equal(t, "route-corp", routeEnriched.DestinationID)
 	assert.Equal(t, trafficflow.EndpointTypeRoute, routeEnriched.DestinationType)
 	assert.Equal(t, "corp-lan", routeEnriched.DestinationName)
+}
+
+func TestEnricher_SanitizesUntrustedByteIDs(t *testing.T) {
+	ctx := context.Background()
+	enricher := NewEnricher(nil, nil, time.Minute)
+	ts := time.Now().UTC()
+
+	oversized := bytes.Repeat([]byte("a"), maxFlowFieldIDBytes+10)
+	ev := enricher.Enrich(ctx, RawFlowEvent{
+		AccountID:        "acc-1",
+		ReporterPeerID:   "peer-1",
+		ReceiveTimestamp: ts,
+		Event: &flowproto.FlowEvent{
+			Timestamp: timestamppb.New(ts),
+			FlowFields: &flowproto.FlowFields{
+				FlowId:           []byte("bad\x00flow"),
+				RuleId:           []byte{0xff, 0xfe, 0xfd},
+				SourceResourceId: oversized,
+				DestResourceId:   []byte("res\x00nul"),
+				SourceIp:         netip.MustParseAddr("100.64.0.1").AsSlice(),
+				DestIp:           netip.MustParseAddr("100.64.0.2").AsSlice(),
+			},
+		},
+	})
+	require.NotNil(t, ev)
+	assert.Equal(t, ev.ID, ev.FlowID, "invalid FlowId must fall back to generated event UUID")
+	assert.Empty(t, ev.PolicyID, "invalid UTF-8 RuleId must be discarded")
+	assert.Empty(t, ev.SourceID, "oversized SourceResourceId must be discarded")
+	assert.Empty(t, ev.DestinationID, "NUL-bearing DestResourceId must be discarded")
+}
+
+type flakyEnricherStore struct {
+	store.Store
+	failPeers atomic.Bool
+	peerCalls atomic.Int32
+	onLoad    func()
+}
+
+func (s *flakyEnricherStore) GetAccountPeers(ctx context.Context, lock store.LockingStrength, accountID, nameFilter, ipFilter, macFilter string) ([]*nbpeer.Peer, error) {
+	s.peerCalls.Add(1)
+	if s.onLoad != nil {
+		s.onLoad()
+	}
+	if s.failPeers.Load() {
+		return nil, errors.New("transient store failure")
+	}
+	return s.Store.GetAccountPeers(ctx, lock, accountID, nameFilter, ipFilter, macFilter)
+}
+
+func TestEnricher_DoesNotCacheFailedLoadsAndHandlesInvalidationRace(t *testing.T) {
+	ctx := context.Background()
+	_, sqlStore := newTestSQLiteRepo(t)
+	accountID, peerA, peerB := seedEnricherAccount(t, sqlStore)
+
+	flaky := &flakyEnricherStore{Store: sqlStore}
+	flaky.failPeers.Store(true)
+	enricher := NewEnricher(flaky, nil, time.Minute)
+
+	ts := time.Now().UTC()
+	makeEvt := func() RawFlowEvent {
+		return RawFlowEvent{
+			AccountID:        trafficflow.AccountID(accountID),
+			ReporterPeerID:   trafficflow.PeerID(peerA.ID),
+			ReceiveTimestamp: ts,
+			Event: &flowproto.FlowEvent{
+				Timestamp: timestamppb.New(ts),
+				FlowFields: &flowproto.FlowFields{
+					SourceIp: peerA.IP.AsSlice(),
+					DestIp:   peerB.IP.AsSlice(),
+				},
+			},
+		}
+	}
+
+	// Failed load must NOT be cached.
+	first := enricher.Enrich(ctx, makeEvt())
+	require.NotNil(t, first)
+	assert.Empty(t, first.SourceID)
+
+	flaky.failPeers.Store(false)
+	second := enricher.Enrich(ctx, makeEvt())
+	require.NotNil(t, second)
+	assert.Equal(t, peerA.ID, second.SourceID, "enricher must reload after failed load was not cached")
+
+	// Invalidation while loadSnapshot is in flight must prevent repopulating stale cache.
+	enricher.InvalidateAccount(trafficflow.AccountID(accountID))
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var blockOnce atomic.Bool
+	blockOnce.Store(true)
+	flaky.onLoad = func() {
+		if blockOnce.CompareAndSwap(true, false) {
+			close(started)
+			<-release
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = enricher.Enrich(ctx, makeEvt())
+	}()
+
+	<-started
+	enricher.InvalidateAccount(trafficflow.AccountID(accountID))
+	close(release)
+	<-done
+
+	callsBefore := flaky.peerCalls.Load()
+	_ = enricher.Enrich(ctx, makeEvt())
+	assert.Greater(t, flaky.peerCalls.Load(), callsBefore, "invalidated in-flight load must not repopulate cache")
 }

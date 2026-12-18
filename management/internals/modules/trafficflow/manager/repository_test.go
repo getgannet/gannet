@@ -96,7 +96,7 @@ func TestRepository_TrafficEventsFiltersPaginationIsolationAndRetention(t *testi
 			SourceAddress:      "100.64.0.1:50000",
 			DestinationID:      "peer-2",
 			DestinationType:    trafficflow.EndpointTypePeer,
-			DestinationName:    "Prod_DB%1",
+			DestinationName:    "Prod_DB%1!x",
 			DestinationAddress: "100.64.0.2:5432",
 			UserID:             "user-alice",
 			UserEmail:          "alice@example.com",
@@ -183,9 +183,17 @@ func TestRepository_TrafficEventsFiltersPaginationIsolationAndRetention(t *testi
 	require.Len(t, events, 1)
 	assert.Equal(t, "ev-1", events[0].ID)
 
-	// Case-insensitive search with literal LIKE wildcard characters ('%' and '_').
+	// Case-insensitive search with literal LIKE wildcard and escape characters ('%', '_', '!').
 	events, total, err = repo.ListByAccount(ctx, "acc-1", trafficflow.TrafficEventFilter{
-		Search: "prod_db%1",
+		Search: "prod_db%1!x",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), total)
+	assert.Equal(t, "ev-1", events[0].ID)
+
+	// Literal '!' must be escaped cleanly.
+	events, total, err = repo.ListByAccount(ctx, "acc-1", trafficflow.TrafficEventFilter{
+		Search: "1!x",
 	})
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), total)
@@ -272,4 +280,67 @@ func TestRepository_TrafficEventsFiltersPaginationIsolationAndRetention(t *testi
 	_, totalAcc2, err := repo.ListByAccount(ctx, "acc-2", trafficflow.TrafficEventFilter{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), totalAcc2)
+}
+
+func TestRepository_AggregatedEventTypeFilter(t *testing.T) {
+	ctx := context.Background()
+	repo, _ := newTestSQLiteRepo(t)
+	now := time.Date(2026, 6, 12, 10, 0, 0, 0, time.UTC)
+
+	// Real NetBird clients send aggregated events with EventType=TYPE_UNKNOWN and non-zero counters.
+	require.NoError(t, repo.CreateBatch(ctx, []*trafficflow.TrafficEvent{
+		{
+			ID:               "agg-start-end",
+			AccountID:        "acc-agg",
+			FlowID:           "flow-agg-1",
+			EventType:        trafficflow.EventTypeUnknown,
+			Direction:        trafficflow.DirectionEgress,
+			ConnectionType:   trafficflow.ConnectionTypeP2P,
+			Protocol:         6,
+			ReporterID:       "peer-1",
+			NumOfStarts:      2,
+			NumOfEnds:        1,
+			NumOfDrops:       0,
+			Timestamp:        now,
+			ReceiveTimestamp: now,
+		},
+		{
+			ID:               "agg-drop",
+			AccountID:        "acc-agg",
+			FlowID:           "flow-agg-2",
+			EventType:        trafficflow.EventTypeUnknown,
+			Direction:        trafficflow.DirectionIngress,
+			ConnectionType:   trafficflow.ConnectionTypeP2P,
+			Protocol:         17,
+			ReporterID:       "peer-1",
+			NumOfStarts:      0,
+			NumOfEnds:        0,
+			NumOfDrops:       3,
+			Timestamp:        now.Add(time.Second),
+			ReceiveTimestamp: now.Add(time.Second),
+		},
+	}))
+
+	starts, total, err := repo.ListByAccount(ctx, "acc-agg", trafficflow.TrafficEventFilter{EventType: trafficflow.EventTypeStart})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), total)
+	require.Len(t, starts, 1)
+	assert.Equal(t, "agg-start-end", starts[0].ID)
+
+	ends, total, err := repo.ListByAccount(ctx, "acc-agg", trafficflow.TrafficEventFilter{EventType: trafficflow.EventTypeEnd})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), total)
+	require.Len(t, ends, 1)
+	assert.Equal(t, "agg-start-end", ends[0].ID)
+
+	drops, total, err := repo.ListByAccount(ctx, "acc-agg", trafficflow.TrafficEventFilter{EventType: trafficflow.EventTypeDrop})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), total)
+	require.Len(t, drops, 1)
+	assert.Equal(t, "agg-drop", drops[0].ID)
+
+	unknowns, total, err := repo.ListByAccount(ctx, "acc-agg", trafficflow.TrafficEventFilter{EventType: trafficflow.EventTypeUnknown})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), total)
+	assert.Len(t, unknowns, 2)
 }
