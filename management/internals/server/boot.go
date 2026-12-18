@@ -25,6 +25,7 @@ import (
 	"github.com/netbirdio/netbird/encryption"
 	"github.com/netbirdio/netbird/formatter/hook"
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
+	notificationsmanager "github.com/netbirdio/netbird/management/internals/modules/notifications/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
 	accesslogsmanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs/manager"
 	proxyactivity "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/activity"
@@ -111,15 +112,24 @@ func (s *BaseServer) Store() store.Store {
 			log.Fatalf("failed to create store: %v", err)
 		}
 
-		if s.Config.DataStoreEncryptionKey != "" {
-			fieldEncrypt, err := crypt.NewFieldEncrypt(s.Config.DataStoreEncryptionKey)
-			if err != nil {
-				log.Fatalf("failed to create field encryptor: %v", err)
-			}
+		if fieldEncrypt := s.fieldEncrypt(); fieldEncrypt != nil {
 			store.SetFieldEncrypt(fieldEncrypt)
 		}
 
 		return store
+	})
+}
+
+func (s *BaseServer) fieldEncrypt() *crypt.FieldEncrypt {
+	if s.Config.DataStoreEncryptionKey == "" {
+		return nil
+	}
+	return Create(s, func() *crypt.FieldEncrypt {
+		fieldEncrypt, err := crypt.NewFieldEncrypt(s.Config.DataStoreEncryptionKey)
+		if err != nil {
+			log.Fatalf("failed to create field encryptor: %v", err)
+		}
+		return fieldEncrypt
 	})
 }
 
@@ -219,6 +229,12 @@ func (s *BaseServer) APIHandler() http.Handler {
 	})
 
 	// A block of its own: a server embedding BaseServer may build the v0 API above itself.
+	_ = CreateNamed(s, "http_notifications", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		notificationsmanager.RegisterEndpoints(apiRouter, s.NotificationsManager())
+		return apiRouter
+	})
+
 	_ = CreateNamed(s, "http_mcp", func() http.Handler {
 		apiRouter := s.ApiRouter()
 		if err := s.registerMCPEndpoints(apiRouter); err != nil {
