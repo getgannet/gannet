@@ -26,6 +26,7 @@ import (
 	"github.com/netbirdio/netbird/formatter/hook"
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
 	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
+	notificationsmanager "github.com/netbirdio/netbird/management/internals/modules/notifications/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
 	accesslogsmanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs/manager"
 	proxyactivity "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/activity"
@@ -231,6 +232,12 @@ func (s *BaseServer) APIHandler() http.Handler {
 	})
 
 	// A block of its own: a server embedding BaseServer may build the v0 API above itself.
+	_ = CreateNamed(s, "http_notifications", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		notificationsmanager.RegisterEndpoints(apiRouter, s.NotificationsManager())
+		return apiRouter
+	})
+
 	_ = CreateNamed(s, "http_mcp", func() http.Handler {
 		apiRouter := s.ApiRouter()
 		if err := s.registerMCPEndpoints(apiRouter); err != nil {

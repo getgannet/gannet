@@ -261,7 +261,7 @@ func (am *DefaultAccountManager) resolvePeerLocation(ctx context.Context, peer *
 	return &resolved
 }
 
-// UpdatePeer updates peer. Only Peer.Name, Peer.SSHEnabled, Peer.LoginExpirationEnabled and Peer.InactivityExpirationEnabled can be updated.
+// UpdatePeer updates peer. Only Peer.Name, Peer.SSHEnabled, Peer.LoginExpirationEnabled, Peer.InactivityExpirationEnabled and approval state can be updated.
 func (am *DefaultAccountManager) UpdatePeer(ctx context.Context, accountID, userID string, update *nbpeer.Peer) (*nbpeer.Peer, error) {
 	allowed, ctx, err := am.permissionsManager.ValidateUserPermissions(ctx, accountID, userID, modules.Peers, operations.Update)
 	if err != nil {
@@ -278,6 +278,7 @@ func (am *DefaultAccountManager) UpdatePeer(ctx context.Context, accountID, user
 	var sshChanged bool
 	var loginExpirationChanged bool
 	var inactivityExpirationChanged bool
+	var approvalChanged bool
 	var dnsDomain string
 
 	err = am.Store.ExecuteInTransaction(ctx, func(transaction store.Store) error {
@@ -367,6 +368,18 @@ func (am *DefaultAccountManager) UpdatePeer(ctx context.Context, accountID, user
 			inactivityExpirationChanged = true
 		}
 
+		if update.Status != nil {
+			newRequiresApproval := update.Status.RequiresApproval
+			oldRequiresApproval := peer.Status != nil && peer.Status.RequiresApproval
+			if oldRequiresApproval != newRequiresApproval {
+				if peer.Status == nil {
+					peer.Status = &nbpeer.PeerStatus{}
+				}
+				peer.Status.RequiresApproval = newRequiresApproval
+				approvalChanged = true
+			}
+		}
+
 		if err = transaction.IncrementNetworkSerial(ctx, accountID); err != nil {
 			return fmt.Errorf("increment network serial: %w", err)
 		}
@@ -415,6 +428,14 @@ func (am *DefaultAccountManager) UpdatePeer(ctx context.Context, accountID, user
 		if peer.AddedWithSSOLogin() && peer.InactivityExpirationEnabled && settings.PeerInactivityExpirationEnabled {
 			am.checkAndSchedulePeerInactivityExpiration(ctx, accountID)
 		}
+	}
+
+	if approvalChanged && settings.Extra != nil && settings.Extra.PeerApprovalEnabled {
+		event := activity.PeerApproved
+		if peer.Status.RequiresApproval {
+			event = activity.PeerApprovalRevoked
+		}
+		am.StoreEvent(ctx, userID, peer.ID, accountID, event, peer.EventMeta(dnsDomain))
 	}
 
 	changedPeerIDs := []string{peer.ID}

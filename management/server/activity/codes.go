@@ -527,3 +527,14 @@ func (a Activity) Message() string {
 func RegisterActivityMap(codes map[Activity]Code) {
 	maps.Copy(activityMap, codes)
 }
+
+// AllCodes returns a fresh map of every registered activity string code to its human-readable message.
+func AllCodes() map[string]string {
+	codes := make(map[string]string, len(activityMap))
+	for _, code := range activityMap {
+		if code.Code != "" {
+			codes[code.Code] = code.Message
+		}
+	}
+	return codes
+}
