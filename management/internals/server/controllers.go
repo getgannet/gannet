@@ -53,6 +53,9 @@ func (s *BaseServer) IntegratedValidator() integrated_validator.IntegratedValida
 		if err != nil {
 			log.Errorf("failed to create integrated peer validator: %v", err)
 		}
+		if integratedPeerValidator != nil {
+			integratedPeerValidator.SetEDRValidator(s.EDRManager())
+		}
 		return integratedPeerValidator
 	})
 }

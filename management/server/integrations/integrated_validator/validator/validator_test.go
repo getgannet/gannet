@@ -124,3 +124,127 @@ func TestGetInvalidPeersPeerApproval(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, invalid)
 }
+
+type stubEDRValidator struct {
+	active       bool
+	nonCompliant map[string]string
+	deletedPeers []string
+	stopped      bool
+}
+
+func (s *stubEDRValidator) HasActiveIntegration(_ context.Context, _ string) (bool, error) {
+	return s.active, nil
+}
+
+func (s *stubEDRValidator) IsPeerNonCompliant(_ context.Context, _ string, peer *nbpeer.Peer, _ []string) (bool, string, error) {
+	if reason, ok := s.nonCompliant[peer.ID]; ok {
+		return true, reason, nil
+	}
+	return false, "", nil
+}
+
+func (s *stubEDRValidator) EvaluateAccountPeers(_ context.Context, _ string, _ []*nmdata.Group, peers []*nmdata.Peer) (map[string]string, error) {
+	out := make(map[string]string)
+	for _, p := range peers {
+		if reason, ok := s.nonCompliant[p.ID]; ok {
+			out[p.ID] = reason
+		}
+	}
+	return out, nil
+}
+
+func (s *stubEDRValidator) GetInvalidPeers(_ context.Context, _ string) (map[string]string, error) {
+	out := make(map[string]string, len(s.nonCompliant))
+	for k, v := range s.nonCompliant {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (s *stubEDRValidator) PeerDeleted(_ context.Context, _, peerID string) error {
+	s.deletedPeers = append(s.deletedPeers, peerID)
+	return nil
+}
+
+func (s *stubEDRValidator) Stop() {
+	s.stopped = true
+}
+
+func TestIntegratedValidator_ComposesPeerApprovalAndEDR(t *testing.T) {
+	ctx := context.Background()
+	edrStub := &stubEDRValidator{
+		active: true,
+		nonCompliant: map[string]string{
+			"peer-edr-bad":  "Device not found in Microsoft Intune",
+			"peer-both-bad": "Microsoft Intune: compliance state is noncompliant",
+		},
+	}
+
+	v := &IntegratedValidatorImpl{}
+	v.SetEDRValidator(edrStub)
+
+	// Mutual exclusion: enabling peer approval while EDR is active is rejected.
+	err := v.ValidateExtraSettings(ctx, &types.ExtraSettings{PeerApprovalEnabled: true}, nil, "user-1", "account-1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "EDR integration is active")
+
+	// Disabling peer approval while EDR is active is allowed.
+	require.NoError(t, v.ValidateExtraSettings(ctx, &types.ExtraSettings{PeerApprovalEnabled: false}, nil, "user-1", "account-1"))
+
+	// Enabling peer approval when no EDR integration is active is allowed.
+	edrStub.active = false
+	require.NoError(t, v.ValidateExtraSettings(ctx, &types.ExtraSettings{PeerApprovalEnabled: true}, nil, "user-1", "account-1"))
+	edrStub.active = true
+
+	// Composition: peer must satisfy BOTH Peer Approval and EDR compliance.
+	bothEnabled := &types.ExtraSettings{PeerApprovalEnabled: true}
+	nmPeers := []*nmdata.Peer{
+		{ID: "peer-good", RequiresApproval: false},
+		{ID: "peer-approval-bad", RequiresApproval: true},
+		{ID: "peer-edr-bad", RequiresApproval: false},
+		{ID: "peer-both-bad", RequiresApproval: true},
+		{ID: "peer-embedded", RequiresApproval: true, ProxyMeta: nmdata.ProxyMeta{Embedded: true}},
+	}
+	validated, err := v.GetValidatedPeers(ctx, "account-1", nil, nmPeers, bothEnabled)
+	require.NoError(t, err)
+	assert.Contains(t, validated, "peer-good")
+	assert.NotContains(t, validated, "peer-approval-bad")
+	assert.NotContains(t, validated, "peer-edr-bad")
+	assert.NotContains(t, validated, "peer-both-bad")
+	assert.Contains(t, validated, "peer-embedded")
+
+	// IsNotValidPeer checks both.
+	notValid, _, err := v.IsNotValidPeer(ctx, "account-1", &nbpeer.Peer{ID: "peer-edr-bad", Status: &nbpeer.PeerStatus{}}, nil, bothEnabled)
+	require.NoError(t, err)
+	assert.True(t, notValid)
+
+	notValid, _, err = v.IsNotValidPeer(ctx, "account-1", &nbpeer.Peer{ID: "peer-approval-bad", Status: &nbpeer.PeerStatus{RequiresApproval: true}}, nil, bothEnabled)
+	require.NoError(t, err)
+	assert.True(t, notValid)
+
+	notValid, _, err = v.IsNotValidPeer(ctx, "account-1", &nbpeer.Peer{ID: "peer-good", Status: &nbpeer.PeerStatus{}}, nil, bothEnabled)
+	require.NoError(t, err)
+	assert.False(t, notValid)
+
+	// GetInvalidPeers returns EDR disapproval reasons.
+	invalid, err := v.GetInvalidPeers(ctx, "account-1", bothEnabled)
+	require.NoError(t, err)
+	assert.Equal(t, "Device not found in Microsoft Intune", invalid["peer-edr-bad"])
+
+	// PeerDeleted forwards to EDR validator.
+	require.NoError(t, v.PeerDeleted(ctx, "account-1", "peer-edr-bad", bothEnabled))
+	assert.Equal(t, []string{"peer-edr-bad"}, edrStub.deletedPeers)
+
+	// Listeners receive notifications.
+	var gotInvalidated, gotChanged []string
+	v.SetPeerInvalidationListener(func(_ string, peerIDs []string) { gotInvalidated = peerIDs })
+	v.SetPeerValidationChangeListener(func(_ string, peerIDs []string) { gotChanged = peerIDs })
+	v.NotifyPeersInvalidated("account-1", []string{"peer-edr-bad"})
+	v.NotifyPeerValidationChanged("account-1", []string{"peer-good"})
+	assert.Equal(t, []string{"peer-edr-bad"}, gotInvalidated)
+	assert.Equal(t, []string{"peer-good"}, gotChanged)
+
+	// Stop forwards to EDR validator.
+	v.Stop(ctx)
+	assert.True(t, edrStub.stopped)
+}

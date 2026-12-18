@@ -25,6 +25,7 @@ import (
 	"github.com/netbirdio/netbird/encryption"
 	"github.com/netbirdio/netbird/formatter/hook"
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
+	edrmanager "github.com/netbirdio/netbird/management/internals/modules/edr/manager"
 	notificationsmanager "github.com/netbirdio/netbird/management/internals/modules/notifications/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
 	accesslogsmanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs/manager"
@@ -232,6 +233,12 @@ func (s *BaseServer) APIHandler() http.Handler {
 	_ = CreateNamed(s, "http_notifications", func() http.Handler {
 		apiRouter := s.ApiRouter()
 		notificationsmanager.RegisterEndpoints(apiRouter, s.NotificationsManager())
+		return apiRouter
+	})
+
+	_ = CreateNamed(s, "http_edr", func() http.Handler {
+		apiRouter := s.ApiRouter()
+		edrmanager.RegisterEndpoints(apiRouter, s.EDRManager())
 		return apiRouter
 	})
 

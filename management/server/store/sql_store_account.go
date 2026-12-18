@@ -19,6 +19,7 @@ import (
 
 	nbdns "github.com/netbirdio/netbird/dns"
 	agentNetworkTypes "github.com/netbirdio/netbird/management/internals/modules/agentnetwork/types"
+	"github.com/netbirdio/netbird/management/internals/modules/edr"
 	"github.com/netbirdio/netbird/management/internals/modules/exitnodes"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/domain"
 	rpservice "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
@@ -189,6 +190,10 @@ func (s *SqlStore) DeleteAccount(ctx context.Context, account *types.Account) er
 			return err
 		}
 
+		if err := deleteAccountEDR(tx, account.Id); err != nil {
+			return err
+		}
+
 		result = tx.Delete(&nbpeer.Connection{}, "account_id = ?", account.Id)
 		if result.Error != nil {
 			return result.Error
@@ -217,6 +222,17 @@ func deleteAccountExitNodes(tx *gorm.DB, accountID string) error {
 		return err
 	}
 	return tx.Delete(&exitnodes.ExitNode{}, "account_id = ?", accountID).Error
+}
+
+// deleteAccountEDR removes the account's EDR integrations, cached devices, and peer bypasses.
+func deleteAccountEDR(tx *gorm.DB, accountID string) error {
+	if err := tx.Delete(&edr.PeerBypass{}, "account_id = ?", accountID).Error; err != nil {
+		return err
+	}
+	if err := tx.Delete(&edr.Device{}, "account_id = ?", accountID).Error; err != nil {
+		return err
+	}
+	return tx.Delete(&edr.Integration{}, "account_id = ?", accountID).Error
 }
 
 // deleteAgentNetworkAccountConfig removes the account's agent network configuration. These
