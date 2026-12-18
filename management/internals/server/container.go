@@ -35,8 +35,12 @@ func InjectNamed[T any](c Server, name string, thing T) {
 	})
 }
 
+func typeKeyOf[T any]() string {
+	return typeKey(reflect.TypeFor[T]())
+}
+
 func maybeCreate[T any](s Server, createFunc func() T) (result T, isNew bool) {
-	return maybeCreateKeyed(s, typeKey(reflect.TypeFor[T]()), createFunc)
+	return maybeCreateKeyed(s, typeKeyOf[T](), createFunc)
 }
 
 func maybeCreateNamed[T any](s Server, name string, createFunc func() T) (result T, isNew bool) {

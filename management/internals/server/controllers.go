@@ -59,7 +59,13 @@ func (s *BaseServer) IntegratedValidator() integrated_validator.IntegratedValida
 
 func (s *BaseServer) SecretsManager() grpc.SecretsManager {
 	return Create(s, func() grpc.SecretsManager {
-		secretsManager, err := grpc.NewTimeBasedAuthSecretsManager(s.PeersUpdateManager(), s.Config.TURNConfig, s.Config.Relay, s.SettingsManager(), s.GroupsManager(), grpc.WithPeerAuth(s.Config.PeerAuth))
+		opts := []grpc.SecretsManagerOption{grpc.WithPeerAuth(s.Config.PeerAuth)}
+		if sharedKey, ok := s.haServerKey(); ok {
+			opts = append(opts, grpc.WithWGKey(sharedKey))
+		} else if s.Config != nil && s.Config.HA.Enabled {
+			log.Fatalf("HA mode requires bootstrapped shared server WireGuard key before creating secrets manager")
+		}
+		secretsManager, err := grpc.NewTimeBasedAuthSecretsManager(s.PeersUpdateManager(), s.Config.TURNConfig, s.Config.Relay, s.SettingsManager(), s.GroupsManager(), opts...)
 		if err != nil {
 			log.Fatalf("failed to create secrets manager: %v", err)
 		}

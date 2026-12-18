@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/netbirdio/netbird/encryption"
+	"github.com/netbirdio/netbird/management/internals/ha/lease"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
 	"github.com/netbirdio/netbird/management/server/idp"
 	"github.com/netbirdio/netbird/management/server/metrics"
@@ -104,6 +105,10 @@ type BaseServer struct {
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
 
+	haInstanceID lease.InstanceID
+	haState      *haRuntime
+	haAuthLockFn func(ctx context.Context, storeName string, fn func(context.Context) error) error
+
 	lifecycle.StopHandlers
 }
 
@@ -141,6 +146,7 @@ func NewServer(cfg *Config) *BaseServer {
 		mgmtMetricsPort:             cfg.MgmtMetricsPort,
 		autoResolveDomains:          cfg.AutoResolveDomains,
 		tlsConfig:                   cfg.TLSConfig,
+		haInstanceID:                lease.NewInstanceID(),
 	}
 	s.container[ContainerKeyBaseServer] = s
 
@@ -167,6 +173,15 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 	srvCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	s.errCh = make(chan error, 4)
+
+	if err := s.initHA(srvCtx); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			s.stopHA(ctx)
+		}
+	}()
 
 	if s.autoResolveDomains {
 		s.ResolveDomains(srvCtx)
@@ -274,6 +289,7 @@ func (s *BaseServer) start(ctx context.Context) (err error) {
 		log.WithContext(ctx).Infof("your management version, \"%s\", is outdated, a new management version is available. Learn more here: https://github.com/netbirdio/netbird/releases", version.NetbirdVersion())
 	})
 	s.startDomainCleanup(srvCtx)
+	s.markHAReady()
 
 	return nil
 }
@@ -338,6 +354,8 @@ func (s *BaseServer) Stop() error {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	defer s.RunStopHandlers()
+	defer s.stopHAHealth(ctx)
+	s.beginHADrain()
 	if s.domainCleanupStop != nil {
 		s.domainCleanupStop()
 	}
@@ -368,6 +386,7 @@ func (s *BaseServer) Stop() error {
 	hooksCtx, cancelHooks := context.WithDeadline(ctx, deadline.Add(-shutdownIdPReserve))
 	runExtensionShutdownHooks(hooksCtx, s.grpcExtensions)
 	cancelHooks()
+	s.closeHADependencies()
 	_ = s.Store().Close(ctx)
 	_ = s.EventStore().Close(ctx)
 	if s.update != nil {

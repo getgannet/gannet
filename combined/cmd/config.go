@@ -15,6 +15,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
+	nbcache "github.com/netbirdio/netbird/management/server/cache"
 	"github.com/netbirdio/netbird/management/server/idp"
 	"github.com/netbirdio/netbird/management/server/types"
 	"github.com/netbirdio/netbird/shared/peerauth"
@@ -90,6 +91,17 @@ type ServerConfig struct {
 	AgentNetwork AgentNetworkConfig `yaml:"agentNetwork"`
 
 	PeerAuth PeerAuthConfig `yaml:"peerAuth"`
+
+	HA HAConfig `yaml:"ha"`
+}
+
+// HAConfig configures active-active high availability for the combined server.
+type HAConfig struct {
+	Enabled           bool          `yaml:"enabled"`
+	NATSEndpoints     string        `yaml:"natsEndpoints"`
+	RedisAddr         string        `yaml:"redisAddr"`
+	ReconcileInterval time.Duration `yaml:"reconcileInterval"`
+	HealthListenAddr  string        `yaml:"healthListenAddr"`
 }
 
 // PeerAuthConfig controls the Signal and Relay tokens bound to the peer keys.
@@ -246,6 +258,10 @@ func DefaultConfig() *CombinedConfig {
 			},
 			Store: StoreConfig{
 				Engine: "sqlite",
+			},
+			HA: HAConfig{
+				Enabled:           false,
+				ReconcileInterval: nbconfig.DefaultHAReconcileInterval,
 			},
 		},
 		Relay: RelayConfig{
@@ -531,7 +547,60 @@ func (c *CombinedConfig) Validate() error {
 		return fmt.Errorf("server.peerAuth.required needs server.peerAuth.signingKeyFile")
 	}
 
+	if err := c.validateHA(); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+func (c *CombinedConfig) validateHA() error {
+	if !c.Server.HA.Enabled {
+		return nil
+	}
+
+	if c.Server.HA.ReconcileInterval <= 0 {
+		return fmt.Errorf("server.ha.reconcileInterval must be greater than 0, got %s", c.Server.HA.ReconcileInterval)
+	}
+
+	mainEngine := types.Engine(strings.ToLower(strings.TrimSpace(c.Server.Store.Engine)))
+	haCfg := c.buildHAConfig()
+	if err := haCfg.Validate(mainEngine, nbcache.GetAddrFromEnv()); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(c.Server.Store.EncryptionKey) == "" {
+		return fmt.Errorf("server.store.encryptionKey is required when server.ha.enabled is true")
+	}
+
+	if actEngine := strings.ToLower(strings.TrimSpace(c.Server.ActivityStore.Engine)); actEngine != "postgres" {
+		return fmt.Errorf("server.activityStore.engine must be postgres when server.ha.enabled is true, got %q", c.Server.ActivityStore.Engine)
+	}
+
+	if logEngine := strings.ToLower(strings.TrimSpace(c.Server.AccessLogStore.Engine)); logEngine != "" && logEngine != "postgres" {
+		return fmt.Errorf("server.accessLogStore.engine must be postgres when server.ha.enabled is true, got %q", c.Server.AccessLogStore.Engine)
+	}
+
+	authEngine := strings.ToLower(strings.TrimSpace(c.Server.AuthStore.Engine))
+	if authEngine == "" {
+		authEngine = strings.ToLower(strings.TrimSpace(c.Server.Auth.Storage.Type))
+	}
+	if authEngine != "postgres" {
+		return fmt.Errorf("server.authStore.engine (or server.auth.storage.type) must be postgres when server.ha.enabled is true, got %q", authEngine)
+	}
+
+	return nil
+}
+
+func (c *CombinedConfig) buildHAConfig() nbconfig.HAConfig {
+	reconcile := util.Duration{Duration: c.Server.HA.ReconcileInterval}
+	return nbconfig.HAConfig{
+		Enabled:           c.Server.HA.Enabled,
+		NATSEndpoints:     c.Server.HA.NATSEndpoints,
+		RedisAddr:         c.Server.HA.RedisAddr,
+		ReconcileInterval: &reconcile,
+		HealthListenAddr:  c.Server.HA.HealthListenAddr,
+	}
 }
 
 // HasTLSCert returns true if TLS certificate files are configured
@@ -777,6 +846,7 @@ func (c *CombinedConfig) ToManagementConfig() (*nbconfig.Config, error) {
 		PeerAuth: nbconfig.PeerAuth{
 			SigningKeyFile: c.Server.PeerAuth.SigningKeyFile,
 		},
+		HA: c.buildHAConfig(),
 	}, nil
 }
 
@@ -827,6 +897,9 @@ func ApplyEmbeddedIdPConfig(ctx context.Context, cfg *nbconfig.Config, mgmtPort 
 func EnsureEncryptionKey(ctx context.Context, cfg *nbconfig.Config) error {
 	if cfg.DataStoreEncryptionKey != "" {
 		return nil
+	}
+	if cfg.HA.Enabled {
+		return fmt.Errorf("server.store.encryptionKey is required when HA is enabled and must be identical across all replicas")
 	}
 
 	log.WithContext(ctx).Infof("DataStoreEncryptionKey is not set, generating a new key")

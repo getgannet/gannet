@@ -77,7 +77,18 @@ func NewSqlStore(ctx context.Context, conn *db.Conn, metrics telemetry.AppMetric
 	if err := migratePreAuto(ctx, store.db); err != nil {
 		return nil, fmt.Errorf("migratePreAuto: %w", err)
 	}
-	err := conn.AutoMigrate(
+	if err := conn.AutoMigrate(autoMigrateModels()...); err != nil {
+		return nil, fmt.Errorf("auto migratePreAuto: %w", err)
+	}
+	if err := migratePostAuto(ctx, store.db); err != nil {
+		return nil, fmt.Errorf("migratePostAuto: %w", err)
+	}
+
+	return store, nil
+}
+
+func autoMigrateModels() []any {
+	return []any{
 		&types.SetupKey{}, &nbpeer.Peer{}, &types.User{}, &types.PersonalAccessToken{}, &types.ProxyAccessToken{},
 		&nbpeer.Connection{}, &nbpeer.ManagementInstance{},
 		&types.Group{}, &types.GroupPeer{},
@@ -90,15 +101,22 @@ func NewSqlStore(ctx context.Context, conn *db.Conn, metrics telemetry.AppMetric
 		&agentNetworkTypes.Consumption{}, &agentNetworkTypes.AccountBudgetRule{},
 		&agentNetworkTypes.AgentNetworkAccessLog{}, &agentNetworkTypes.AgentNetworkAccessLogGroup{},
 		&agentNetworkTypes.AgentNetworkUsage{}, &agentNetworkTypes.AgentNetworkUsageGroup{},
-	)
-	if err != nil {
-		return nil, fmt.Errorf("auto migratePreAuto: %w", err)
 	}
-	if err := migratePostAuto(ctx, store.db); err != nil {
-		return nil, fmt.Errorf("migratePostAuto: %w", err)
-	}
+}
 
-	return store, nil
+// RunBaseSchemaMigrations executes pre-migrations, AutoMigrate for all base
+// store models, and post-migrations on tx. Used by the HA pinned migration runner.
+func RunBaseSchemaMigrations(ctx context.Context, tx *gorm.DB) error {
+	if err := migratePreAuto(ctx, tx); err != nil {
+		return fmt.Errorf("migratePreAuto: %w", err)
+	}
+	if err := tx.AutoMigrate(autoMigrateModels()...); err != nil {
+		return fmt.Errorf("auto migrate: %w", err)
+	}
+	if err := migratePostAuto(ctx, tx); err != nil {
+		return fmt.Errorf("migratePostAuto: %w", err)
+	}
+	return nil
 }
 
 // newStore runs the migrations on conn and releases it when they fail.

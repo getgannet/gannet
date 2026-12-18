@@ -1,0 +1,273 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
+
+	"github.com/netbirdio/netbird/management/internals/ha/lease"
+	"github.com/netbirdio/netbird/management/internals/ha/migrate"
+	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
+	"github.com/netbirdio/netbird/management/internals/shared/db"
+	nbcache "github.com/netbirdio/netbird/management/server/cache"
+	"github.com/netbirdio/netbird/management/server/idp"
+	"github.com/netbirdio/netbird/management/server/telemetry"
+	"github.com/netbirdio/netbird/management/server/types"
+	"github.com/netbirdio/netbird/shared/ha/health"
+	"github.com/netbirdio/netbird/util/crypt"
+)
+
+type testHealthCacheStore struct {
+	nbcache.Store
+	pingErr atomic.Pointer[error]
+	closed  atomic.Bool
+}
+
+func (s *testHealthCacheStore) Ping(context.Context) error {
+	if ptr := s.pingErr.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
+}
+
+func (s *testHealthCacheStore) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+func closedTCPAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	return addr
+}
+
+func TestBaseServerStandaloneLeavesHADisabled(t *testing.T) {
+	srv := NewServer(&Config{
+		NbConfig: &nbconfig.Config{
+			Datadir: t.TempDir(),
+		},
+	})
+	assert.NotEmpty(t, srv.HAInstanceID())
+	assert.Nil(t, srv.HALeaseManager())
+	assert.Nil(t, srv.HANATSClient())
+	assert.Nil(t, srv.HAHealthHandler())
+	assert.NoError(t, srv.initHA(context.Background()))
+	assert.Nil(t, srv.haState)
+}
+
+func TestBaseServerHAInitRejectsInvalidConfigAndUnreachableCache(t *testing.T) {
+	encKey, err := crypt.GenerateKey()
+	require.NoError(t, err)
+
+	t.Run("rejects sqlite in HA mode before opening listeners", func(t *testing.T) {
+		srv := NewServer(&Config{
+			NbConfig: &nbconfig.Config{
+				Datadir:                t.TempDir(),
+				DataStoreEncryptionKey: encKey,
+				StoreConfig:            nbconfig.StoreConfig{Engine: types.SqliteStoreEngine},
+				HA: nbconfig.HAConfig{
+					Enabled:       true,
+					NATSEndpoints: "nats://127.0.0.1:4222",
+					RedisAddr:     "redis://127.0.0.1:6379/0",
+				},
+			},
+		})
+		require.ErrorContains(t, srv.Start(context.Background()), "requires postgres store engine")
+		assert.Nil(t, srv.listener, "public listener must not open when HA validation fails")
+	})
+
+	t.Run("fails startup when mandatory cache store is unreachable", func(t *testing.T) {
+		t.Setenv("NB_ACTIVITY_EVENT_STORE_ENGINE", "postgres")
+		conn, err := db.OpenSqliteFile(context.Background(), t.TempDir(), "ha_cache_fail.db")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+
+		srv := NewServer(&Config{
+			NbConfig: &nbconfig.Config{
+				Datadir:                t.TempDir(),
+				DataStoreEncryptionKey: encKey,
+				StoreConfig:            nbconfig.StoreConfig{Engine: types.PostgresStoreEngine},
+				HA: nbconfig.HAConfig{
+					Enabled:          true,
+					NATSEndpoints:    "nats://127.0.0.1:4222",
+					RedisAddr:        "redis://default:cachesecret@" + closedTCPAddr(t) + "/0",
+					HealthListenAddr: "127.0.0.1:0",
+				},
+			},
+		})
+		Inject[*db.Conn](srv, conn)
+		Inject[telemetry.AppMetrics](srv, &telemetry.MockAppMetrics{})
+
+		err = srv.initHA(context.Background())
+		require.ErrorContains(t, err, "mandatory HA cache store")
+		assert.NotContains(t, err.Error(), "cachesecret", "cache credentials must be redacted")
+		assert.Nil(t, srv.haState, "coupled HA state must not be published on init failure")
+	})
+}
+
+func TestBaseServerHAFoundationSharedKeyMigrationsLeasesHealthAndDrain(t *testing.T) {
+	t.Setenv("NB_ACTIVITY_EVENT_STORE_ENGINE", "postgres")
+	ctx := context.Background()
+	encKey, err := crypt.GenerateKey()
+	require.NoError(t, err)
+
+	sharedDir := t.TempDir()
+	conn, err := db.OpenSqliteFile(ctx, sharedDir, "ha_shared.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	memCache, err := nbcache.NewStore(ctx, time.Minute, time.Minute, 10)
+	require.NoError(t, err)
+	cacheStub := &testHealthCacheStore{Store: memCache}
+
+	unreachableNATS := "nats://svc:natssecret@" + closedTCPAddr(t)
+
+	appMetrics, err := telemetry.NewAppMetricsWithMeter(ctx, noop.NewMeterProvider().Meter("test"))
+	require.NoError(t, err)
+
+	newReplica := func() *BaseServer {
+		srv := NewServer(&Config{
+			NbConfig: &nbconfig.Config{
+				Datadir:                sharedDir,
+				DataStoreEncryptionKey: encKey,
+				StoreConfig:            nbconfig.StoreConfig{Engine: types.PostgresStoreEngine},
+				HA: nbconfig.HAConfig{
+					Enabled:          true,
+					NATSEndpoints:    unreachableNATS,
+					RedisAddr:        "redis://valkey.internal:6379/0",
+					HealthListenAddr: "127.0.0.1:0",
+				},
+			},
+		})
+		Inject[*db.Conn](srv, conn)
+		Inject[nbcache.Store](srv, cacheStub)
+		Inject[telemetry.AppMetrics](srv, appMetrics)
+		return srv
+	}
+
+	replica1 := newReplica()
+	replica2 := newReplica()
+	assert.NotEqual(t, replica1.HAInstanceID(), replica2.HAInstanceID(), "each replica needs a distinct stable haInstanceID")
+
+	// Startup must succeed even though NATS is currently unreachable (background reconnect).
+	require.NoError(t, replica1.initHA(ctx))
+	t.Cleanup(func() { replica1.stopHA(context.Background()) })
+
+	require.NoError(t, replica2.initHA(ctx))
+	t.Cleanup(func() { replica2.stopHA(context.Background()) })
+
+	// Verify pinned migration ledger recorded all 3 foundation steps.
+	runner, err := migrate.NewRunner(conn, migrate.StoreManagement)
+	require.NoError(t, err)
+	applied, err := runner.AppliedVersions(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, applied, migrate.Version("0001_base_schema"))
+	assert.Contains(t, applied, migrate.Version("0002_ha_worker_leases"))
+	assert.Contains(t, applied, migrate.Version("0003_ha_server_key"))
+
+	// Both replicas must share the exact same Management server WireGuard key.
+	key1, ok1 := replica1.haServerKey()
+	key2, ok2 := replica2.haServerKey()
+	require.True(t, ok1)
+	require.True(t, ok2)
+	assert.Equal(t, key1, key2, "both HA replicas must load the same shared server WireGuard key")
+
+	// Lease manager works across both replicas using their distinct stable haInstanceIDs.
+	l1, acquired, err := replica1.HALeaseManager().Acquire(ctx, lease.TaskName("reconcile_job"), 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	_, acquiredBy2, err := replica2.HALeaseManager().Acquire(ctx, lease.TaskName("reconcile_job"), 30*time.Second)
+	require.NoError(t, err)
+	assert.False(t, acquiredBy2, "second replica must not acquire lease held by first replica")
+	require.NoError(t, replica1.HALeaseManager().Release(ctx, l1))
+
+	// Health transitions on replica1: /readyz starts 503, becomes 200 after markHAReady
+	// even while NATS and cache report unhealthy on /healthz/dependencies.
+	h := replica1.HAHealthHandler()
+	require.NotNil(t, h)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, health.ReadyzPath, nil))
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+	replica1.markHAReady()
+
+	cacheOutage := errors.New("dial redis://:valkeypass@valkey.internal:6379/0 refused")
+	cacheStub.pingErr.Store(&cacheOutage)
+
+	// /readyz stays 200 during cache + NATS outages.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, health.ReadyzPath, nil))
+	assert.Equal(t, http.StatusOK, rec.Code, "/readyz must remain healthy during shared-dependency outages")
+
+	// /healthz/dependencies reports degraded and redacts all credentials.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, health.DependenciesPath, nil))
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "valkeypass")
+	assert.NotContains(t, rec.Body.String(), "natssecret")
+
+	var deps health.DependenciesResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &deps))
+	assert.Equal(t, "ok", deps.Dependencies[health.DependencyPostgres].Status)
+	assert.Equal(t, "unhealthy", deps.Dependencies[health.DependencyCache].Status)
+	assert.Equal(t, "unhealthy", deps.Dependencies[health.DependencyNATS].Status)
+
+	// Drain flips /readyz to 503 while /livez remains 200.
+	replica1.beginHADrain()
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, health.ReadyzPath, nil))
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, health.LivezPath, nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Idempotent stop closes NATS and cache store cleanly.
+	replica1.stopHA(ctx)
+	replica1.stopHA(ctx)
+	assert.True(t, cacheStub.closed.Load())
+}
+
+func TestBaseServerWithHAAuthStoreLock(t *testing.T) {
+	var lockedStore string
+	var called bool
+
+	srv := NewServer(&Config{
+		NbConfig: &nbconfig.Config{
+			EmbeddedIdP: &idp.EmbeddedIdPConfig{
+				Enabled: true,
+				Storage: idp.EmbeddedStorageConfig{
+					Type:   "postgres",
+					Config: idp.EmbeddedStorageTypeConfig{DSN: "postgres://pg:5432/auth"},
+				},
+			},
+			HA: nbconfig.HAConfig{Enabled: true},
+		},
+	})
+	srv.haAuthLockFn = func(ctx context.Context, storeName string, fn func(context.Context) error) error {
+		lockedStore = storeName
+		return fn(ctx)
+	}
+
+	err := srv.withHAAuthStoreLock(context.Background(), func(context.Context) error {
+		called = true
+		return nil
+	})
+	require.NoError(t, err)
+	assert.True(t, called)
+	assert.Equal(t, string(migrate.StoreAuth), lockedStore, "HA embedded IdP startup must lock StoreAuth")
+}
