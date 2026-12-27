@@ -12,6 +12,7 @@ import (
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
 	nbpeer "github.com/netbirdio/netbird/management/server/peer"
 	"github.com/netbirdio/netbird/management/server/types"
+	"github.com/netbirdio/netbird/shared/management/networkmap"
 	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
 )
 
@@ -71,6 +72,10 @@ func (s *stubNetworkMapController) GetValidatedPeerWithMap(_ context.Context, _ 
 }
 
 func (s *stubNetworkMapController) GetValidatedPeerWithComponents(_ context.Context, _ bool, _ string, _ *nbpeer.Peer) (*nbpeer.Peer, *types.NetworkMapComponents, []*nmdata.PostureChecks, int64, error) {
+	return nil, nil, nil, 0, nil
+}
+
+func (s *stubNetworkMapController) GetValidatedPeerWithNetworkMapData(_ context.Context, _ bool, _ string, _ *nbpeer.Peer) (*nbpeer.Peer, *networkmap.NetworkMapData, []*nmdata.PostureChecks, int64, error) {
 	return nil, nil, nil, 0, nil
 }
 
