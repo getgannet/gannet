@@ -84,9 +84,10 @@ func startMgmtReplicaE(opts mgmtReplicaOpts) (*mgmtReplica, error) {
 			URI:   opts.signalURI,
 		},
 		EmbeddedIdP: &idp.EmbeddedIdPConfig{
-			Enabled:      true,
-			Issuer:       issuer,
-			LocalAddress: opts.lbAddr,
+			Enabled:                    true,
+			Issuer:                     issuer,
+			LocalAddress:               opts.lbAddr,
+			SessionCookieEncryptionKey: opts.encKey,
 			Storage: idp.EmbeddedStorageConfig{
 				Type: "postgres",
 				Config: idp.EmbeddedStorageTypeConfig{
