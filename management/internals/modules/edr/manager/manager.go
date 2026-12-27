@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 
 	"github.com/netbirdio/netbird/management/internals/modules/edr"
+	"github.com/netbirdio/netbird/management/internals/modules/notifications"
 	"github.com/netbirdio/netbird/management/server/account"
 	"github.com/netbirdio/netbird/management/server/activity"
 	nbpeer "github.com/netbirdio/netbird/management/server/peer"
@@ -40,6 +42,7 @@ type Impl struct {
 	scheduler                *SyncScheduler
 	accountManager           account.Manager
 	validationChangeNotifier PeerValidationNotifier
+	tokenExpiredNotifier     func(*activity.Event)
 	nowFunc                  func() time.Time
 	lastNonCompliant         map[edr.AccountID]map[edr.PeerID]struct{}
 }
@@ -138,6 +141,13 @@ func (m *Impl) SetPeerValidationChangeNotifier(fn PeerValidationNotifier) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.validationChangeNotifier = fn
+}
+
+// SetTokenExpiredNotifier registers a callback invoked when EDR vendor credentials fail authentication.
+func (m *Impl) SetTokenExpiredNotifier(fn func(*activity.Event)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tokenExpiredNotifier = fn
 }
 
 // SetPeerInvalidationNotifier is retained for compatibility with integrated validator wiring.
@@ -473,6 +483,9 @@ func (m *Impl) SyncNow(ctx context.Context, accountID edr.AccountID, vendor edr.
 
 	devices, err := client.FetchDevices(ctx, integ)
 	if err != nil {
+		if isEDRAuthFailure(err) {
+			m.notifyTokenExpired(accountID, vendor, err)
+		}
 		return fmt.Errorf("fetch %s devices: %w", vendor, err)
 	}
 
@@ -592,6 +605,38 @@ func (m *Impl) clearAccountComplianceCache(accountID edr.AccountID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.lastNonCompliant, accountID)
+}
+
+func isEDRAuthFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "status 401") ||
+		strings.Contains(msg, "status 403") ||
+		strings.Contains(msg, "invalid_client") ||
+		strings.Contains(msg, "invalid_grant") ||
+		strings.Contains(msg, "unauthorized")
+}
+
+func (m *Impl) notifyTokenExpired(accountID edr.AccountID, vendor edr.Vendor, fetchErr error) {
+	m.mu.RLock()
+	hook := m.tokenExpiredNotifier
+	m.mu.RUnlock()
+	if hook == nil {
+		return
+	}
+	hook(&activity.Event{
+		Timestamp:   m.now().UTC(),
+		AccountID:   string(accountID),
+		InitiatorID: activity.SystemInitiator,
+		TargetID:    fmt.Sprintf("%s:%s", accountID, vendor),
+		Meta: map[string]any{
+			notifications.MetaKeyNotificationEvent: string(notifications.EventEdrSyncTokenExpire),
+			"vendor":                               string(vendor),
+			"error":                                fetchErr.Error(),
+		},
+	})
 }
 
 // DeleteAccountData removes all EDR integrations, synced devices, bypasses, and in-memory state

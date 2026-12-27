@@ -87,11 +87,8 @@ func resolveDatadogEndpoint(cfg map[string]string, opts ValidationOptions) (stri
 		return apiURL, nil
 	}
 
-	site := strings.TrimSpace(cfg[cfgKeySite])
-	if site == "" {
-		return "", fmt.Errorf("datadog api_url or site is required")
-	}
-	if err := validateHostname(site); err != nil {
+	site, err := ResolveDatadogSite(cfg[cfgKeySite], cfg[cfgKeyRegion])
+	if err != nil {
 		return "", err
 	}
 	endpoint := fmt.Sprintf("https://http-intake.logs.%s/api/v2/logs", site)

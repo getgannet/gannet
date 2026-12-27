@@ -150,7 +150,7 @@ func NewDispatcher(repo Repository, opts DispatcherOptions) *Dispatcher {
 	if sender == nil {
 		client := opts.HTTPClient
 		if client == nil {
-			client = newDefaultHTTPClient(attemptTimeout)
+			client = newDefaultHTTPClient(attemptTimeout, opts.ValidationOptions.AllowPrivateURLs)
 		}
 		sender = newRouterSender(client, opts.ValidationOptions)
 	}

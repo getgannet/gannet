@@ -2,22 +2,89 @@ package server
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
 	"github.com/netbirdio/netbird/management/internals/modules/trafficflow"
 	"github.com/netbirdio/netbird/management/server/activity"
+	"github.com/netbirdio/netbird/management/server/integrations/extra_settings"
 	"github.com/netbirdio/netbird/management/server/store"
 )
 
 const (
 	trafficStreamActivityCode   = eventstreaming.NetworkTrafficActivityCode
 	auditInitiatorLookupTimeout = 2 * time.Second
+	emailMappingCacheTTL        = 30 * time.Second
 )
+
+type cachedEmailMapping struct {
+	enabled   bool
+	expiresAt time.Time
+}
+
+// emailMappingResolver caches per-account user_email_mapping_enabled settings so
+// streaming hooks never leak user PII by default and fail closed on lookup error.
+type emailMappingResolver struct {
+	mgr extra_settings.Manager
+	ttl time.Duration
+
+	mu    sync.RWMutex
+	cache map[string]cachedEmailMapping
+}
+
+func newEmailMappingResolver(mgr extra_settings.Manager) *emailMappingResolver {
+	return &emailMappingResolver{
+		mgr:   mgr,
+		ttl:   emailMappingCacheTTL,
+		cache: make(map[string]cachedEmailMapping),
+	}
+}
+
+func (r *emailMappingResolver) Invalidate(accountID string) {
+	if r == nil || accountID == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.cache, accountID)
+	r.mu.Unlock()
+}
+
+func (r *emailMappingResolver) Enabled(accountID string) bool {
+	if r == nil || r.mgr == nil || accountID == "" {
+		return false
+	}
+
+	now := time.Now()
+	r.mu.RLock()
+	if entry, ok := r.cache[accountID]; ok && now.Before(entry.expiresAt) {
+		r.mu.RUnlock()
+		return entry.enabled
+	}
+	r.mu.RUnlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), auditInitiatorLookupTimeout)
+	defer cancel()
+
+	extra, err := r.mgr.GetExtraSettings(ctx, accountID)
+	if err != nil || extra == nil {
+		// Fail closed: omit PII when settings cannot be read.
+		return false
+	}
+
+	r.mu.Lock()
+	r.cache[accountID] = cachedEmailMapping{
+		enabled:   extra.UserEmailMappingEnabled,
+		expiresAt: now.Add(r.ttl),
+	}
+	r.mu.Unlock()
+	return extra.UserEmailMappingEnabled
+}
 
 // trafficEventToStreamEvent converts a persisted TrafficEvent into the canonical
 // StreamEvent payload delivered by the shared event streaming dispatcher.
-func trafficEventToStreamEvent(event *trafficflow.TrafficEvent) (eventstreaming.StreamEvent, bool) {
+// InitiatorName and InitiatorEmail are populated only when includeEmail is true.
+func trafficEventToStreamEvent(event *trafficflow.TrafficEvent, includeEmail bool) (eventstreaming.StreamEvent, bool) {
 	if event == nil || event.AccountID == "" {
 		return eventstreaming.StreamEvent{}, false
 	}
@@ -35,6 +102,11 @@ func trafficEventToStreamEvent(event *trafficflow.TrafficEvent) (eventstreaming.
 	initiatorID := event.UserID
 	if initiatorID == "" {
 		initiatorID = string(event.ReporterID)
+	}
+
+	msg := string(event.EventType)
+	if msg == "" {
+		msg = "Network traffic event"
 	}
 
 	meta := map[string]any{
@@ -80,27 +152,32 @@ func trafficEventToStreamEvent(event *trafficflow.TrafficEvent) (eventstreaming.
 		"window_end":    windowEnd,
 	}
 
-	return eventstreaming.StreamEvent{
-		Timestamp:      ts,
-		Activity:       "Network traffic event",
-		ActivityCode:   trafficStreamActivityCode,
-		Message:        "Network traffic event",
-		AccountID:      string(event.AccountID),
-		InitiatorID:    initiatorID,
-		InitiatorName:  event.UserName,
-		InitiatorEmail: event.UserEmail,
-		TargetID:       event.DestinationID,
-		Meta:           meta,
-		EventType:      eventstreaming.EventTypeNetworkTraffic,
-	}, true
+	streamEvent := eventstreaming.StreamEvent{
+		EventID:      event.ID,
+		Timestamp:    ts,
+		Activity:     "Network traffic event",
+		ActivityCode: trafficStreamActivityCode,
+		Message:      msg,
+		AccountID:    string(event.AccountID),
+		InitiatorID:  initiatorID,
+		TargetID:     event.DestinationID,
+		Meta:         meta,
+		EventType:    eventstreaming.EventTypeNetworkTraffic,
+	}
+	if includeEmail {
+		streamEvent.InitiatorName = event.UserName
+		streamEvent.InitiatorEmail = event.UserEmail
+	}
+	return streamEvent, true
 }
 
-func forwardTrafficEventToStreaming(dispatcher *eventstreaming.Dispatcher) trafficflow.EventHook {
+func forwardTrafficEventToStreaming(dispatcher *eventstreaming.Dispatcher, emailResolver *emailMappingResolver) trafficflow.EventHook {
 	return func(event *trafficflow.TrafficEvent) {
-		if dispatcher == nil {
+		if dispatcher == nil || event == nil || event.AccountID == "" {
 			return
 		}
-		streamEvent, ok := trafficEventToStreamEvent(event)
+		includeEmail := emailResolver.Enabled(string(event.AccountID))
+		streamEvent, ok := trafficEventToStreamEvent(event, includeEmail)
 		if !ok {
 			return
 		}
@@ -110,15 +187,20 @@ func forwardTrafficEventToStreaming(dispatcher *eventstreaming.Dispatcher) traff
 
 // forwardAuditEventToStreaming forwards persisted audit events received from
 // DefaultAccountManager's event hook (which preserves unstripped Meta such as
-// deleted-user email and name) to the event streaming dispatcher, enriching
-// initiator name and email from st when missing.
-func forwardAuditEventToStreaming(dispatcher *eventstreaming.Dispatcher, st store.Store) func(*activity.Event) {
+// deleted-user email and name) to the event streaming dispatcher. Initiator name
+// and email are included only when user_email_mapping_enabled is true for the account.
+func forwardAuditEventToStreaming(dispatcher *eventstreaming.Dispatcher, st store.Store, emailResolver *emailMappingResolver) func(*activity.Event) {
 	return func(event *activity.Event) {
 		if dispatcher == nil || event == nil || event.AccountID == "" {
 			return
 		}
 		enriched := event.Copy()
-		enrichAuditEventInitiator(enriched, st)
+		if emailResolver.Enabled(event.AccountID) {
+			enrichAuditEventInitiator(enriched, st)
+		} else {
+			enriched.InitiatorName = ""
+			enriched.InitiatorEmail = ""
+		}
 		dispatcher.Enqueue(enriched)
 	}
 }

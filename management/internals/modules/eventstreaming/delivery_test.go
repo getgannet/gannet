@@ -267,6 +267,7 @@ func TestDispatcher_FanOutViaHookedStore(t *testing.T) {
 		Workers:           2,
 		MaxAttempts:       2,
 		InitialBackoff:    5 * time.Millisecond,
+		HTTPClient:        testLocalHTTPClient(),
 		ValidationOptions: ValidationOptions{AllowInsecureHTTP: true},
 	})
 	defer dispatcher.Stop()
@@ -329,6 +330,7 @@ func TestDispatcher_RetriesTransientErrorsAndSkipsPermanent4xx(t *testing.T) {
 			MaxAttempts:       4,
 			InitialBackoff:    10 * time.Millisecond,
 			MaxBackoff:        40 * time.Millisecond,
+			HTTPClient:        testLocalHTTPClient(),
 			ValidationOptions: ValidationOptions{AllowInsecureHTTP: true},
 		})
 		defer d.Stop()
@@ -365,6 +367,7 @@ func TestDispatcher_RetriesTransientErrorsAndSkipsPermanent4xx(t *testing.T) {
 			Workers:           1,
 			MaxAttempts:       4,
 			InitialBackoff:    10 * time.Millisecond,
+			HTTPClient:        testLocalHTTPClient(),
 			ValidationOptions: ValidationOptions{AllowInsecureHTTP: true},
 		})
 		defer d.Stop()
@@ -411,6 +414,7 @@ func TestDispatcher_QueueSaturationAndCleanShutdown(t *testing.T) {
 		Workers:           1,
 		MaxAttempts:       2,
 		InitialBackoff:    5 * time.Millisecond,
+		HTTPClient:        testLocalHTTPClient(),
 		ValidationOptions: ValidationOptions{AllowInsecureHTTP: true},
 	})
 
@@ -444,6 +448,15 @@ func TestDispatcher_QueueSaturationAndCleanShutdown(t *testing.T) {
 	assert.False(t, d.Enqueue(sampleActivityEvent("acc-sat", 99)), "Enqueue after Stop must return false")
 }
 
+func testLocalHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func TestSenders_RedirectsDisabledAndErrorsSanitized(t *testing.T) {
 	ctx := context.Background()
 	event := NewStreamEvent(sampleActivityEvent("acc-1", 88))
@@ -462,7 +475,7 @@ func TestSenders_RedirectsDisabledAndErrorsSanitized(t *testing.T) {
 		}))
 		defer redirectSrv.Close()
 
-		client := newDefaultHTTPClient(2 * time.Second)
+		client := testLocalHTTPClient()
 		sender := newRouterSender(client, opts)
 
 		err := sender.Send(ctx, &Integration{
@@ -496,7 +509,7 @@ func TestSenders_RedirectsDisabledAndErrorsSanitized(t *testing.T) {
 		require.NoError(t, ln.Close())
 
 		secretQuery := "super-secret-query-token-999"
-		client := newDefaultHTTPClient(2 * time.Second)
+		client := testLocalHTTPClient()
 		sender := newRouterSender(client, opts)
 
 		err = sender.Send(ctx, &Integration{
@@ -511,7 +524,7 @@ func TestSenders_RedirectsDisabledAndErrorsSanitized(t *testing.T) {
 	})
 
 	t.Run("s3 and firehose reject masked placeholder credentials in sender", func(t *testing.T) {
-		client := newDefaultHTTPClient(2 * time.Second)
+		client := newDefaultHTTPClient(2*time.Second, true)
 		sender := newRouterSender(client, opts)
 
 		err := sender.Send(ctx, &Integration{
@@ -538,6 +551,29 @@ func TestSenders_RedirectsDisabledAndErrorsSanitized(t *testing.T) {
 		}, event)
 		require.Error(t, err)
 		assert.False(t, isRetryableError(err))
+	})
+
+	t.Run("default client blocks loopback and private IPs at dial time", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		client := newDefaultHTTPClient(2*time.Second, false)
+		sender := newRouterSender(client, opts)
+
+		err := sender.Send(ctx, &Integration{
+			Platform: PlatformGenericHTTP,
+			Config: map[string]string{
+				"url": srv.URL + "/webhook",
+			},
+		}, event)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errDisallowedDestinationIP)
+		assert.False(t, isRetryableError(err), "SSRF blocks must not be retried")
+		assert.Zero(t, hits.Load(), "loopback server must never be reached")
 	})
 }
 

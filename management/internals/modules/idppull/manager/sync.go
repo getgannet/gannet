@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/netbirdio/netbird/idp/dex"
 	"github.com/netbirdio/netbird/management/internals/modules/idppull"
+	"github.com/netbirdio/netbird/management/internals/modules/notifications"
 	"github.com/netbirdio/netbird/management/server/activity"
 	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/management/server/types"
@@ -204,7 +206,43 @@ func (m *managerImpl) handleSyncFetchError(ctx, accountCtx context.Context, snap
 	m.recordFailureBackoff(fresh.AccountID, fresh.ID, fresh.SyncInterval)
 	sanitized := idppull.SanitizeError(fetchErr)
 	m.recordSyncLog(checkCtx, fresh, idppull.LogLevelError, fmt.Sprintf("synchronization failed: %s", sanitized), false)
+	if isIdPAuthFailure(fetchErr) {
+		m.notifyTokenExpired(fresh, sanitized)
+	}
 	return status.Errorf(status.Internal, "synchronization failed: %s", sanitized)
+}
+
+func isIdPAuthFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "status 401") ||
+		strings.Contains(msg, "status 403") ||
+		strings.Contains(msg, "invalid_grant") ||
+		strings.Contains(msg, "invalid_client") ||
+		strings.Contains(msg, "unauthorized")
+}
+
+func (m *managerImpl) notifyTokenExpired(integ *idppull.Integration, sanitizedErr string) {
+	m.mu.Lock()
+	hook := m.tokenExpiredHook
+	m.mu.Unlock()
+	if hook == nil || integ == nil {
+		return
+	}
+	hook(&activity.Event{
+		Timestamp:   m.now().UTC(),
+		AccountID:   integ.AccountID,
+		InitiatorID: activity.SystemInitiator,
+		TargetID:    strconv.FormatInt(int64(integ.ID), 10),
+		Meta: map[string]any{
+			notifications.MetaKeyNotificationEvent: string(notifications.EventIdpSyncTokenExpire),
+			"provider":                             string(integ.Provider),
+			"integration_id":                       int64(integ.ID),
+			"error":                                sanitizedErr,
+		},
+	})
 }
 
 func sameSyncSnapshot(a, b *idppull.Integration) bool {

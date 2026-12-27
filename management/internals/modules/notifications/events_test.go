@@ -77,6 +77,31 @@ func TestMatchEventTypes(t *testing.T) {
 		matched := MatchEventTypes(ev)
 		assert.Equal(t, []EventType{EventServiceUserCreate}, matched)
 	})
+
+	t.Run("ephemeral composite events match via MetaKeyNotificationEvent", func(t *testing.T) {
+		for _, tc := range []struct {
+			code EventType
+			desc string
+		}{
+			{EventRoutingPeerDisconnect, "Routing peer disconnected"},
+			{EventIdpSyncTokenExpire, "IdP sync token expired"},
+			{EventEdrSyncTokenExpire, "EDR sync token expired"},
+		} {
+			ev := &activity.Event{
+				AccountID: "acc-1",
+				TargetID:  "target-1",
+				Meta:      map[string]any{MetaKeyNotificationEvent: string(tc.code)},
+			}
+			matched := MatchEventTypes(ev)
+			assert.Equal(t, []EventType{tc.code}, matched)
+
+			payload := NewPayload(ev, tc.code)
+			require.NotNil(t, payload)
+			assert.Equal(t, tc.code, payload.EventType)
+			assert.Equal(t, string(tc.code), payload.Activity)
+			assert.Equal(t, tc.desc, payload.Message)
+		}
+	})
 }
 
 func TestNewPayload(t *testing.T) {

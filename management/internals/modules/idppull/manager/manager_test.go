@@ -522,6 +522,13 @@ func TestManager_UpdateCredentialExfiltrationProtection(t *testing.T) {
 	assert.Equal(t, "C0002", updatedG.CustomerID)
 	assert.NotEqual(t, gInt.Credential, updatedG.Credential)
 
+	// Disable Google integration before creating Azure (only one active IdP sync per account).
+	gDisabled := false
+	_, err = env.mgr.UpdateGoogleIntegration(ctx, testAccountID, testAdminUserID, gInt.ID, idppull.UpdateGoogleInput{
+		Enabled: &gDisabled,
+	})
+	require.NoError(t, err)
+
 	// Same checks for Azure (tenant_id and client_id).
 	aInt, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
 		ClientSecret: base64.StdEncoding.EncodeToString([]byte("secret-1")),
@@ -1236,6 +1243,19 @@ func TestManager_RotatedEncryptionKeyAllowsMetadataCredentialReplaceAndDelete(t 
 	}
 
 	env := newTestEnv(t, Options{Fetcher: fetcher}, true)
+	origGoogle, err := env.mgr.CreateGoogleIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateGoogleInput{
+		ServiceAccountKey: makeTestGoogleKeyB64(t, "old@proj.iam.gserviceaccount.com"),
+		CustomerID:        "C01234567",
+	})
+	require.NoError(t, err)
+
+	// Disable Google before creating Azure so Azure remains enabled while both exist in DB for the key-rotation test.
+	gDisabled := false
+	_, err = env.mgr.UpdateGoogleIntegration(ctx, testAccountID, testAdminUserID, origGoogle.ID, idppull.UpdateGoogleInput{
+		Enabled: &gDisabled,
+	})
+	require.NoError(t, err)
+
 	origAzure, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
 		ClientSecret: base64.StdEncoding.EncodeToString([]byte("old-secret")),
 		ClientID:     "client-1",
@@ -1243,12 +1263,6 @@ func TestManager_RotatedEncryptionKeyAllowsMetadataCredentialReplaceAndDelete(t 
 	})
 	require.NoError(t, err)
 	require.NoError(t, env.mgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, origAzure.ID))
-
-	origGoogle, err := env.mgr.CreateGoogleIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateGoogleInput{
-		ServiceAccountKey: makeTestGoogleKeyB64(t, "old@proj.iam.gserviceaccount.com"),
-		CustomerID:        "C01234567",
-	})
-	require.NoError(t, err)
 
 	// Simulate encryption key rotation by constructing a new repository/manager with a different key.
 	rotatedFE := newTestFieldEncrypt(t)
@@ -1352,5 +1366,55 @@ func TestManager_RunSchedulerExternallyManaged(t *testing.T) {
 	case <-done2:
 	case <-time.After(2 * time.Second):
 		t.Fatal("second RunScheduler invocation did not exit after context cancellation")
+	}
+}
+
+func TestManager_ExternalActiveIdPCheckAndTokenExpiredNotification(t *testing.T) {
+	ctx := context.Background()
+	fetcher := &stubFetcher{
+		azureFn: func(_ context.Context, _ idppull.AzureFetchConfig) (*idppull.RemoteDirectorySnapshot, error) {
+			return nil, errors.New("provider request rejected (status 401)")
+		},
+	}
+
+	env := newTestEnv(t, Options{Fetcher: fetcher}, true)
+
+	// External active IdP (e.g. SCIM) must block creating a new pull integration.
+	externalActive := true
+	env.mgr.SetExternalActiveCheck(func(_ context.Context, _ string) (bool, error) {
+		return externalActive, nil
+	})
+	_, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
+		ClientSecret: base64.StdEncoding.EncodeToString([]byte("sec-1")),
+		ClientID:     "client-1",
+		TenantID:     "tenant-1",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "another IdP sync integration is already enabled")
+
+	// Once external IdP is inactive, creation succeeds and 401 sync failure emits idp.sync.token.expire.
+	externalActive = false
+	notified := make(chan *activity.Event, 1)
+	env.mgr.SetTokenExpiredNotifier(func(ev *activity.Event) {
+		notified <- ev
+	})
+
+	integ, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
+		ClientSecret: base64.StdEncoding.EncodeToString([]byte("sec-1")),
+		ClientID:     "client-1",
+		TenantID:     "tenant-1",
+	})
+	require.NoError(t, err)
+
+	err = env.mgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, integ.ID)
+	require.Error(t, err)
+
+	select {
+	case ev := <-notified:
+		assert.Equal(t, testAccountID, ev.AccountID)
+		assert.Equal(t, "idp.sync.token.expire", ev.Meta["notification_event"])
+		assert.Equal(t, string(idppull.ProviderAzure), ev.Meta["provider"])
+	case <-time.After(time.Second):
+		t.Fatal("expected idp.sync.token.expire notification on HTTP 401")
 	}
 }

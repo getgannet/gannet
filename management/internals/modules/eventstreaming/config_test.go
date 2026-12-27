@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -500,5 +501,70 @@ func TestMergeConfig(t *testing.T) {
 		merged, err := MergeConfig(PlatformDatadog, existing, nil)
 		require.NoError(t, err)
 		assert.Equal(t, existing, merged)
+	})
+}
+
+func TestValidateConfig_SSRFAndDatadogRegion(t *testing.T) {
+	strict := ValidationOptions{}
+	allowPrivate := ValidationOptions{AllowPrivateURLs: true}
+
+	t.Run("blocks localhost, loopback, link-local metadata, and private IPs by default", func(t *testing.T) {
+		for _, rawURL := range []string{
+			"https://localhost/webhook",
+			"https://127.0.0.1/webhook",
+			"https://[::1]/webhook",
+			"https://169.254.169.254/latest/meta-data/",
+			"https://10.0.0.5/webhook",
+			"https://192.168.1.10/webhook",
+			"https://172.16.0.1/webhook",
+			"https://[fd00::1]/webhook",
+		} {
+			err := ValidateConfig(PlatformGenericHTTP, map[string]string{"url": rawURL}, strict)
+			require.Error(t, err, "expected SSRF validation error for %s", rawURL)
+		}
+	})
+
+	t.Run("AllowPrivateURLs permits RFC1918 but still blocks localhost and link-local metadata", func(t *testing.T) {
+		require.NoError(t, ValidateConfig(PlatformGenericHTTP, map[string]string{"url": "https://10.0.0.5/webhook"}, allowPrivate))
+		require.Error(t, ValidateConfig(PlatformGenericHTTP, map[string]string{"url": "https://localhost/webhook"}, allowPrivate))
+		require.Error(t, ValidateConfig(PlatformGenericHTTP, map[string]string{"url": "https://127.0.0.1/webhook"}, allowPrivate))
+		require.Error(t, ValidateConfig(PlatformGenericHTTP, map[string]string{"url": "https://169.254.169.254/latest/meta-data/"}, allowPrivate))
+	})
+
+	t.Run("ResolveDatadogSite maps region shorthand and respects explicit site", func(t *testing.T) {
+		for _, tc := range []struct {
+			site   string
+			region string
+			want   string
+		}{
+			{"", "us", "datadoghq.com"},
+			{"", "us1", "datadoghq.com"},
+			{"", "eu", "datadoghq.eu"},
+			{"", "eu1", "datadoghq.eu"},
+			{"", "us3", "us3.datadoghq.com"},
+			{"", "us5", "us5.datadoghq.com"},
+			{"", "ap1", "ap1.datadoghq.com"},
+			{"", "gov", "ddog-gov.com"},
+			{"datadoghq.eu", "us3", "datadoghq.eu"},
+		} {
+			got, err := ResolveDatadogSite(tc.site, tc.region)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		}
+		_, err := ResolveDatadogSite("", "")
+		require.Error(t, err)
+		_, err = ResolveDatadogSite("", "invalid-region")
+		require.Error(t, err)
+	})
+
+	t.Run("S3 object key uses traffic EventID when numeric ID is zero", func(t *testing.T) {
+		ev := StreamEvent{
+			AccountID: "acc-1",
+			EventID:   "evt-uuid-1234",
+			Timestamp: time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC),
+		}
+		assert.Equal(t, "evt-uuid-1234", ev.CanonicalEventID())
+		key := buildS3ObjectKey("logs", ev)
+		assert.Contains(t, key, "-evt-uuid-1234-")
 	})
 }

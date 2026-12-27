@@ -2,12 +2,18 @@ package eventstreaming
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"time"
 )
+
+// errDisallowedDestinationIP indicates the resolved destination IP is blocked by outbound SSRF policy.
+var errDisallowedDestinationIP = errors.New("event streaming destination IP address is not allowed")
 
 const (
 	defaultHTTPTimeout    = 10 * time.Second
@@ -45,7 +51,7 @@ func isRetryableError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, errDisallowedDestinationIP) {
 		return false
 	}
 	var dErr *deliveryError
@@ -85,11 +91,15 @@ func sanitizeTransportError(err error) error {
 	return err
 }
 
-func newDefaultHTTPClient(timeout time.Duration) *http.Client {
+func newDefaultHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = safeEventStreamingDialContext(timeout, allowPrivate)
+	transport.TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
@@ -97,6 +107,65 @@ func newDefaultHTTPClient(timeout time.Duration) *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// safeEventStreamingDialContext resolves host once, verifies every resolved IP against
+// the outbound SSRF policy, and dials the verified IP directly to prevent DNS rebinding.
+func safeEventStreamingDialContext(timeout time.Duration, allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: timeout}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("split event streaming host and port: %w", err)
+		}
+		if IsLocalhostHost(host) {
+			return nil, errDisallowedDestinationIP
+		}
+
+		addrs, err := resolveDestinationIPs(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, ip := range addrs {
+			if IsDisallowedIP(ip, allowPrivate) {
+				return nil, errDisallowedDestinationIP
+			}
+		}
+
+		var lastErr error
+		for _, ip := range addrs {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("no resolved IP addresses for event streaming host")
+	}
+}
+
+func resolveDestinationIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	if literal, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{literal.Unmap()}, nil
+	}
+
+	resolved, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve event streaming host: %w", err)
+	}
+	if len(resolved) == 0 {
+		return nil, errors.New("event streaming host resolved to no IP addresses")
+	}
+
+	normalized := make([]netip.Addr, 0, len(resolved))
+	for _, ip := range resolved {
+		normalized = append(normalized, ip.Unmap())
+	}
+	return normalized, nil
 }
 
 type routerSender struct {

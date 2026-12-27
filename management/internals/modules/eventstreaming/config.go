@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -22,6 +23,10 @@ const (
 
 	// EnvAllowInsecureHTTP allows plain http:// destination URLs when set to a truthy boolean.
 	EnvAllowInsecureHTTP = "NB_EVENT_STREAMING_ALLOW_INSECURE_HTTP"
+
+	// EnvAllowPrivateURLs allows private RFC1918/ULA/CGNAT destinations (for example LAN MinIO or SIEMs)
+	// when set to a truthy boolean. Loopback, link-local/IMDS, unspecified, and multicast remain denied.
+	EnvAllowPrivateURLs = "NB_EVENT_STREAMING_ALLOW_PRIVATE_URLS"
 
 	cfgKeyAPIKey             = "api_key"
 	cfgKeyAPIURL             = "api_url"
@@ -54,6 +59,19 @@ const (
 var (
 	awsRegionRe = regexp.MustCompile(`^[a-z0-9-]+$`)
 	hostnameRe  = regexp.MustCompile(`^[a-zA-Z0-9.-]+$`)
+	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+	datadogRegionSites = map[string]string{
+		"us":      "datadoghq.com",
+		"us1":     "datadoghq.com",
+		"eu":      "datadoghq.eu",
+		"eu1":     "datadoghq.eu",
+		"us3":     "us3.datadoghq.com",
+		"us5":     "us5.datadoghq.com",
+		"ap1":     "ap1.datadoghq.com",
+		"us1-fed": "ddog-gov.com",
+		"gov":     "ddog-gov.com",
+	}
 
 	secretConfigKeys = map[string]struct{}{
 		cfgKeyAPIKey:          {},
@@ -85,12 +103,14 @@ var (
 // ValidationOptions controls URL and config validation behavior.
 type ValidationOptions struct {
 	AllowInsecureHTTP bool
+	AllowPrivateURLs  bool
 }
 
 // DefaultValidationOptions returns validation options derived from environment variables.
 func DefaultValidationOptions() ValidationOptions {
 	return ValidationOptions{
 		AllowInsecureHTTP: allowInsecureHTTPFromEnv(),
+		AllowPrivateURLs:  allowPrivateURLsFromEnv(),
 	}
 }
 
@@ -105,6 +125,66 @@ func allowInsecureHTTPFromEnv() bool {
 		return false
 	}
 	return allowed
+}
+
+func allowPrivateURLsFromEnv() bool {
+	val := os.Getenv(EnvAllowPrivateURLs)
+	if val == "" {
+		return false
+	}
+	allowed, err := strconv.ParseBool(val)
+	if err != nil {
+		log.Warnf("failed to parse %s: %v", EnvAllowPrivateURLs, err)
+		return false
+	}
+	return allowed
+}
+
+// IsLocalhostHost reports whether host refers to localhost or a *.localhost name.
+func IsLocalhostHost(host string) bool {
+	normalized := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return normalized == "localhost" || strings.HasSuffix(normalized, ".localhost")
+}
+
+// IsDisallowedIP reports whether ip is blocked by the event streaming outbound SSRF policy.
+// Invalid, loopback, unspecified, link-local (including cloud IMDS 169.254.169.254),
+// interface-local, and multicast addresses are unconditionally denied. Private RFC1918/ULA
+// and CGNAT (100.64.0.0/10) addresses are denied unless allowPrivate is true.
+func IsDisallowedIP(ip netip.Addr, allowPrivate bool) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return true
+	}
+	if ip.IsLoopback() ||
+		ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() ||
+		ip.IsMulticast() {
+		return true
+	}
+	if !allowPrivate && (ip.IsPrivate() || cgnatPrefix.Contains(ip)) {
+		return true
+	}
+	return false
+}
+
+// ResolveDatadogSite resolves a Datadog site or region shorthand (e.g. "us", "eu", "us3")
+// into its Datadog intake domain.
+func ResolveDatadogSite(site, region string) (string, error) {
+	if s := strings.TrimSpace(site); s != "" {
+		if err := validateHostname(s); err != nil {
+			return "", fmt.Errorf("datadog site: %w", err)
+		}
+		return s, nil
+	}
+	if r := strings.ToLower(strings.TrimSpace(region)); r != "" {
+		if mapped, ok := datadogRegionSites[r]; ok {
+			return mapped, nil
+		}
+		return "", fmt.Errorf("datadog region %q is unsupported (use us, eu, us3, us5, ap1, or us1-fed)", region)
+	}
+	return "", errors.New("datadog api_url, site, or region is required")
 }
 
 // ValidateConfig checks that cfg contains valid, complete settings for platform.
@@ -140,17 +220,18 @@ func validateDatadogConfig(cfg map[string]string, opts ValidationOptions) error 
 
 	apiURL := strings.TrimSpace(cfg[cfgKeyAPIURL])
 	site := strings.TrimSpace(cfg[cfgKeySite])
-	if apiURL == "" && site == "" {
-		return errors.New("datadog api_url or site is required")
+	region := strings.TrimSpace(cfg[cfgKeyRegion])
+	if apiURL == "" && site == "" && region == "" {
+		return errors.New("datadog api_url, site, or region is required")
 	}
 	if apiURL != "" {
 		if err := validateDestinationURL(apiURL, opts); err != nil {
 			return fmt.Errorf("datadog api_url: %w", err)
 		}
 	}
-	if site != "" {
-		if err := validateHostname(site); err != nil {
-			return fmt.Errorf("datadog site: %w", err)
+	if site != "" || region != "" {
+		if _, err := ResolveDatadogSite(site, region); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -279,6 +360,16 @@ func validateDestinationURL(raw string, opts ValidationOptions) error {
 	}
 	if strings.ContainsAny(host, " \t") {
 		return errors.New("URL hostname contains whitespace")
+	}
+	if !opts.AllowInsecureHTTP && IsLocalhostHost(host) {
+		return errors.New("URL cannot target localhost")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		// Allow loopback literals only when AllowInsecureHTTP is explicitly set for local tests;
+		// otherwise enforce strict outbound SSRF policy at validation time too.
+		if !opts.AllowInsecureHTTP && IsDisallowedIP(addr, opts.AllowPrivateURLs) {
+			return errors.New("URL destination IP address is not allowed")
+		}
 	}
 	return nil
 }
@@ -490,7 +581,7 @@ func destinationChanged(platform Platform, existing, incoming map[string]string)
 	case PlatformGenericHTTP:
 		return changed(cfgKeyURL)
 	case PlatformDatadog:
-		return changed(cfgKeyAPIURL) || changed(cfgKeySite)
+		return changed(cfgKeyAPIURL) || changed(cfgKeySite) || changed(cfgKeyRegion)
 	case PlatformS3, PlatformFirehose:
 		return changed(cfgKeyEndpoint)
 	default:

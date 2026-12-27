@@ -249,6 +249,16 @@ func TestEvaluatePeer_VendorComplianceAndExemptions(t *testing.T) {
 		res = EvaluatePeer(integ, peer, []GroupID{"grp-all"}, NewDeviceIndex([]*Device{dev}), false, NewGraceTracker(), now)
 		assert.True(t, res.Compliant)
 	})
+
+	t.Run("intune accepts compliant and inGracePeriod states", func(t *testing.T) {
+		assert.True(t, IsIntuneComplianceStateAccepted("compliant"))
+		assert.True(t, IsIntuneComplianceStateAccepted("Compliant"))
+		assert.True(t, IsIntuneComplianceStateAccepted("inGracePeriod"))
+		assert.True(t, IsIntuneComplianceStateAccepted("ingraceperiod"))
+		assert.False(t, IsIntuneComplianceStateAccepted("noncompliant"))
+		assert.False(t, IsIntuneComplianceStateAccepted("unknown"))
+		assert.False(t, IsIntuneComplianceStateAccepted(""))
+	})
 }
 
 func TestEvaluatePeer_GracePeriodAndBypass(t *testing.T) {

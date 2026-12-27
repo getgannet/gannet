@@ -102,10 +102,11 @@ func (s *s3Sender) Send(ctx context.Context, integration *Integration, event Str
 func buildS3ObjectKey(prefix string, event StreamEvent) string {
 	ts := event.Timestamp.UTC()
 	safeAccount := sanitizeKeySegment(event.AccountID)
-	name := fmt.Sprintf("%s-%s-%d-%s.json",
+	safeEventID := sanitizeKeySegment(event.CanonicalEventID())
+	name := fmt.Sprintf("%s-%s-%s-%s.json",
 		ts.Format("20060102T150405.000Z"),
 		safeAccount,
-		event.ID,
+		safeEventID,
 		uuid.NewString(),
 	)
 	datePath := fmt.Sprintf("%04d/%02d/%02d/%s", ts.Year(), ts.Month(), ts.Day(), name)

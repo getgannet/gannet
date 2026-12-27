@@ -424,38 +424,23 @@ func TestManager_NeverModifiesOrDeletesOwner(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Attempting to provision a SCIM user matching the account Owner email must be rejected with 403.
-	_, err = env.mgr.CreateSCIMUser(ctx, integration, &scim.User{
+	// Provisioning or updating a SCIM user matching the account Owner email must succeed
+	// without modifying the Owner's role or blocking them, so IdP sync jobs do not fail.
+	ownerRes, err := env.mgr.CreateSCIMUser(ctx, integration, &scim.User{
 		UserName: scimOwnerUserEmail,
 		Emails:   []scim.Email{{Value: scimOwnerUserEmail, Primary: true}},
 	}, scimTestBaseURL)
-	require.Error(t, err)
-	var protoErr *scim.ProtocolError
-	require.ErrorAs(t, err, &protoErr)
-	assert.Equal(t, http.StatusForbidden, protoErr.Status)
+	require.NoError(t, err)
+	require.NotNil(t, ownerRes)
 
-	// Even if a stale mapping pointed to the owner ID, PATCH/PUT/DELETE must refuse to touch the owner.
-	require.NoError(t, env.repo.CreateUserMapping(ctx, &scim.UserMapping{
-		ID:            "scim-owner-map",
-		IntegrationID: integration.ID,
-		AccountID:     scimTestAccountID,
-		UserID:        scimOwnerUserID,
-		UserName:      scimOwnerUserEmail,
-		Email:         scimOwnerUserEmail,
-		Active:        true,
-		Provisioned:   true,
-	}))
-
-	_, err = env.mgr.PatchSCIMUser(ctx, integration, "scim-owner-map", &scim.PatchRequest{
+	_, err = env.mgr.PatchSCIMUser(ctx, integration, ownerRes.ID, &scim.PatchRequest{
 		Schemas:    []string{scim.SchemaPatchOp},
 		Operations: []scim.PatchOperation{{Op: "replace", Path: "active", Value: json.RawMessage(`false`)}},
 	}, scimTestBaseURL)
-	require.ErrorAs(t, err, &protoErr)
-	assert.Equal(t, http.StatusForbidden, protoErr.Status)
+	require.NoError(t, err)
 
-	err = env.mgr.DeleteSCIMUser(ctx, integration, "scim-owner-map")
-	require.ErrorAs(t, err, &protoErr)
-	assert.Equal(t, http.StatusForbidden, protoErr.Status)
+	err = env.mgr.DeleteSCIMUser(ctx, integration, ownerRes.ID)
+	require.NoError(t, err)
 
 	owner, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, scimOwnerUserID)
 	require.NoError(t, err)
@@ -800,6 +785,13 @@ func TestManager_ServiceUserProtectionAndDeterministicPatch(t *testing.T) {
 	_, exists := impl.accountLocks[scimTestAccountID]
 	impl.accountLocksMu.Unlock()
 	assert.False(t, exists, "OnAccountDeleted should remove account lock map entry")
+
+	// Disable the existing integration first (only one active IdP sync per account is allowed).
+	disabled := false
+	_, err = env.mgr.UpdateIntegration(ctx, scimTestAccountID, scimOwnerUserID, integration.ID, "", scim.UpdateIntegrationInput{
+		Enabled: &disabled,
+	})
+	require.NoError(t, err)
 
 	// Verify Dex ID uses URL-safe base64url encoding (no '/') and SCIM ID stays URL-safe.
 	entraInt, _, err := env.mgr.CreateIntegration(ctx, scimTestAccountID, scimOwnerUserID, scim.CreateIntegrationInput{

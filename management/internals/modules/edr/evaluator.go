@@ -385,7 +385,7 @@ func EvaluateDeviceCompliance(integration *Integration, dev *Device, now time.Ti
 	case VendorIntune:
 		attrs, hasAttrs := dev.ParseAttributes()
 		if hasAttrs && attrs.ComplianceState != "" {
-			if !strings.EqualFold(attrs.ComplianceState, "compliant") {
+			if !IsIntuneComplianceStateAccepted(attrs.ComplianceState) {
 				return false, false, fmt.Sprintf("%s: compliance state is %s", vendorName, attrs.ComplianceState)
 			}
 		} else if !dev.Compliant {
@@ -425,6 +425,13 @@ func EvaluateDeviceCompliance(integration *Integration, dev *Device, now time.Ti
 	}
 
 	return true, false, ""
+}
+
+// IsIntuneComplianceStateAccepted reports whether a Microsoft Intune complianceState
+// value satisfies device compliance (Compliant or InGracePeriod).
+func IsIntuneComplianceStateAccepted(state string) bool {
+	trimmed := strings.TrimSpace(state)
+	return strings.EqualFold(trimmed, "compliant") || strings.EqualFold(trimmed, "inGracePeriod")
 }
 
 func evaluateSentinelOneAttributes(integration *Integration, dev *Device) string {

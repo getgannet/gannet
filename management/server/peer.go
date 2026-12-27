@@ -215,6 +215,25 @@ func (am *DefaultAccountManager) MarkPeerDisconnected(ctx context.Context, peerP
 		}
 	}
 
+	if am.hasRoutingPeerDisconnectedHooks() {
+		routingCtx := loadRoutingPeerContext(ctx, am.Store, accountID, true)
+		if routingCtx.isRoutingPeer(ctx, am.Store, accountID, peer.ID) {
+			am.runRoutingPeerDisconnectedHooks(&activity.Event{
+				Timestamp:   time.Now().UTC(),
+				AccountID:   accountID,
+				InitiatorID: activity.SystemInitiator,
+				TargetID:    peer.ID,
+				Meta: map[string]any{
+					"notification_event": "routing.peer.disconnect",
+					"peer_id":            peer.ID,
+					"name":               peer.Name,
+					"fqdn":               peer.DNSLabel,
+					"ip":                 peer.IP.String(),
+				},
+			})
+		}
+	}
+
 	return nil
 }
 
@@ -356,6 +375,9 @@ func (am *DefaultAccountManager) UpdatePeer(ctx context.Context, accountID, user
 			newRequiresApproval := update.Status.RequiresApproval
 			oldRequiresApproval := peer.Status != nil && peer.Status.RequiresApproval
 			if oldRequiresApproval != newRequiresApproval {
+				if newRequiresApproval && (settings.Extra == nil || !settings.Extra.PeerApprovalEnabled) {
+					return status.Errorf(status.InvalidArgument, "cannot require approval for a peer when peer approval is disabled")
+				}
 				if peer.Status == nil {
 					peer.Status = &nbpeer.PeerStatus{}
 				}

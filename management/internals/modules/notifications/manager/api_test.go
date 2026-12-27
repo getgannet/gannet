@@ -209,6 +209,19 @@ func TestAPI_CRUDMaskingAndSecretPreservation(t *testing.T) {
 	rec = doAPIRequest(t, setup.router, http.MethodPut, "/api/integrations/notifications/channels/"+created.ID, "acc-1", "admin-1", updateReq)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
+	// Changing channel type on PUT must be rejected.
+	changeTypeReq := map[string]any{
+		"name":        "SIEM Webhook",
+		"type":        "slack",
+		"enabled":     true,
+		"event_types": []string{"user.join"},
+		"target": map[string]any{
+			"url": "https://hooks.slack.com/services/T1/B1/Secret",
+		},
+	}
+	rec = doAPIRequest(t, setup.router, http.MethodPut, "/api/integrations/notifications/channels/"+created.ID, "acc-1", "admin-1", changeTypeReq)
+	assert.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+
 	// Verify decrypted stored record still has the original secrets intact.
 	stored, err := setup.repo.Get(context.Background(), "acc-1", notifications.ChannelID(created.ID))
 	require.NoError(t, err)

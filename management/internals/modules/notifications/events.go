@@ -25,6 +25,11 @@ const (
 	EventIdpSyncTokenExpire    EventType = "idp.sync.token.expire" //nolint:gosec // Event code identifier, not a credential.
 	EventEdrSyncTokenExpire    EventType = "edr.sync.token.expire" //nolint:gosec // Event code identifier, not a credential.
 	EventTestNotification      EventType = "notification.test"
+
+	// MetaKeyNotificationEvent carries an explicit composite notification event code
+	// (for example routing.peer.disconnect, idp.sync.token.expire, edr.sync.token.expire)
+	// on ephemeral notification events that do not correspond to a persisted activity code.
+	MetaKeyNotificationEvent = "notification_event"
 )
 
 var compositeEventDescriptions = map[EventType]string{ //nolint:gosec // Event code descriptions, not credentials.
@@ -101,6 +106,15 @@ func MatchEventTypes(event *activity.Event) []EventType {
 		}
 	}
 
+	if event.Meta != nil {
+		if raw, ok := event.Meta[MetaKeyNotificationEvent].(string); ok {
+			et := EventType(raw)
+			if _, known := compositeEventDescriptions[et]; known {
+				return []EventType{et}
+			}
+		}
+	}
+
 	switch event.Activity {
 	case activity.PeerAddedByUser, activity.PeerAddedWithSetupKey:
 		if isMetaBoolTrue(event.Meta, "pending_approval") {
@@ -139,7 +153,15 @@ func NewPayload(event *activity.Event, matchedType EventType) *NotificationPaylo
 
 	activityCode := event.Activity.StringCode()
 	msg := event.Activity.Message()
-	if desc, ok := compositeEventDescriptions[matchedType]; ok && matchedType != EventType(activityCode) {
+	if event.Meta != nil {
+		if raw, ok := event.Meta[MetaKeyNotificationEvent].(string); ok && EventType(raw) == matchedType {
+			activityCode = string(matchedType)
+		}
+	}
+	if activityCode == "" || activityCode == "UNKNOWN_ACTIVITY" {
+		activityCode = string(matchedType)
+	}
+	if desc, ok := compositeEventDescriptions[matchedType]; ok {
 		msg = desc
 	}
 

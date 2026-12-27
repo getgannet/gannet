@@ -268,6 +268,7 @@ func NewNotFoundError(id IntegrationID) error {
 // Exported field names match the custom body template variables documented for generic HTTP.
 type StreamEvent struct {
 	ID             uint64         `json:"id"`
+	EventID        string         `json:"event_id,omitempty"`
 	Timestamp      time.Time      `json:"timestamp"`
 	Activity       string         `json:"activity"`
 	ActivityCode   string         `json:"activity_code"`
@@ -279,6 +280,14 @@ type StreamEvent struct {
 	TargetID       string         `json:"target_id"`
 	Meta           map[string]any `json:"meta,omitempty"`
 	EventType      EventType      `json:"-"`
+}
+
+// CanonicalEventID returns EventID when set (e.g. traffic event UUID), otherwise the decimal ID.
+func (e StreamEvent) CanonicalEventID() string {
+	if e.EventID != "" {
+		return e.EventID
+	}
+	return fmt.Sprintf("%d", e.ID)
 }
 
 // EffectiveEventType returns the streamable category for e.

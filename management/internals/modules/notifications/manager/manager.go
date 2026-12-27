@@ -119,6 +119,7 @@ func (m *managerImpl) CreateChannel(ctx context.Context, accountID, userID strin
 	if err := m.repo.Create(ctx, ch); err != nil {
 		return nil, err
 	}
+	m.invalidateAccountCache(ch.AccountID)
 
 	if m.accountManager != nil {
 		m.accountManager.StoreEvent(ctx, userID, string(ch.ID), accountID, activity.IntegrationCreated, ch.EventMeta())
@@ -143,7 +144,12 @@ func (m *managerImpl) UpdateChannel(ctx context.Context, accountID, userID strin
 		return nil, err
 	}
 
+	if channel.Type != "" && channel.Type != existing.Type {
+		return nil, status.Errorf(status.InvalidArgument, "notification channel type cannot be changed")
+	}
+
 	ch := channel.Copy()
+	ch.Type = existing.Type
 	ch.AccountID = notifications.AccountID(accountID)
 	ch.CreatedAt = existing.CreatedAt
 	if existing.ConfigCorrupted {
@@ -163,6 +169,7 @@ func (m *managerImpl) UpdateChannel(ctx context.Context, accountID, userID strin
 	if err := m.repo.Update(ctx, ch); err != nil {
 		return nil, err
 	}
+	m.invalidateAccountCache(ch.AccountID)
 
 	if m.accountManager != nil {
 		m.accountManager.StoreEvent(ctx, userID, string(ch.ID), accountID, activity.IntegrationUpdated, ch.EventMeta())
@@ -186,6 +193,7 @@ func (m *managerImpl) DeleteChannel(ctx context.Context, accountID, userID strin
 	if err := m.repo.Delete(ctx, notifications.AccountID(accountID), channelID); err != nil {
 		return err
 	}
+	m.invalidateAccountCache(notifications.AccountID(accountID))
 
 	if m.accountManager != nil {
 		m.accountManager.StoreEvent(ctx, userID, string(channelID), accountID, activity.IntegrationDeleted, existing.EventMeta())
@@ -230,7 +238,15 @@ func (m *managerImpl) NotifyEvent(event *activity.Event) {
 
 // DeleteAccountChannels removes all notification channels owned by accountID.
 func (m *managerImpl) DeleteAccountChannels(ctx context.Context, accountID string) error {
-	return m.repo.DeleteByAccount(ctx, notifications.AccountID(accountID))
+	aid := notifications.AccountID(accountID)
+	m.invalidateAccountCache(aid)
+	return m.repo.DeleteByAccount(ctx, aid)
+}
+
+func (m *managerImpl) invalidateAccountCache(accountID notifications.AccountID) {
+	if m.worker != nil {
+		m.worker.InvalidateAccount(accountID)
+	}
 }
 
 // Close stops the asynchronous delivery worker. It is idempotent.

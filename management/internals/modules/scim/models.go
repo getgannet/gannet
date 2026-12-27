@@ -477,6 +477,12 @@ type Manager interface {
 	// OnAccountDeleted releases in-memory state associated with a deleted account.
 	OnAccountDeleted(ctx context.Context, accountID string) error
 
+	// SetExternalActiveCheck registers a callback that reports whether another IdP
+	// synchronization integration (e.g. Google Workspace or Entra ID pull sync) is enabled.
+	SetExternalActiveCheck(fn func(ctx context.Context, accountID string) (bool, error))
+	// HasActiveIntegration reports whether accountID currently has any enabled SCIM integration.
+	HasActiveIntegration(ctx context.Context, accountID string) (bool, error)
+
 	// Inbound SCIM 2.0 User operations.
 	ListSCIMUsers(ctx context.Context, integration *Integration, filterExpr string, startIndex, count int, baseURL string) (*ListResponse, error)
 	GetSCIMUser(ctx context.Context, integration *Integration, id string, baseURL string) (*User, error)

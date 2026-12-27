@@ -117,16 +117,28 @@ func (s *BaseServer) AccountManager() account.Manager {
 		s.AfterInit(func(s *BaseServer) {
 			accountManager.SetServiceManager(s.ServiceManager())
 			accountManager.AddAccountDeletionHook(s.AgentNetworkManager().RemoveAccountGateway)
-			accountManager.AddAccountDeletionHook(s.SCIMManager().OnAccountDeleted)
-			accountManager.AddAccountDeletionHook(s.IdpPullManager().OnAccountDeleted)
+			scimMgr := s.SCIMManager()
+			idpPullMgr := s.IdpPullManager()
+			scimMgr.SetExternalActiveCheck(idpPullMgr.HasActiveIntegration)
+			idpPullMgr.SetExternalActiveCheck(scimMgr.HasActiveIntegration)
+			accountManager.AddAccountDeletionHook(scimMgr.OnAccountDeleted)
+			accountManager.AddAccountDeletionHook(idpPullMgr.OnAccountDeleted)
 			accountManager.AddAccountDeletionHook(s.EventStreamingManager().DeleteAccountIntegrations)
-			accountManager.AddEventHook(forwardAuditEventToStreaming(s.EventStreamingDispatcher(), s.Store()))
+
+			tfMgr := s.TrafficFlowManager()
+			emailMappingResolver := newEmailMappingResolver(tfMgr.ExtraSettingsManager())
+			tfMgr.SetOnEmailMappingChanged(emailMappingResolver.Invalidate)
+			accountManager.AddEventHook(forwardAuditEventToStreaming(s.EventStreamingDispatcher(), s.Store(), emailMappingResolver))
+
 			notifMgr := s.NotificationsManager()
 			accountManager.AddEventHook(notifMgr.NotifyEvent)
+			accountManager.AddRoutingPeerDisconnectedHook(notifMgr.NotifyEvent)
+			idpPullMgr.SetTokenExpiredNotifier(notifMgr.NotifyEvent)
 			accountManager.AddAccountDeletionHook(notifMgr.DeleteAccountChannels)
 
 			edrMgr := s.edrManagerImpl()
 			edrMgr.SetAccountManager(accountManager)
+			edrMgr.SetTokenExpiredNotifier(notifMgr.NotifyEvent)
 			if iv, ok := s.IntegratedValidator().(*validator.IntegratedValidatorImpl); ok {
 				iv.SetEDRValidator(edrMgr)
 				edrMgr.SetPeerValidationChangeNotifier(iv.NotifyPeerValidationChanged)
@@ -134,8 +146,7 @@ func (s *BaseServer) AccountManager() account.Manager {
 			}
 			accountManager.AddAccountDeletionHook(edrMgr.DeleteAccountData)
 
-			tfMgr := s.TrafficFlowManager()
-			tfMgr.AddEventHook(forwardTrafficEventToStreaming(s.EventStreamingDispatcher()))
+			tfMgr.AddEventHook(forwardTrafficEventToStreaming(s.EventStreamingDispatcher(), emailMappingResolver))
 			accountManager.AddAccountDeletionHook(tfMgr.DeleteAccountData)
 			if secretsMgr, ok := s.SecretsManager().(*nbgrpc.TimeBasedAuthSecretsManager); ok {
 				if coord := s.HAFanoutCoordinator(); coord != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,11 +21,35 @@ import (
 	"github.com/netbirdio/netbird/util/crypt"
 )
 
+type stubExtraSettingsManager struct {
+	mu      sync.RWMutex
+	enabled map[string]bool
+}
+
+func (s *stubExtraSettingsManager) GetExtraSettings(_ context.Context, accountID string) (*types.ExtraSettings, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return &types.ExtraSettings{UserEmailMappingEnabled: s.enabled[accountID]}, nil
+}
+
+func (s *stubExtraSettingsManager) UpdateExtraSettings(_ context.Context, _, _ string, _ *types.ExtraSettings) (bool, error) {
+	return false, nil
+}
+
+func (s *stubExtraSettingsManager) setEnabled(accountID string, enabled bool) {
+	s.mu.Lock()
+	if s.enabled == nil {
+		s.enabled = make(map[string]bool)
+	}
+	s.enabled[accountID] = enabled
+	s.mu.Unlock()
+}
+
 func TestTrafficEventToStreamEvent(t *testing.T) {
-	_, ok := trafficEventToStreamEvent(nil)
+	_, ok := trafficEventToStreamEvent(nil, true)
 	assert.False(t, ok)
 
-	_, ok = trafficEventToStreamEvent(&trafficflow.TrafficEvent{})
+	_, ok = trafficEventToStreamEvent(&trafficflow.TrafficEvent{}, true)
 	assert.False(t, ok)
 
 	ts := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
@@ -53,8 +78,11 @@ func TestTrafficEventToStreamEvent(t *testing.T) {
 		Timestamp:          ts,
 	}
 
-	got, ok := trafficEventToStreamEvent(ev)
+	got, ok := trafficEventToStreamEvent(ev, false)
 	require.True(t, ok)
+	assert.Equal(t, "evt-1", got.EventID)
+	assert.Equal(t, "evt-1", got.CanonicalEventID())
+	assert.Equal(t, "TYPE_START", got.Message)
 	assert.Equal(t, trafficStreamActivityCode, got.ActivityCode)
 	assert.Equal(t, "acc-1", got.AccountID)
 	assert.Equal(t, "peer-reporter", got.InitiatorID, "falls back to reporter ID when UserID is empty")
@@ -68,7 +96,14 @@ func TestTrafficEventToStreamEvent(t *testing.T) {
 	ev.UserID = "user-42"
 	ev.UserEmail = "alice@example.com"
 	ev.UserName = "Alice"
-	gotWithUser, ok := trafficEventToStreamEvent(ev)
+
+	gotWithoutEmail, ok := trafficEventToStreamEvent(ev, false)
+	require.True(t, ok)
+	assert.Equal(t, "user-42", gotWithoutEmail.InitiatorID)
+	assert.Empty(t, gotWithoutEmail.InitiatorEmail, "user email must be omitted when user_email_mapping_enabled is false")
+	assert.Empty(t, gotWithoutEmail.InitiatorName, "user name must be omitted when user_email_mapping_enabled is false")
+
+	gotWithUser, ok := trafficEventToStreamEvent(ev, true)
 	require.True(t, ok)
 	assert.Equal(t, "user-42", gotWithUser.InitiatorID)
 	assert.Equal(t, "alice@example.com", gotWithUser.InitiatorEmail)
@@ -81,7 +116,7 @@ func TestForwardTrafficEventToStreaming_DeliversToDestination(t *testing.T) {
 	require.NoError(t, err)
 	repo := eventstreaming.NewRepository(conn, fe)
 
-	received := make(chan eventstreaming.StreamEvent, 1)
+	received := make(chan eventstreaming.StreamEvent, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload eventstreaming.StreamEvent
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -104,11 +139,14 @@ func TestForwardTrafficEventToStreaming_DeliversToDestination(t *testing.T) {
 	dispatcher := eventstreaming.NewDispatcher(repo, eventstreaming.DispatcherOptions{
 		QueueSize:         8,
 		Workers:           1,
+		HTTPClient:        srv.Client(),
 		ValidationOptions: eventstreaming.ValidationOptions{AllowInsecureHTTP: true},
 	})
 	defer dispatcher.Stop()
 
-	hook := forwardTrafficEventToStreaming(dispatcher)
+	extraStub := &stubExtraSettingsManager{}
+	resolver := newEmailMappingResolver(extraStub)
+	hook := forwardTrafficEventToStreaming(dispatcher, resolver)
 	hook(&trafficflow.TrafficEvent{
 		ID:             "evt-stream-1",
 		AccountID:      "acc-e2e",
@@ -118,6 +156,9 @@ func TestForwardTrafficEventToStreaming_DeliversToDestination(t *testing.T) {
 		ConnectionType: trafficflow.ConnectionTypeRouted,
 		Protocol:       17,
 		ReporterID:     "peer-1",
+		UserID:         "user-1",
+		UserName:       "Alice",
+		UserEmail:      "alice@example.com",
 		SourceID:       "peer-1",
 		DestinationID:  "res-1",
 		NumOfDrops:     3,
@@ -126,13 +167,42 @@ func TestForwardTrafficEventToStreaming_DeliversToDestination(t *testing.T) {
 
 	select {
 	case got := <-received:
+		assert.Equal(t, "evt-stream-1", got.EventID)
+		assert.Equal(t, "TYPE_DROP", got.Message)
 		assert.Equal(t, trafficStreamActivityCode, got.ActivityCode)
 		assert.Equal(t, "acc-e2e", got.AccountID)
 		assert.Equal(t, "res-1", got.TargetID)
 		assert.Equal(t, "flow-stream-1", got.Meta["flow_id"])
 		assert.Equal(t, "TYPE_DROP", got.Meta["event_type"])
+		assert.Empty(t, got.InitiatorEmail, "email omitted while user_email_mapping_enabled is false")
+		assert.Empty(t, got.InitiatorName)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for forwarded traffic event")
+	}
+
+	// Enable email mapping and invalidate cache.
+	extraStub.setEnabled("acc-e2e", true)
+	resolver.Invalidate("acc-e2e")
+	hook(&trafficflow.TrafficEvent{
+		ID:            "evt-stream-2",
+		AccountID:     "acc-e2e",
+		FlowID:        "flow-stream-2",
+		EventType:     trafficflow.EventTypeStart,
+		ReporterID:    "peer-1",
+		UserID:        "user-1",
+		UserName:      "Alice",
+		UserEmail:     "alice@example.com",
+		SourceID:      "peer-1",
+		DestinationID: "res-1",
+		Timestamp:     time.Now().UTC(),
+	})
+
+	select {
+	case got := <-received:
+		assert.Equal(t, "Alice", got.InitiatorName)
+		assert.Equal(t, "alice@example.com", got.InitiatorEmail)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for forwarded traffic event with email mapping enabled")
 	}
 }
 
@@ -151,7 +221,7 @@ func TestForwardAuditEventToStreaming_EnrichesInitiatorAndPreservesDeletedUserMe
 	require.NoError(t, err)
 	repo := eventstreaming.NewRepository(sqlStore.Conn(), fe)
 
-	received := make(chan eventstreaming.StreamEvent, 2)
+	received := make(chan eventstreaming.StreamEvent, 3)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload eventstreaming.StreamEvent
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -176,13 +246,40 @@ func TestForwardAuditEventToStreaming_EnrichesInitiatorAndPreservesDeletedUserMe
 	dispatcher := eventstreaming.NewDispatcher(repo, eventstreaming.DispatcherOptions{
 		QueueSize:         8,
 		Workers:           1,
+		HTTPClient:        srv.Client(),
 		ValidationOptions: eventstreaming.ValidationOptions{AllowInsecureHTTP: true},
 	})
 	defer dispatcher.Stop()
 
-	hook := forwardAuditEventToStreaming(dispatcher, sqlStore)
+	extraStub := &stubExtraSettingsManager{}
+	resolver := newEmailMappingResolver(extraStub)
+	hook := forwardAuditEventToStreaming(dispatcher, sqlStore, resolver)
 
-	// Deleted-user event carries email and name in unstripped Meta; initiator info is enriched from store.
+	// Default (user_email_mapping_enabled == false) strips initiator name/email.
+	hook(&activity.Event{
+		ID:             41,
+		Timestamp:      time.Now().UTC(),
+		Activity:       activity.PeerRemovedByUser,
+		AccountID:      "acc-audit",
+		InitiatorID:    "admin-1",
+		InitiatorName:  "Alice Admin",
+		InitiatorEmail: "alice@example.com",
+		TargetID:       "peer-6",
+	})
+
+	select {
+	case got := <-received:
+		assert.Equal(t, uint64(41), got.ID)
+		assert.Empty(t, got.InitiatorName)
+		assert.Empty(t, got.InitiatorEmail)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for scrubbed audit event")
+	}
+
+	// Enable email mapping: deleted-user event carries email and name in unstripped Meta; initiator info is enriched from store.
+	extraStub.setEnabled("acc-audit", true)
+	resolver.Invalidate("acc-audit")
+
 	hook(&activity.Event{
 		ID:          42,
 		Timestamp:   time.Now().UTC(),
