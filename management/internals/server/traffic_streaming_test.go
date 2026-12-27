@@ -14,6 +14,9 @@ import (
 	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
 	"github.com/netbirdio/netbird/management/internals/modules/trafficflow"
 	"github.com/netbirdio/netbird/management/internals/shared/db/dbtest"
+	"github.com/netbirdio/netbird/management/server/activity"
+	"github.com/netbirdio/netbird/management/server/store"
+	"github.com/netbirdio/netbird/management/server/types"
 	"github.com/netbirdio/netbird/util/crypt"
 )
 
@@ -130,5 +133,95 @@ func TestForwardTrafficEventToStreaming_DeliversToDestination(t *testing.T) {
 		assert.Equal(t, "TYPE_DROP", got.Meta["event_type"])
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for forwarded traffic event")
+	}
+}
+
+func TestForwardAuditEventToStreaming_EnrichesInitiatorAndPreservesDeletedUserMeta(t *testing.T) {
+	ctx := context.Background()
+	sqlStore, err := store.NewSqliteStore(ctx, t.TempDir(), nil, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlStore.Close(ctx)) })
+
+	require.NoError(t, sqlStore.SaveUsers(ctx, []*types.User{
+		{Id: "admin-1", AccountID: "acc-audit", Role: types.UserRoleAdmin, Name: "Alice Admin", Email: "alice@example.com"},
+		{Id: "svc-1", AccountID: "acc-audit", Role: types.UserRoleAdmin, IsServiceUser: true, ServiceUserName: "ci-bot"},
+	}))
+
+	fe, err := crypt.NewFieldEncrypt("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+	require.NoError(t, err)
+	repo := eventstreaming.NewRepository(sqlStore.Conn(), fe)
+
+	received := make(chan eventstreaming.StreamEvent, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload eventstreaming.StreamEvent
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		received <- payload
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	_, err = repo.Create(ctx, &eventstreaming.Integration{
+		AccountID:  "acc-audit",
+		Name:       "Audit Sink",
+		Platform:   eventstreaming.PlatformGenericHTTP,
+		Enabled:    true,
+		EventTypes: []eventstreaming.EventType{eventstreaming.EventTypeActivity},
+		Config:     map[string]string{"url": srv.URL},
+	})
+	require.NoError(t, err)
+
+	dispatcher := eventstreaming.NewDispatcher(repo, eventstreaming.DispatcherOptions{
+		QueueSize:         8,
+		Workers:           1,
+		ValidationOptions: eventstreaming.ValidationOptions{AllowInsecureHTTP: true},
+	})
+	defer dispatcher.Stop()
+
+	hook := forwardAuditEventToStreaming(dispatcher, sqlStore)
+
+	// Deleted-user event carries email and name in unstripped Meta; initiator info is enriched from store.
+	hook(&activity.Event{
+		ID:          42,
+		Timestamp:   time.Now().UTC(),
+		Activity:    activity.UserDeleted,
+		AccountID:   "acc-audit",
+		InitiatorID: "admin-1",
+		TargetID:    "deleted-user-99",
+		Meta: map[string]any{
+			"name":  "Bob Former",
+			"email": "bob@example.com",
+		},
+	})
+
+	select {
+	case got := <-received:
+		assert.Equal(t, uint64(42), got.ID)
+		assert.Equal(t, "Alice Admin", got.InitiatorName)
+		assert.Equal(t, "alice@example.com", got.InitiatorEmail)
+		assert.Equal(t, "Bob Former", got.Meta["name"])
+		assert.Equal(t, "bob@example.com", got.Meta["email"])
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for enriched audit event")
+	}
+
+	// Service user initiator resolves ServiceUserName.
+	hook(&activity.Event{
+		ID:          43,
+		Timestamp:   time.Now().UTC(),
+		Activity:    activity.PeerRemovedByUser,
+		AccountID:   "acc-audit",
+		InitiatorID: "svc-1",
+		TargetID:    "peer-7",
+	})
+
+	select {
+	case got := <-received:
+		assert.Equal(t, uint64(43), got.ID)
+		assert.Equal(t, "ci-bot", got.InitiatorName)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for service-user enriched audit event")
 	}
 }

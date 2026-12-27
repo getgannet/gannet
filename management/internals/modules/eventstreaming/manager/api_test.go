@@ -473,3 +473,160 @@ func TestManager_FailClosedWhenPermissionsManagerNil(t *testing.T) {
 	_, err := mgr.ListIntegrations(context.Background(), testAccountID, testOwnerUserID)
 	require.Error(t, err)
 }
+
+func TestAPI_DashboardNameEventTypesAndOmittedConfigPUT(t *testing.T) {
+	env := newTestEnv(t, eventstreaming.ValidationOptions{})
+
+	// POST with name and explicit event_types (matching #931 dashboard).
+	rec := env.doRequest(t, testAccountID, testAdminUserID, http.MethodPost, "/api/integrations/event-streaming", map[string]any{
+		"name":        "Prod Datadog",
+		"platform":    "datadog",
+		"enabled":     true,
+		"event_types": []string{"activity"},
+		"config": map[string]string{
+			"api_key": "dd-live-key",
+			"api_url": "https://http-intake.logs.datadoghq.eu/api/v2/logs",
+		},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var created eventstreaming.IntegrationResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	assert.Equal(t, "Prod Datadog", created.Name)
+	assert.Equal(t, []eventstreaming.EventType{eventstreaming.EventTypeActivity}, created.EventTypes)
+	assert.True(t, created.Enabled)
+	assert.Equal(t, eventstreaming.MaskedValue, created.Config["api_key"])
+
+	itemPath := fmt.Sprintf("/api/integrations/event-streaming/%d", created.ID)
+
+	// PUT shape 1: Toggle switch sends ONLY { enabled: false } — must preserve name, event_types, and encrypted config.
+	rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodPut, itemPath, map[string]any{
+		"enabled": false,
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var toggled eventstreaming.IntegrationResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &toggled))
+	assert.False(t, toggled.Enabled)
+	assert.Equal(t, "Prod Datadog", toggled.Name)
+	assert.Equal(t, []eventstreaming.EventType{eventstreaming.EventTypeActivity}, toggled.EventTypes)
+	assert.Equal(t, eventstreaming.MaskedValue, toggled.Config["api_key"])
+
+	// PUT shape 2: EditStreamModal sends { name, enabled, event_types } without config.
+	rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodPut, itemPath, map[string]any{
+		"name":        "Security SIEM",
+		"enabled":     true,
+		"event_types": []string{"network_traffic"},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var edited eventstreaming.IntegrationResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &edited))
+	assert.True(t, edited.Enabled)
+	assert.Equal(t, "Security SIEM", edited.Name)
+	assert.Equal(t, []eventstreaming.EventType{eventstreaming.EventTypeNetworkTraffic}, edited.EventTypes)
+
+	// Confirm underlying secret config survived both omitted-config PUTs intact.
+	stored, err := env.repo.Get(context.Background(), testAccountID, eventstreaming.IntegrationID(created.ID))
+	require.NoError(t, err)
+	assert.Equal(t, "dd-live-key", stored.Config["api_key"])
+	assert.Equal(t, "https://http-intake.logs.datadoghq.eu/api/v2/logs", stored.Config["api_url"])
+
+	// Explicit empty event_types or unknown event type is rejected with 400.
+	rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodPut, itemPath, map[string]any{
+		"enabled":     true,
+		"event_types": []string{},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodPost, "/api/integrations/event-streaming", map[string]any{
+		"platform":    "datadog",
+		"enabled":     true,
+		"event_types": []string{"bogus_type"},
+		"config": map[string]string{
+			"api_key": "k",
+			"site":    "datadoghq.com",
+		},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestAPI_UndecryptableKeyRotationRecovery(t *testing.T) {
+	conn := dbtest.NewConn(t, &eventstreaming.Integration{})
+	oldKey, err := crypt.GenerateKey()
+	require.NoError(t, err)
+	oldEnc, err := crypt.NewFieldEncrypt(oldKey)
+	require.NoError(t, err)
+
+	oldRepo := eventstreaming.NewRepository(conn, oldEnc)
+	oldItem, err := oldRepo.Create(context.Background(), &eventstreaming.Integration{
+		AccountID: "acc-1",
+		Name:      "Rotated Sink",
+		Platform:  eventstreaming.PlatformDatadog,
+		Enabled:   true,
+		Config:    map[string]string{"api_key": "old-secret", "site": "datadoghq.com"},
+	})
+	require.NoError(t, err)
+
+	// Boot manager with a rotated encryption key.
+	newKey, err := crypt.GenerateKey()
+	require.NoError(t, err)
+	newEnc, err := crypt.NewFieldEncrypt(newKey)
+	require.NoError(t, err)
+	newRepo := eventstreaming.NewRepository(conn, newEnc)
+
+	sqlStore, err := store.NewSqliteStore(context.Background(), t.TempDir(), nil, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlStore.Close(context.Background()) })
+	require.NoError(t, sqlStore.SaveUsers(context.Background(), []*types.User{
+		{Id: testAdminUserID, AccountID: testAccountID, Role: types.UserRoleAdmin},
+	}))
+
+	mgr := NewManager(newRepo, &recordingSink{}, nil, permissions.NewManager(sqlStore), eventstreaming.ValidationOptions{})
+	router := mux.NewRouter()
+	RegisterEndpoints(router.PathPrefix("/api").Subrouter(), mgr)
+	env := &testEnv{router: router, repo: newRepo, manager: mgr}
+
+	// GET list must NOT return 500.
+	rec := env.doRequest(t, testAccountID, testAdminUserID, http.MethodGet, "/api/integrations/event-streaming", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var items []eventstreaming.IntegrationResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &items))
+	require.Len(t, items, 1)
+	assert.Equal(t, "Rotated Sink", items[0].Name)
+	assert.Empty(t, items[0].Config)
+
+	itemPath := fmt.Sprintf("/api/integrations/event-streaming/%d", oldItem.ID)
+
+	// Re-enabling without fresh config is rejected with 400.
+	rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodPut, itemPath, map[string]any{
+		"enabled": true,
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Disabling without config succeeds.
+	rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodPut, itemPath, map[string]any{
+		"enabled": false,
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// Overwriting with complete fresh config recovers the row cleanly.
+	rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodPut, itemPath, map[string]any{
+		"name":    "Recovered Sink",
+		"enabled": true,
+		"config":  map[string]string{"api_key": "fresh-key", "site": "datadoghq.eu"},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	recovered, err := newRepo.Get(context.Background(), testAccountID, oldItem.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "fresh-key", recovered.Config["api_key"])
+
+	// DELETE also succeeds on an undecryptable row without decrypting it.
+	oldItem2, err := oldRepo.Create(context.Background(), &eventstreaming.Integration{
+		AccountID: "acc-1",
+		Platform:  eventstreaming.PlatformGenericHTTP,
+		Enabled:   true,
+		Config:    map[string]string{"url": "https://old.example.com/hook"},
+	})
+	require.NoError(t, err)
+	rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodDelete, fmt.Sprintf("/api/integrations/event-streaming/%d", oldItem2.ID), nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}

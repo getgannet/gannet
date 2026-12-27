@@ -142,7 +142,31 @@ func (w *Worker) runIngest() {
 		flush(flushCtx)
 	}
 
+	drain := func() {
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), w.cfg.ShutdownTimeout)
+		defer drainCancel()
+		for drainCtx.Err() == nil {
+			select {
+			case raw := <-w.queue:
+				batch = append(batch, raw)
+				if len(batch) >= w.cfg.BatchSize {
+					flush(drainCtx)
+				}
+			default:
+				flush(drainCtx)
+				return
+			}
+		}
+	}
+
 	for {
+		select {
+		case <-w.stopCh:
+			drain()
+			return
+		default:
+		}
+
 		select {
 		case raw := <-w.queue:
 			batch = append(batch, raw)
@@ -152,20 +176,7 @@ func (w *Worker) runIngest() {
 		case <-ticker.C:
 			flushWithBudget()
 		case <-w.stopCh:
-			drainCtx, drainCancel := context.WithTimeout(context.Background(), w.cfg.ShutdownTimeout)
-			defer drainCancel()
-			for drainCtx.Err() == nil {
-				select {
-				case raw := <-w.queue:
-					batch = append(batch, raw)
-					if len(batch) >= w.cfg.BatchSize {
-						flush(drainCtx)
-					}
-				default:
-					flush(drainCtx)
-					return
-				}
-			}
+			drain()
 			return
 		}
 	}

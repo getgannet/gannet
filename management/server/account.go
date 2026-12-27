@@ -121,6 +121,9 @@ type DefaultAccountManager struct {
 
 	eventHooksMu sync.RWMutex
 	eventHooks   []func(*activity.Event)
+
+	groupMembershipHooksMu sync.RWMutex
+	groupMembershipHooks   []func(ctx context.Context, accountID, groupID string)
 }
 
 var _ account.Manager = (*DefaultAccountManager)(nil)

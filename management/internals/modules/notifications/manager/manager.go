@@ -91,7 +91,7 @@ func (m *managerImpl) GetChannel(ctx context.Context, accountID, userID string, 
 		return nil, err
 	}
 
-	ch, err := m.repo.Get(ctx, notifications.AccountID(accountID), channelID)
+	ch, err := m.repo.GetMetadata(ctx, notifications.AccountID(accountID), channelID)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +127,8 @@ func (m *managerImpl) CreateChannel(ctx context.Context, accountID, userID strin
 }
 
 // UpdateChannel updates an existing notification channel while preserving masked
-// or omitted secrets from the stored record.
+// or omitted secrets from the stored record. When the stored record cannot be
+// decrypted, supplying fresh non-masked credentials recovers it cleanly.
 func (m *managerImpl) UpdateChannel(ctx context.Context, accountID, userID string, channel *notifications.Channel) (*notifications.Channel, error) {
 	ctx, err := m.validatePermission(ctx, accountID, userID, operations.Update)
 	if err != nil {
@@ -137,7 +138,7 @@ func (m *managerImpl) UpdateChannel(ctx context.Context, accountID, userID strin
 		return nil, status.Errorf(status.InvalidArgument, "notification channel payload is required")
 	}
 
-	existing, err := m.repo.Get(ctx, notifications.AccountID(accountID), channel.ID)
+	existing, err := m.repo.GetMetadata(ctx, notifications.AccountID(accountID), channel.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -145,8 +146,14 @@ func (m *managerImpl) UpdateChannel(ctx context.Context, accountID, userID strin
 	ch := channel.Copy()
 	ch.AccountID = notifications.AccountID(accountID)
 	ch.CreatedAt = existing.CreatedAt
-	if err := ch.MergeSecretsFrom(existing); err != nil {
-		return nil, status.Errorf(status.InvalidArgument, "%s", err.Error())
+	if existing.ConfigCorrupted {
+		if err := ch.HasMaskedPlaceholders(); err != nil {
+			return nil, status.Errorf(status.InvalidArgument, "%s", err.Error())
+		}
+	} else {
+		if err := ch.MergeSecretsFrom(existing); err != nil {
+			return nil, status.Errorf(status.InvalidArgument, "%s", err.Error())
+		}
 	}
 
 	if err := ch.Validate(m.validationOpts); err != nil {
@@ -164,13 +171,14 @@ func (m *managerImpl) UpdateChannel(ctx context.Context, accountID, userID strin
 }
 
 // DeleteChannel deletes a notification channel belonging to the account.
+// Uses GetMetadata so undecryptable channels can always be deleted cleanly.
 func (m *managerImpl) DeleteChannel(ctx context.Context, accountID, userID string, channelID notifications.ChannelID) error {
 	ctx, err := m.validatePermission(ctx, accountID, userID, operations.Delete)
 	if err != nil {
 		return err
 	}
 
-	existing, err := m.repo.Get(ctx, notifications.AccountID(accountID), channelID)
+	existing, err := m.repo.GetMetadata(ctx, notifications.AccountID(accountID), channelID)
 	if err != nil {
 		return err
 	}

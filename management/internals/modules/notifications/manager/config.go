@@ -16,14 +16,15 @@ import (
 
 // Environment variable names configuring audit notification delivery.
 const (
-	EnvSMTPHost             = "NB_SMTP_HOST"
-	EnvSMTPPort             = "NB_SMTP_PORT"
-	EnvSMTPUsername         = "NB_SMTP_USERNAME"
-	EnvSMTPPassword         = "NB_SMTP_PASSWORD" //nolint:gosec // Environment variable name, not a credential.
-	EnvSMTPFrom             = "NB_SMTP_FROM"
-	EnvSMTPTLS              = "NB_SMTP_TLS"
-	EnvAllowHTTPWebhooks    = "NB_NOTIFICATIONS_ALLOW_HTTP_WEBHOOKS"
-	EnvAllowPrivateWebhooks = "NB_NOTIFICATIONS_ALLOW_PRIVATE_WEBHOOKS"
+	EnvSMTPHost               = "NB_SMTP_HOST"
+	EnvSMTPPort               = "NB_SMTP_PORT"
+	EnvSMTPUsername           = "NB_SMTP_USERNAME"
+	EnvSMTPPassword           = "NB_SMTP_PASSWORD" //nolint:gosec // Environment variable name, not a credential.
+	EnvSMTPFrom               = "NB_SMTP_FROM"
+	EnvSMTPTLS                = "NB_SMTP_TLS"
+	EnvSMTPInsecureSkipVerify = "NB_SMTP_INSECURE_SKIP_VERIFY"
+	EnvAllowHTTPWebhooks      = "NB_NOTIFICATIONS_ALLOW_HTTP_WEBHOOKS"
+	EnvAllowPrivateWebhooks   = "NB_NOTIFICATIONS_ALLOW_PRIVATE_WEBHOOKS"
 
 	defaultSMTPPort        uint16 = 587
 	implicitTLSSMTPPort    uint16 = 465
@@ -40,14 +41,15 @@ const (
 
 // SMTPConfig holds SMTP server settings for email notifications.
 type SMTPConfig struct {
-	Host        string
-	Port        uint16
-	Username    string
-	Password    string
-	From        string
-	TLS         bool
-	ImplicitTLS bool
-	Timeout     time.Duration
+	Host               string
+	Port               uint16
+	Username           string
+	Password           string
+	From               string
+	TLS                bool
+	ImplicitTLS        bool
+	InsecureSkipVerify bool
+	Timeout            time.Duration
 }
 
 // Configured reports whether the minimum SMTP settings are present to send email.
@@ -131,6 +133,12 @@ func ConfigFromEnv(fileSMTP *nbconfig.SMTPConfig) Config {
 	}
 	if tlsEnabled, ok := parseBoolEnv(EnvSMTPTLS); ok {
 		cfg.SMTP.TLS = tlsEnabled
+	}
+	if skipVerify, ok := parseBoolEnv(EnvSMTPInsecureSkipVerify); ok {
+		cfg.SMTP.InsecureSkipVerify = skipVerify
+		if skipVerify {
+			log.Warnf("%s is enabled; SMTP TLS certificate verification is disabled", EnvSMTPInsecureSkipVerify)
+		}
 	}
 	cfg.SMTP.ImplicitTLS = cfg.SMTP.TLS && cfg.SMTP.Port == implicitTLSSMTPPort
 

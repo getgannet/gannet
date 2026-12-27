@@ -176,8 +176,89 @@ func TestSqlRepository_FailClosedWithoutEncryptionKey(t *testing.T) {
 	require.NoError(t, conn.DB(nil).Model(&Integration{}).Where("account_id = ?", "acc-2").Count(&acc2Count).Error)
 	assert.Zero(t, acc2Count, "failed unencrypted Create must not insert a row")
 
-	// Reading with a different key must also fail closed.
+	// Reading with a different key must also fail closed on Get.
 	wrongKeyRepo := NewRepository(conn, newTestFieldEncrypt(t))
 	_, err = wrongKeyRepo.Get(ctx, "acc-1", created.ID)
 	require.Error(t, err)
+}
+
+func TestSqlRepository_NameEventTypesAndUndecryptableRecovery(t *testing.T) {
+	conn := dbtest.NewConn(t, &Integration{})
+	oldEnc := newTestFieldEncrypt(t)
+	newEnc := newTestFieldEncrypt(t)
+	ctx := context.Background()
+
+	oldRepo := NewRepository(conn, oldEnc)
+	oldRow, err := oldRepo.Create(ctx, &Integration{
+		AccountID:  "acc-rot",
+		Name:       "Legacy Datadog",
+		Platform:   PlatformDatadog,
+		Enabled:    true,
+		EventTypes: []EventType{EventTypeActivity},
+		Config:     map[string]string{"api_key": "old-secret", "site": "datadoghq.com"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Legacy Datadog", oldRow.Name)
+	assert.Equal(t, []EventType{EventTypeActivity}, oldRow.EventTypes)
+
+	// Rotate encryption key and create a healthy integration under the new key.
+	newRepo := NewRepository(conn, newEnc)
+	healthyRow, err := newRepo.Create(ctx, &Integration{
+		AccountID:  "acc-rot",
+		Name:       "Fresh Webhook",
+		Platform:   PlatformGenericHTTP,
+		Enabled:    true,
+		EventTypes: []EventType{EventTypeNetworkTraffic},
+		Config:     map[string]string{"url": "https://siem.example.com/events"},
+	})
+	require.NoError(t, err)
+
+	// ListByAccount must NOT 500; corrupted row returns metadata with empty config.
+	listed, err := newRepo.ListByAccount(ctx, "acc-rot")
+	require.NoError(t, err)
+	require.Len(t, listed, 2)
+	assert.Equal(t, oldRow.ID, listed[0].ID)
+	assert.True(t, listed[0].ConfigCorrupted)
+	assert.Empty(t, listed[0].Config)
+	assert.Equal(t, "Legacy Datadog", listed[0].Name)
+	assert.Equal(t, healthyRow.ID, listed[1].ID)
+	assert.False(t, listed[1].ConfigCorrupted)
+	assert.Equal(t, "https://siem.example.com/events", listed[1].Config["url"])
+
+	// ListEnabledByAccount skips undecryptable rows so healthy integrations continue delivering.
+	enabled, err := newRepo.ListEnabledByAccount(ctx, "acc-rot")
+	require.NoError(t, err)
+	require.Len(t, enabled, 1)
+	assert.Equal(t, healthyRow.ID, enabled[0].ID)
+
+	// GetMetadata returns corrupted metadata without failing.
+	meta, err := newRepo.GetMetadata(ctx, "acc-rot", oldRow.ID)
+	require.NoError(t, err)
+	assert.True(t, meta.ConfigCorrupted)
+	assert.Equal(t, "Legacy Datadog", meta.Name)
+
+	// Update with fresh config re-encrypts with the new key and recovers the row.
+	recovered, err := newRepo.Update(ctx, &Integration{
+		ID:         oldRow.ID,
+		AccountID:  "acc-rot",
+		Name:       "Recovered Datadog",
+		Enabled:    true,
+		EventTypes: []EventType{EventTypeActivity, EventTypeNetworkTraffic},
+		Config:     map[string]string{"api_key": "new-secret", "site": "datadoghq.eu"},
+	})
+	require.NoError(t, err)
+	assert.False(t, recovered.ConfigCorrupted)
+	assert.Equal(t, "Recovered Datadog", recovered.Name)
+	assert.Equal(t, "new-secret", recovered.Config["api_key"])
+	assert.Equal(t, []EventType{EventTypeActivity, EventTypeNetworkTraffic}, recovered.EventTypes)
+
+	// Delete succeeds directly even on an undecryptable row.
+	corrupted2, err := oldRepo.Create(ctx, &Integration{
+		AccountID: "acc-rot",
+		Platform:  PlatformGenericHTTP,
+		Enabled:   true,
+		Config:    map[string]string{"url": "https://old.example.com"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, newRepo.Delete(ctx, "acc-rot", corrupted2.ID))
 }

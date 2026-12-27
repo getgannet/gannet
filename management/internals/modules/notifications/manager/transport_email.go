@@ -125,7 +125,12 @@ func (s *EmailSender) sendSMTP(ctx context.Context, from string, recipients []st
 	}
 
 	if s.cfg.Username != "" {
-		auth := smtp.PlainAuth("", s.cfg.Username, s.cfg.Password, s.cfg.Host)
+		var auth smtp.Auth
+		if s.cfg.TLS {
+			auth = smtp.PlainAuth("", s.cfg.Username, s.cfg.Password, s.cfg.Host)
+		} else {
+			auth = newPlainAuthUnencrypted("", s.cfg.Username, s.cfg.Password, s.cfg.Host)
+		}
 		if err := client.Auth(auth); err != nil {
 			return fmt.Errorf("SMTP auth: %w", err)
 		}
@@ -176,12 +181,47 @@ func (s *EmailSender) effectiveTLSConfig() *tls.Config {
 		if cfg.ServerName == "" {
 			cfg.ServerName = s.cfg.Host
 		}
+		if s.cfg.InsecureSkipVerify {
+			cfg.InsecureSkipVerify = true
+		}
 		return cfg
 	}
 	return &tls.Config{
-		ServerName: s.cfg.Host,
-		MinVersion: tls.VersionTLS12,
+		ServerName:         s.cfg.Host,
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: s.cfg.InsecureSkipVerify, //nolint:gosec // Explicitly opt-in via NB_SMTP_INSECURE_SKIP_VERIFY for self-signed LAN relays.
 	}
+}
+
+// plainAuthUnencrypted implements SASL PLAIN (RFC 4616 Section 2) for LAN/Docker
+// relays where the operator explicitly set NB_SMTP_TLS=false, since stdlib
+// smtp.PlainAuth refuses non-localhost connections without TLS.
+type plainAuthUnencrypted struct {
+	identity, username, password, host string
+}
+
+func newPlainAuthUnencrypted(identity, username, password, host string) smtp.Auth {
+	return &plainAuthUnencrypted{
+		identity: identity,
+		username: username,
+		password: password,
+		host:     host,
+	}
+}
+
+func (a *plainAuthUnencrypted) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	if server.Name != a.host {
+		return "", nil, errors.New("wrong host name")
+	}
+	resp := []byte(a.identity + "\x00" + a.username + "\x00" + a.password)
+	return "PLAIN", resp, nil
+}
+
+func (a *plainAuthUnencrypted) Next(_ []byte, more bool) ([]byte, error) {
+	if more {
+		return nil, errors.New("unexpected server challenge")
+	}
+	return nil, nil
 }
 
 func classifySMTPError(err error) error {

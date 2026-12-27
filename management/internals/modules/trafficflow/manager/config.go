@@ -199,11 +199,28 @@ func deriveReceiverURL(serverCfg *nbconfig.Config, mgmtPort int) string {
 		return fmt.Sprintf("https://%s", net.JoinHostPort(serverCfg.HttpConfig.LetsEncryptDomain, strconv.Itoa(port)))
 	}
 	if serverCfg.EmbeddedIdP != nil && serverCfg.EmbeddedIdP.Enabled && serverCfg.EmbeddedIdP.Issuer != "" {
-		if u, err := url.Parse(serverCfg.EmbeddedIdP.Issuer); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
-			return fmt.Sprintf("%s://%s", u.Scheme, u.Host)
+		if base := originFromHTTPURL(serverCfg.EmbeddedIdP.Issuer); base != "" {
+			return base
+		}
+	}
+	if serverCfg.HttpConfig != nil && serverCfg.HttpConfig.AuthCallbackURL != "" {
+		if base := originFromHTTPURL(serverCfg.HttpConfig.AuthCallbackURL); base != "" {
+			return base
 		}
 	}
 	return ""
+}
+
+func originFromHTTPURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Hostname() == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s://%s", scheme, u.Host)
 }
 
 // normalizeReceiverURL validates that rawURL uses http or https with a non-empty host and

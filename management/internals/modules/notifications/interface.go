@@ -31,6 +31,7 @@ type Repository interface {
 	ListByAccount(ctx context.Context, accountID AccountID) ([]*Channel, error)
 	ListEnabledByAccount(ctx context.Context, accountID AccountID) ([]*Channel, error)
 	Get(ctx context.Context, accountID AccountID, channelID ChannelID) (*Channel, error)
+	GetMetadata(ctx context.Context, accountID AccountID, channelID ChannelID) (*Channel, error)
 	Create(ctx context.Context, channel *Channel) error
 	Update(ctx context.Context, channel *Channel) error
 	Delete(ctx context.Context, accountID AccountID, channelID ChannelID) error

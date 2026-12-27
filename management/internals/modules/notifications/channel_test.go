@@ -443,3 +443,32 @@ func TestChannelRequestJSONRoundTrip(t *testing.T) {
 	assert.NotContains(t, string(raw), "Bearer tok")
 	assert.Contains(t, string(raw), "Bearer ****")
 }
+
+func TestChannelMasking_NonSecretHeadersUnmaskedAndURLUpdateAllowed(t *testing.T) {
+	stored := &Channel{
+		ID:      "ch-nonsec",
+		Type:    ChannelTypeWebhook,
+		Enabled: true,
+		Target: &ChannelTarget{
+			Webhook: &WebhookTarget{
+				URL: "https://hooks.example.com/old",
+				Headers: map[string]string{
+					"X-Team":       "security",
+					"Content-Type": "application/json",
+				},
+			},
+		},
+	}
+
+	masked := stored.MaskedCopy()
+	require.NotNil(t, masked.Target.Webhook)
+	assert.Equal(t, "security", masked.Target.Webhook.Headers["X-Team"])
+	assert.Equal(t, "application/json", masked.Target.Webhook.Headers["Content-Type"])
+
+	// Changing URL when only non-secret headers exist must succeed cleanly.
+	update := masked.Copy()
+	update.Target.Webhook.URL = "https://hooks.example.com/new"
+	require.NoError(t, update.MergeSecretsFrom(stored))
+	assert.Equal(t, "https://hooks.example.com/new", update.Target.Webhook.URL)
+	assert.Equal(t, "security", update.Target.Webhook.Headers["X-Team"])
+}

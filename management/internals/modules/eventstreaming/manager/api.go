@@ -10,7 +10,6 @@ import (
 
 	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
 	nbcontext "github.com/netbirdio/netbird/management/server/context"
-	"github.com/netbirdio/netbird/shared/management/http/api"
 	"github.com/netbirdio/netbird/shared/management/http/util"
 	"github.com/netbirdio/netbird/shared/management/status"
 )
@@ -20,6 +19,14 @@ const (
 	dashboardPathPrefix = "/integrations/event-streaming"
 	maxRequestBodyBytes = 128 << 10 // 128 KiB
 )
+
+type integrationRequest struct {
+	Name       *string                     `json:"name,omitempty"`
+	Platform   eventstreaming.Platform     `json:"platform"`
+	Enabled    *bool                       `json:"enabled,omitempty"`
+	EventTypes *[]eventstreaming.EventType `json:"event_types,omitempty"`
+	Config     map[string]string           `json:"config,omitempty"`
+}
 
 type handler struct {
 	manager eventstreaming.Manager
@@ -52,9 +59,9 @@ func (h *handler) listIntegrations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := make([]*api.IntegrationResponse, 0, len(items))
+	resp := make([]*eventstreaming.IntegrationResponse, 0, len(items))
 	for _, item := range items {
-		resp = append(resp, item.ToAPIResponse())
+		resp = append(resp, item.ToHTTPResponse())
 	}
 	util.WriteJSONObject(r.Context(), w, resp)
 }
@@ -77,7 +84,7 @@ func (h *handler) getIntegration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	util.WriteJSONObject(r.Context(), w, item.ToAPIResponse())
+	util.WriteJSONObject(r.Context(), w, item.ToHTTPResponse())
 }
 
 func (h *handler) createIntegration(w http.ResponseWriter, r *http.Request) {
@@ -92,20 +99,41 @@ func (h *handler) createIntegration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var name string
+	if req.Name != nil {
+		name = *req.Name
+	}
+	var enabled bool
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	var eventTypes []eventstreaming.EventType
+	if req.EventTypes != nil {
+		if len(*req.EventTypes) == 0 {
+			util.WriteError(r.Context(), status.Errorf(status.BadRequest, "event_types must contain at least one event type"), w)
+			return
+		}
+		eventTypes = *req.EventTypes
+	}
+
 	created, err := h.manager.CreateIntegration(
 		r.Context(),
 		userAuth.AccountId,
 		userAuth.UserId,
-		eventstreaming.Platform(req.Platform),
-		req.Config,
-		req.Enabled,
+		eventstreaming.CreateIntegrationInput{
+			Name:       name,
+			Platform:   req.Platform,
+			Enabled:    enabled,
+			EventTypes: eventTypes,
+			Config:     req.Config,
+		},
 	)
 	if err != nil {
 		util.WriteError(r.Context(), err, w)
 		return
 	}
 
-	util.WriteJSONObject(r.Context(), w, created.ToAPIResponse())
+	util.WriteJSONObject(r.Context(), w, created.ToHTTPResponse())
 }
 
 func (h *handler) updateIntegration(w http.ResponseWriter, r *http.Request) {
@@ -130,15 +158,19 @@ func (h *handler) updateIntegration(w http.ResponseWriter, r *http.Request) {
 		userAuth.AccountId,
 		userAuth.UserId,
 		id,
-		req.Config,
-		req.Enabled,
+		eventstreaming.UpdateIntegrationInput{
+			Name:       req.Name,
+			Enabled:    req.Enabled,
+			EventTypes: req.EventTypes,
+			Config:     req.Config,
+		},
 	)
 	if err != nil {
 		util.WriteError(r.Context(), err, w)
 		return
 	}
 
-	util.WriteJSONObject(r.Context(), w, updated.ToAPIResponse())
+	util.WriteJSONObject(r.Context(), w, updated.ToHTTPResponse())
 }
 
 func (h *handler) deleteIntegration(w http.ResponseWriter, r *http.Request) {
@@ -161,17 +193,17 @@ func (h *handler) deleteIntegration(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSONObject(r.Context(), w, util.EmptyObject{})
 }
 
-func decodeIntegrationRequest(w http.ResponseWriter, r *http.Request) (api.CreateIntegrationRequest, bool) {
+func decodeIntegrationRequest(w http.ResponseWriter, r *http.Request) (integrationRequest, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	var req api.CreateIntegrationRequest
+	var req integrationRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			util.WriteErrorResponse("request body too large", http.StatusRequestEntityTooLarge, w)
-			return api.CreateIntegrationRequest{}, false
+			return integrationRequest{}, false
 		}
 		util.WriteErrorResponse("couldn't parse JSON request", http.StatusBadRequest, w)
-		return api.CreateIntegrationRequest{}, false
+		return integrationRequest{}, false
 	}
 	return req, true
 }

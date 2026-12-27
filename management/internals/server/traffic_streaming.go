@@ -1,11 +1,19 @@
 package server
 
 import (
+	"context"
+	"time"
+
 	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
 	"github.com/netbirdio/netbird/management/internals/modules/trafficflow"
+	"github.com/netbirdio/netbird/management/server/activity"
+	"github.com/netbirdio/netbird/management/server/store"
 )
 
-const trafficStreamActivityCode = "network.traffic"
+const (
+	trafficStreamActivityCode   = eventstreaming.NetworkTrafficActivityCode
+	auditInitiatorLookupTimeout = 2 * time.Second
+)
 
 // trafficEventToStreamEvent converts a persisted TrafficEvent into the canonical
 // StreamEvent payload delivered by the shared event streaming dispatcher.
@@ -83,6 +91,7 @@ func trafficEventToStreamEvent(event *trafficflow.TrafficEvent) (eventstreaming.
 		InitiatorEmail: event.UserEmail,
 		TargetID:       event.DestinationID,
 		Meta:           meta,
+		EventType:      eventstreaming.EventTypeNetworkTraffic,
 	}, true
 }
 
@@ -96,5 +105,53 @@ func forwardTrafficEventToStreaming(dispatcher *eventstreaming.Dispatcher) traff
 			return
 		}
 		dispatcher.EnqueueStreamEvent(streamEvent)
+	}
+}
+
+// forwardAuditEventToStreaming forwards persisted audit events received from
+// DefaultAccountManager's event hook (which preserves unstripped Meta such as
+// deleted-user email and name) to the event streaming dispatcher, enriching
+// initiator name and email from st when missing.
+func forwardAuditEventToStreaming(dispatcher *eventstreaming.Dispatcher, st store.Store) func(*activity.Event) {
+	return func(event *activity.Event) {
+		if dispatcher == nil || event == nil || event.AccountID == "" {
+			return
+		}
+		enriched := event.Copy()
+		enrichAuditEventInitiator(enriched, st)
+		dispatcher.Enqueue(enriched)
+	}
+}
+
+func enrichAuditEventInitiator(event *activity.Event, st store.Store) {
+	if event == nil || st == nil {
+		return
+	}
+	if event.InitiatorName != "" && event.InitiatorEmail != "" {
+		return
+	}
+	if event.InitiatorID == "" ||
+		event.InitiatorID == activity.SystemInitiator ||
+		event.InitiatorID == event.AccountID ||
+		event.Activity == activity.PeerAddedWithSetupKey {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), auditInitiatorLookupTimeout)
+	defer cancel()
+
+	user, err := st.GetUserByUserID(ctx, store.LockingStrengthNone, event.InitiatorID)
+	if err != nil || user == nil {
+		return
+	}
+	if event.InitiatorName == "" {
+		if user.Name != "" {
+			event.InitiatorName = user.Name
+		} else if user.IsServiceUser && user.ServiceUserName != "" {
+			event.InitiatorName = user.ServiceUserName
+		}
+	}
+	if event.InitiatorEmail == "" && user.Email != "" {
+		event.InitiatorEmail = user.Email
 	}
 }

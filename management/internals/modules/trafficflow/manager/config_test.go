@@ -77,6 +77,35 @@ func TestConfigFromEnv_EmbeddedIdPFallbackAndInvalidURL(t *testing.T) {
 		assert.Equal(t, "https://netbird.internal:8443", cfg.ReceiverURL)
 	})
 
+	t.Run("AuthCallbackURL fallback when LetsEncryptDomain empty and EmbeddedIdP disabled", func(t *testing.T) {
+		t.Setenv(EnvFlowReceiverURL, "")
+		serverCfg := &nbconfig.Config{
+			HttpConfig: &nbconfig.HttpServerConfig{
+				AuthCallbackURL: "https://netbird.corp.local/auth/callback?foo=bar",
+			},
+		}
+		cfg := ConfigFromEnv(serverCfg, 80)
+		assert.Equal(t, "https://netbird.corp.local:443", cfg.ReceiverURL)
+	})
+
+	t.Run("AuthCallbackURL preserves explicit port and ignores invalid schemes", func(t *testing.T) {
+		t.Setenv(EnvFlowReceiverURL, "")
+		serverCfg := &nbconfig.Config{
+			HttpConfig: &nbconfig.HttpServerConfig{
+				AuthCallbackURL: "https://netbird.corp.local:8443/callback",
+			},
+		}
+		cfg := ConfigFromEnv(serverCfg, 80)
+		assert.Equal(t, "https://netbird.corp.local:8443", cfg.ReceiverURL)
+
+		badCfg := &nbconfig.Config{
+			HttpConfig: &nbconfig.HttpServerConfig{
+				AuthCallbackURL: "javascript:alert(1)",
+			},
+		}
+		assert.Empty(t, ConfigFromEnv(badCfg, 80).ReceiverURL)
+	})
+
 	t.Run("unsupported URL scheme rejected fail-closed", func(t *testing.T) {
 		t.Setenv(EnvFlowReceiverURL, "ftp://bad.example.com:21")
 		cfg := ConfigFromEnv(&nbconfig.Config{}, 80)

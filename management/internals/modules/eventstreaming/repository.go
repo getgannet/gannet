@@ -43,10 +43,10 @@ func (r *sqlRepository) ListByAccount(ctx context.Context, accountID string) ([]
 		Find(&records).Error
 	if err != nil {
 		log.WithContext(ctx).WithField("account_id", accountID).Errorf("list event streaming integrations: %v", err)
-		return nil, status.Errorf(status.Internal, "failed to list event streaming integrations")
+		return nil, status.Errorf(status.Internal, "list event streaming integrations")
 	}
 
-	return r.decryptAll(ctx, records)
+	return r.decryptAllGracefully(ctx, records, false), nil
 }
 
 func (r *sqlRepository) ListEnabledByAccount(ctx context.Context, accountID string) ([]*Integration, error) {
@@ -57,13 +57,46 @@ func (r *sqlRepository) ListEnabledByAccount(ctx context.Context, accountID stri
 		Find(&records).Error
 	if err != nil {
 		log.WithContext(ctx).WithField("account_id", accountID).Errorf("list enabled event streaming integrations: %v", err)
-		return nil, status.Errorf(status.Internal, "failed to list enabled event streaming integrations")
+		return nil, status.Errorf(status.Internal, "list enabled event streaming integrations")
 	}
 
-	return r.decryptAll(ctx, records)
+	return r.decryptAllGracefully(ctx, records, true), nil
 }
 
 func (r *sqlRepository) Get(ctx context.Context, accountID string, id IntegrationID) (*Integration, error) {
+	record, err := r.getRaw(ctx, accountID, id)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := r.populateDecryptedConfig(record); err != nil {
+		log.WithContext(ctx).WithFields(log.Fields{
+			"account_id":     accountID,
+			"integration_id": id,
+		}).Errorf("decrypt event streaming integration config: %v", err)
+		return nil, status.Errorf(status.Internal, "load event streaming integration")
+	}
+	return record, nil
+}
+
+func (r *sqlRepository) GetMetadata(ctx context.Context, accountID string, id IntegrationID) (*Integration, error) {
+	record, err := r.getRaw(ctx, accountID, id)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := r.populateDecryptedConfig(record); err != nil {
+		log.WithContext(ctx).WithFields(log.Fields{
+			"account_id":     accountID,
+			"integration_id": id,
+		}).Errorf("decrypt event streaming integration config (returning metadata only): %v", err)
+		record.Config = map[string]string{}
+		record.ConfigCorrupted = true
+	}
+	return record, nil
+}
+
+func (r *sqlRepository) getRaw(ctx context.Context, accountID string, id IntegrationID) (*Integration, error) {
 	var record Integration
 	err := r.db.WithContext(ctx).
 		Where("account_id = ? AND id = ?", accountID, id).
@@ -76,15 +109,7 @@ func (r *sqlRepository) Get(ctx context.Context, accountID string, id Integratio
 			"account_id":     accountID,
 			"integration_id": id,
 		}).Errorf("get event streaming integration: %v", err)
-		return nil, status.Errorf(status.Internal, "failed to get event streaming integration")
-	}
-
-	if err := r.populateDecryptedConfig(&record); err != nil {
-		log.WithContext(ctx).WithFields(log.Fields{
-			"account_id":     accountID,
-			"integration_id": id,
-		}).Errorf("decrypt event streaming integration config: %v", err)
-		return nil, status.Errorf(status.Internal, "failed to load event streaming integration")
+		return nil, status.Errorf(status.Internal, "get event streaming integration")
 	}
 	return &record, nil
 }
@@ -94,20 +119,23 @@ func (r *sqlRepository) Create(ctx context.Context, integration *Integration) (*
 	encrypted, err := r.encryptConfig(integration.Config)
 	if err != nil {
 		log.WithContext(ctx).WithField("account_id", integration.AccountID).Errorf("encrypt event streaming integration config: %v", err)
-		return nil, status.Errorf(status.Internal, "failed to encrypt event streaming integration config")
+		return nil, status.Errorf(status.Internal, "encrypt event streaming integration config")
 	}
 
+	eventTypes := integration.EffectiveEventTypes()
 	record := &Integration{
 		AccountID:       integration.AccountID,
+		Name:            integration.Name,
 		Platform:        integration.Platform,
 		Enabled:         integration.Enabled,
+		EventTypes:      eventTypes,
 		EncryptedConfig: encrypted,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
 	if err := r.db.WithContext(ctx).Create(record).Error; err != nil {
 		log.WithContext(ctx).WithField("account_id", integration.AccountID).Errorf("create event streaming integration: %v", err)
-		return nil, status.Errorf(status.Internal, "failed to create event streaming integration")
+		return nil, status.Errorf(status.Internal, "create event streaming integration")
 	}
 
 	record.Config = maps.Clone(integration.Config)
@@ -125,30 +153,60 @@ func (r *sqlRepository) Update(ctx context.Context, integration *Integration) (*
 			"account_id":     integration.AccountID,
 			"integration_id": integration.ID,
 		}).Errorf("encrypt event streaming integration config: %v", err)
-		return nil, status.Errorf(status.Internal, "failed to encrypt event streaming integration config")
+		return nil, status.Errorf(status.Internal, "encrypt event streaming integration config")
 	}
 
-	updates := map[string]any{
-		"enabled":    integration.Enabled,
-		"config":     encrypted,
-		"updated_at": now,
+	row := &Integration{
+		Name:            integration.Name,
+		Enabled:         integration.Enabled,
+		EventTypes:      integration.EffectiveEventTypes(),
+		EncryptedConfig: encrypted,
+		UpdatedAt:       now,
 	}
 	result := r.db.WithContext(ctx).
 		Model(&Integration{}).
 		Where("account_id = ? AND id = ?", integration.AccountID, integration.ID).
-		Updates(updates)
+		Select("name", "enabled", "event_types", "config", "updated_at").
+		Updates(row)
 	if result.Error != nil {
 		log.WithContext(ctx).WithFields(log.Fields{
 			"account_id":     integration.AccountID,
 			"integration_id": integration.ID,
 		}).Errorf("update event streaming integration: %v", result.Error)
-		return nil, status.Errorf(status.Internal, "failed to update event streaming integration")
+		return nil, status.Errorf(status.Internal, "update event streaming integration")
 	}
 	if result.RowsAffected == 0 {
 		return nil, NewNotFoundError(integration.ID)
 	}
 
 	return r.Get(ctx, integration.AccountID, integration.ID)
+}
+
+func (r *sqlRepository) UpdateMetadata(ctx context.Context, integration *Integration) (*Integration, error) {
+	now := time.Now().UTC()
+	row := &Integration{
+		Name:       integration.Name,
+		Enabled:    integration.Enabled,
+		EventTypes: integration.EffectiveEventTypes(),
+		UpdatedAt:  now,
+	}
+	result := r.db.WithContext(ctx).
+		Model(&Integration{}).
+		Where("account_id = ? AND id = ?", integration.AccountID, integration.ID).
+		Select("name", "enabled", "event_types", "updated_at").
+		Updates(row)
+	if result.Error != nil {
+		log.WithContext(ctx).WithFields(log.Fields{
+			"account_id":     integration.AccountID,
+			"integration_id": integration.ID,
+		}).Errorf("update event streaming integration metadata: %v", result.Error)
+		return nil, status.Errorf(status.Internal, "update event streaming integration")
+	}
+	if result.RowsAffected == 0 {
+		return nil, NewNotFoundError(integration.ID)
+	}
+
+	return r.GetMetadata(ctx, integration.AccountID, integration.ID)
 }
 
 func (r *sqlRepository) Delete(ctx context.Context, accountID string, id IntegrationID) error {
@@ -176,17 +234,23 @@ func (r *sqlRepository) DeleteByAccount(ctx context.Context, accountID string) e
 	return nil
 }
 
-func (r *sqlRepository) decryptAll(ctx context.Context, records []*Integration) ([]*Integration, error) {
+func (r *sqlRepository) decryptAllGracefully(ctx context.Context, records []*Integration, skipCorrupted bool) []*Integration {
+	result := make([]*Integration, 0, len(records))
 	for _, rec := range records {
 		if err := r.populateDecryptedConfig(rec); err != nil {
 			log.WithContext(ctx).WithFields(log.Fields{
 				"account_id":     rec.AccountID,
 				"integration_id": rec.ID,
 			}).Errorf("decrypt event streaming integration config: %v", err)
-			return nil, status.Errorf(status.Internal, "failed to load event streaming integrations")
+			if skipCorrupted {
+				continue
+			}
+			rec.Config = map[string]string{}
+			rec.ConfigCorrupted = true
 		}
+		result = append(result, rec)
 	}
-	return records, nil
+	return result
 }
 
 func (r *sqlRepository) encryptConfig(cfg map[string]string) (string, error) {

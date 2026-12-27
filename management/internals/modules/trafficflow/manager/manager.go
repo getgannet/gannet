@@ -59,7 +59,7 @@ func NewManager(
 
 	enricher := NewEnricher(st, geo, cfg.EnricherTTL)
 	worker := NewWorker(repo, enricher, cfg)
-	extraMgr := newExtraSettingsManager(repo)
+	extraMgr := newExtraSettingsManager(repo, cfg.ReceiverURL)
 	grpcSrv := NewGRPCServer(signer, repo, st, worker)
 
 	return &managerImpl{
@@ -156,6 +156,10 @@ func (m *managerImpl) AddEventHook(hook trafficflow.EventHook) {
 
 func (m *managerImpl) SetOnFlowSettingsChanged(fn func(ctx context.Context, accountID string)) {
 	m.extraSettings.SetOnChanged(fn)
+}
+
+func (m *managerImpl) NotifyFlowGroupMembershipChanged(ctx context.Context, accountID, groupID string) {
+	m.extraSettings.NotifyFlowGroupMembershipChanged(ctx, accountID, groupID)
 }
 
 func (m *managerImpl) DeleteAccountData(ctx context.Context, accountID string) error {

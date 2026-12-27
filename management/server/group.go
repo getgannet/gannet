@@ -143,6 +143,7 @@ func (am *DefaultAccountManager) UpdateGroup(ctx context.Context, accountID, use
 	var eventsToStore []func()
 	var snap *affectedpeers.Snapshot
 	var unchanged bool
+	var membershipChanged bool
 	change := affectedpeers.Change{ChangedGroupIDs: []string{newGroup.ID}}
 
 	err = am.Store.ExecuteInTransaction(ctx, func(transaction store.Store) error {
@@ -174,6 +175,7 @@ func (am *DefaultAccountManager) UpdateGroup(ctx context.Context, accountID, use
 
 		peersToAdd := util.Difference(newGroup.Peers, oldGroup.Peers)
 		peersToRemove := util.Difference(oldGroup.Peers, newGroup.Peers)
+		membershipChanged = len(peersToAdd) > 0 || len(peersToRemove) > 0
 		if err = syncGroupMembership(ctx, transaction, accountID, newGroup.ID, peersToAdd, peersToRemove); err != nil {
 			return err
 		}
@@ -220,6 +222,9 @@ func (am *DefaultAccountManager) UpdateGroup(ctx context.Context, accountID, use
 	}
 
 	am.ExpandAndUpdateAffected(ctx, accountID, snap, change, types.UpdateReason{Resource: types.UpdateResourceGroup, Operation: types.UpdateOperationUpdate})
+	if membershipChanged {
+		am.notifyFlowGroupMembershipChanged(ctx, accountID, newGroup.ID)
+	}
 
 	return nil
 }
@@ -709,6 +714,7 @@ func (am *DefaultAccountManager) GroupAddPeer(ctx context.Context, accountID, gr
 	}
 
 	am.ExpandAndUpdateAffected(ctx, accountID, snap, change, types.UpdateReason{Resource: types.UpdateResourceGroup, Operation: types.UpdateOperationUpdate})
+	am.notifyFlowGroupMembershipChanged(ctx, accountID, groupID)
 
 	return nil
 }
@@ -782,8 +788,29 @@ func (am *DefaultAccountManager) GroupDeletePeer(ctx context.Context, accountID,
 	}
 
 	am.ExpandAndUpdateAffected(ctx, accountID, snap, change, types.UpdateReason{Resource: types.UpdateResourceGroup, Operation: types.UpdateOperationUpdate})
+	am.notifyFlowGroupMembershipChanged(ctx, accountID, groupID)
 
 	return nil
+}
+
+// AddGroupMembershipHook registers a listener invoked after a group's peer membership changes.
+// Panics if hook is nil so startup wiring bugs surface immediately.
+func (am *DefaultAccountManager) AddGroupMembershipHook(hook func(ctx context.Context, accountID, groupID string)) {
+	if hook == nil {
+		panic("nil group membership hook")
+	}
+	am.groupMembershipHooksMu.Lock()
+	defer am.groupMembershipHooksMu.Unlock()
+	am.groupMembershipHooks = append(am.groupMembershipHooks, hook)
+}
+
+func (am *DefaultAccountManager) notifyFlowGroupMembershipChanged(ctx context.Context, accountID, groupID string) {
+	am.groupMembershipHooksMu.RLock()
+	hooks := slices.Clone(am.groupMembershipHooks)
+	am.groupMembershipHooksMu.RUnlock()
+	for _, hook := range hooks {
+		hook(ctx, accountID, groupID)
+	}
 }
 
 // GroupDeleteResource removes resource from the group
