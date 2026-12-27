@@ -19,21 +19,32 @@ import (
 const defaultDeleteBatchSize = 5000
 
 type sqlRepository struct {
-	db              *gorm.DB
+	settingsDB      *gorm.DB
+	eventsDB        *gorm.DB
 	deleteBatchSize int
 }
 
 // NewRepository returns a SQLite and PostgreSQL compatible traffic-flow repository backed by conn.
 func NewRepository(conn *db.Conn) trafficflow.Repository {
+	return NewSplitRepository(conn, conn)
+}
+
+// NewSplitRepository returns a traffic-flow repository that stores flow_settings on settingsConn
+// and high-volume network_traffic_events on eventsConn. If eventsConn is nil, settingsConn is used for both.
+func NewSplitRepository(settingsConn, eventsConn *db.Conn) trafficflow.Repository {
+	if eventsConn == nil {
+		eventsConn = settingsConn
+	}
 	return &sqlRepository{
-		db:              conn.DB(nil),
+		settingsDB:      settingsConn.DB(nil),
+		eventsDB:        eventsConn.DB(nil),
 		deleteBatchSize: defaultDeleteBatchSize,
 	}
 }
 
 func (r *sqlRepository) GetFlowSettings(ctx context.Context, accountID trafficflow.AccountID) (*trafficflow.FlowSettings, error) {
 	var fs trafficflow.FlowSettings
-	err := r.db.WithContext(ctx).
+	err := r.settingsDB.WithContext(ctx).
 		Where("account_id = ?", accountID).
 		Take(&fs).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -62,7 +73,7 @@ func (r *sqlRepository) SaveFlowSettings(ctx context.Context, settings *trafficf
 	}
 	row.UpdatedAt = time.Now().UTC()
 
-	if err := r.db.WithContext(ctx).
+	if err := r.settingsDB.WithContext(ctx).
 		Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "account_id"}},
 			UpdateAll: true,
@@ -75,7 +86,7 @@ func (r *sqlRepository) SaveFlowSettings(ctx context.Context, settings *trafficf
 }
 
 func (r *sqlRepository) DeleteFlowSettingsByAccount(ctx context.Context, accountID trafficflow.AccountID) error {
-	if err := r.db.WithContext(ctx).
+	if err := r.settingsDB.WithContext(ctx).
 		Where("account_id = ?", accountID).
 		Delete(&trafficflow.FlowSettings{}).Error; err != nil {
 		return fmt.Errorf("delete flow settings for account %s: %w", accountID, err)
@@ -87,7 +98,7 @@ func (r *sqlRepository) CreateBatch(ctx context.Context, events []*trafficflow.T
 	if len(events) == 0 {
 		return nil
 	}
-	if err := r.db.WithContext(ctx).
+	if err := r.eventsDB.WithContext(ctx).
 		Clauses(clause.OnConflict{DoNothing: true}).
 		CreateInBatches(events, 100).Error; err != nil {
 		return fmt.Errorf("insert traffic events batch (count=%d): %w", len(events), err)
@@ -110,7 +121,7 @@ func (r *sqlRepository) ListByAccount(ctx context.Context, accountID trafficflow
 	}
 
 	base := applyTrafficEventFilters(
-		r.db.WithContext(ctx).Model(&trafficflow.TrafficEvent{}).Where("account_id = ?", accountID),
+		r.eventsDB.WithContext(ctx).Model(&trafficflow.TrafficEvent{}).Where("account_id = ?", accountID),
 		filter,
 	)
 
@@ -121,7 +132,7 @@ func (r *sqlRepository) ListByAccount(ctx context.Context, accountID trafficflow
 	}
 
 	query := applyTrafficEventFilters(
-		r.db.WithContext(ctx).Where("account_id = ?", accountID),
+		r.eventsDB.WithContext(ctx).Where("account_id = ?", accountID),
 		filter,
 	)
 
@@ -150,14 +161,14 @@ func (r *sqlRepository) DeleteOlderThan(ctx context.Context, cutoff time.Time) (
 			return totalDeleted, err
 		}
 
-		subQuery := r.db.WithContext(ctx).
+		subQuery := r.eventsDB.WithContext(ctx).
 			Model(&trafficflow.TrafficEvent{}).
 			Select("id").
 			Where("timestamp < ?", cutoff.UTC()).
 			Order("timestamp ASC").
 			Limit(r.deleteBatchSize)
 
-		res := r.db.WithContext(ctx).
+		res := r.eventsDB.WithContext(ctx).
 			Where("id IN (?)", subQuery).
 			Delete(&trafficflow.TrafficEvent{})
 		if res.Error != nil {
@@ -172,7 +183,7 @@ func (r *sqlRepository) DeleteOlderThan(ctx context.Context, cutoff time.Time) (
 }
 
 func (r *sqlRepository) DeleteEventsByAccount(ctx context.Context, accountID trafficflow.AccountID) error {
-	if err := r.db.WithContext(ctx).
+	if err := r.eventsDB.WithContext(ctx).
 		Where("account_id = ?", accountID).
 		Delete(&trafficflow.TrafficEvent{}).Error; err != nil {
 		return fmt.Errorf("delete traffic events for account %s: %w", accountID, err)

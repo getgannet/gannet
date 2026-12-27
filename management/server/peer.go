@@ -1946,8 +1946,11 @@ func deletePeers(ctx context.Context, am *DefaultAccountManager, transaction sto
 	var peerDeletedEvents []func()
 
 	dnsDomain := am.networkMapController.GetDNSDomain(settings)
+	routingCtx := loadRoutingPeerContext(ctx, transaction, accountID, len(peers) > 0)
 
 	for _, peer := range peers {
+		isRoutingPeer := routingCtx.isRoutingPeer(ctx, transaction, accountID, peer.ID)
+
 		if err := transaction.RemovePeerFromAllGroups(ctx, peer.ID); err != nil {
 			return nil, fmt.Errorf("failed to remove peer %s from groups", peer.ID)
 		}
@@ -1979,13 +1982,87 @@ func deletePeers(ctx context.Context, am *DefaultAccountManager, transaction sto
 			am.peerLiveness.ForgetPeer(peer.ID)
 		})
 		if !(peer.ProxyMeta.Embedded || peer.Meta.KernelVersion == "wasm") {
+			meta := peer.EventMeta(dnsDomain)
+			if isRoutingPeer {
+				meta["is_routing_peer"] = true
+			}
+			peerID := peer.ID
 			peerDeletedEvents = append(peerDeletedEvents, func() {
-				am.StoreEvent(ctx, userID, peer.ID, accountID, activity.PeerRemovedByUser, peer.EventMeta(dnsDomain))
+				am.StoreEvent(ctx, userID, peerID, accountID, activity.PeerRemovedByUser, meta)
 			})
 		}
 	}
 
 	return peerDeletedEvents, nil
+}
+
+type routingPeerContext struct {
+	directPeerIDs map[string]struct{}
+	groupIDs      map[string]struct{}
+}
+
+func loadRoutingPeerContext(ctx context.Context, transaction store.Store, accountID string, needed bool) routingPeerContext {
+	rc := routingPeerContext{}
+	if !needed {
+		return rc
+	}
+	rc.directPeerIDs = make(map[string]struct{})
+	rc.groupIDs = make(map[string]struct{})
+
+	if routes, err := transaction.GetAccountRoutes(ctx, store.LockingStrengthNone, accountID); err == nil {
+		for _, r := range routes {
+			if r.Peer != "" {
+				rc.directPeerIDs[r.Peer] = struct{}{}
+			}
+			for _, g := range r.PeerGroups {
+				if g != "" {
+					rc.groupIDs[g] = struct{}{}
+				}
+			}
+		}
+	} else {
+		log.WithContext(ctx).Debugf("load account routes for routing-peer event metadata: %v", err)
+	}
+
+	if routers, err := transaction.GetNetworkRoutersByAccountID(ctx, store.LockingStrengthNone, accountID); err == nil {
+		for _, router := range routers {
+			if router.Peer != "" {
+				rc.directPeerIDs[router.Peer] = struct{}{}
+			}
+			for _, g := range router.PeerGroups {
+				if g != "" {
+					rc.groupIDs[g] = struct{}{}
+				}
+			}
+		}
+	} else {
+		log.WithContext(ctx).Debugf("load network routers for routing-peer event metadata: %v", err)
+	}
+
+	return rc
+}
+
+func (rc routingPeerContext) isRoutingPeer(ctx context.Context, transaction store.Store, accountID, peerID string) bool {
+	if _, ok := rc.directPeerIDs[peerID]; ok {
+		return true
+	}
+	if linked, _ := isPeerLinkedToExitNode(ctx, transaction, accountID, peerID); linked {
+		return true
+	}
+	if len(rc.groupIDs) == 0 {
+		return false
+	}
+	peerGroups, err := transaction.GetPeerGroupIDs(ctx, store.LockingStrengthNone, accountID, peerID)
+	if err != nil {
+		log.WithContext(ctx).Debugf("load peer groups for routing-peer event metadata: %v", err)
+		return false
+	}
+	for _, gid := range peerGroups {
+		if _, ok := rc.groupIDs[gid]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // validatePeerDelete checks if the peer can be deleted.

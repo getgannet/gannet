@@ -66,7 +66,7 @@ func (m *managerImpl) GetIntegration(ctx context.Context, accountID, userID stri
 		return nil, err
 	}
 
-	item, err := m.repo.Get(ctx, accountID, id)
+	item, err := m.repo.GetMetadata(ctx, accountID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -77,24 +77,34 @@ func (m *managerImpl) GetIntegration(ctx context.Context, accountID, userID stri
 func (m *managerImpl) CreateIntegration(
 	ctx context.Context,
 	accountID, userID string,
-	platform eventstreaming.Platform,
-	config map[string]string,
-	enabled bool,
+	input eventstreaming.CreateIntegrationInput,
 ) (*eventstreaming.Integration, error) {
 	ctx, err := m.validatePermission(ctx, accountID, userID, operations.Create)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := eventstreaming.ValidateConfig(platform, config, m.validationOpts); err != nil {
+	name, err := eventstreaming.ValidateName(input.Name)
+	if err != nil {
+		return nil, status.Errorf(status.BadRequest, "%s", err.Error())
+	}
+
+	eventTypes, err := eventstreaming.NormalizeEventTypes(input.EventTypes)
+	if err != nil {
+		return nil, status.Errorf(status.BadRequest, "%s", err.Error())
+	}
+
+	if err := eventstreaming.ValidateConfig(input.Platform, input.Config, m.validationOpts); err != nil {
 		return nil, status.Errorf(status.BadRequest, "%s", err.Error())
 	}
 
 	created, err := m.repo.Create(ctx, &eventstreaming.Integration{
-		AccountID: accountID,
-		Platform:  platform,
-		Enabled:   enabled,
-		Config:    maps.Clone(config),
+		AccountID:  accountID,
+		Name:       name,
+		Platform:   input.Platform,
+		Enabled:    input.Enabled,
+		EventTypes: eventTypes,
+		Config:     maps.Clone(input.Config),
 	})
 	if err != nil {
 		return nil, err
@@ -108,39 +118,81 @@ func (m *managerImpl) CreateIntegration(
 }
 
 // UpdateIntegration merges config changes without wiping masked secrets, validates,
-// persists, and audits the updated integration.
+// persists, and audits the updated integration. When Config is omitted or empty,
+// the existing encrypted configuration is preserved.
 func (m *managerImpl) UpdateIntegration(
 	ctx context.Context,
 	accountID, userID string,
 	id eventstreaming.IntegrationID,
-	config map[string]string,
-	enabled bool,
+	input eventstreaming.UpdateIntegrationInput,
 ) (*eventstreaming.Integration, error) {
 	ctx, err := m.validatePermission(ctx, accountID, userID, operations.Update)
 	if err != nil {
 		return nil, err
 	}
 
-	existing, err := m.repo.Get(ctx, accountID, id)
+	existing, err := m.repo.GetMetadata(ctx, accountID, id)
 	if err != nil {
 		return nil, err
 	}
 
-	merged, err := eventstreaming.MergeConfig(existing.Platform, existing.Config, config)
-	if err != nil {
-		return nil, status.Errorf(status.BadRequest, "%s", err.Error())
-	}
-	if err := eventstreaming.ValidateConfig(existing.Platform, merged, m.validationOpts); err != nil {
-		return nil, status.Errorf(status.BadRequest, "%s", err.Error())
+	name := existing.Name
+	if input.Name != nil {
+		name, err = eventstreaming.ValidateName(*input.Name)
+		if err != nil {
+			return nil, status.Errorf(status.BadRequest, "%s", err.Error())
+		}
 	}
 
-	updated, err := m.repo.Update(ctx, &eventstreaming.Integration{
-		ID:        existing.ID,
-		AccountID: existing.AccountID,
-		Platform:  existing.Platform,
-		Enabled:   enabled,
-		Config:    merged,
-	})
+	enabled := existing.Enabled
+	if input.Enabled != nil {
+		enabled = *input.Enabled
+	}
+
+	eventTypes := existing.EffectiveEventTypes()
+	if input.EventTypes != nil {
+		eventTypes, err = eventstreaming.ValidateExplicitEventTypes(*input.EventTypes)
+		if err != nil {
+			return nil, status.Errorf(status.BadRequest, "%s", err.Error())
+		}
+	}
+
+	var updated *eventstreaming.Integration
+	if len(input.Config) == 0 {
+		if existing.ConfigCorrupted && enabled {
+			return nil, status.Errorf(status.BadRequest, "integration config cannot be decrypted; provide a new config to re-enable")
+		}
+		updated, err = m.repo.UpdateMetadata(ctx, &eventstreaming.Integration{
+			ID:         existing.ID,
+			AccountID:  existing.AccountID,
+			Name:       name,
+			Platform:   existing.Platform,
+			Enabled:    enabled,
+			EventTypes: eventTypes,
+		})
+	} else {
+		var merged map[string]string
+		if existing.ConfigCorrupted {
+			merged = maps.Clone(input.Config)
+		} else {
+			merged, err = eventstreaming.MergeConfig(existing.Platform, existing.Config, input.Config)
+			if err != nil {
+				return nil, status.Errorf(status.BadRequest, "%s", err.Error())
+			}
+		}
+		if err := eventstreaming.ValidateConfig(existing.Platform, merged, m.validationOpts); err != nil {
+			return nil, status.Errorf(status.BadRequest, "%s", err.Error())
+		}
+		updated, err = m.repo.Update(ctx, &eventstreaming.Integration{
+			ID:         existing.ID,
+			AccountID:  existing.AccountID,
+			Name:       name,
+			Platform:   existing.Platform,
+			Enabled:    enabled,
+			EventTypes: eventTypes,
+			Config:     merged,
+		})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -153,13 +205,14 @@ func (m *managerImpl) UpdateIntegration(
 }
 
 // DeleteIntegration removes an event streaming integration and emits an audit event.
+// Uses GetMetadata so undecryptable integrations can always be deleted cleanly.
 func (m *managerImpl) DeleteIntegration(ctx context.Context, accountID, userID string, id eventstreaming.IntegrationID) error {
 	ctx, err := m.validatePermission(ctx, accountID, userID, operations.Delete)
 	if err != nil {
 		return err
 	}
 
-	existing, err := m.repo.Get(ctx, accountID, id)
+	existing, err := m.repo.GetMetadata(ctx, accountID, id)
 	if err != nil {
 		return err
 	}

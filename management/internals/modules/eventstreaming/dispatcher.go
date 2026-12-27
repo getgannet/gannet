@@ -314,9 +314,13 @@ func (d *Dispatcher) processEvent(ctx context.Context, streamEvent StreamEvent) 
 		return
 	}
 
+	eventType := streamEvent.EffectiveEventType()
 	for _, integration := range integrations {
 		if ctx.Err() != nil {
 			return
+		}
+		if !integration.SubscribesTo(eventType) {
+			continue
 		}
 		d.deliverWithRetry(ctx, integration, streamEvent)
 	}

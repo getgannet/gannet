@@ -236,3 +236,72 @@ func TestManager_ListTrafficEvents_RBACFailClosed(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, status.PermissionDenied, sErr.Type())
 }
+
+func TestExtraSettingsManager_NotifyFlowGroupMembershipChanged(t *testing.T) {
+	ctx := context.Background()
+	repo, sqlStore := newTestSQLiteRepo(t)
+	permMgr := permissions.NewManager(sqlStore)
+
+	mgr := NewManager(repo, sqlStore, permMgr, nil, Config{
+		ReceiverURL:   "https://mgmt.example.com:443",
+		SigningSecret: "mgr-test-secret",
+		RetentionDays: -1,
+	})
+	defer mgr.Close()
+
+	pushed := make(chan string, 4)
+	mgr.SetOnFlowSettingsChanged(func(_ context.Context, accountID string) {
+		pushed <- accountID
+	})
+
+	extraMgr := mgr.ExtraSettingsManager()
+
+	// Enable flow scoped to grp-flow only.
+	_, err := extraMgr.UpdateExtraSettings(ctx, "acc-grp", "user-1", &types.ExtraSettings{
+		FlowEnabled: true,
+		FlowGroups:  []string{"grp-flow"},
+	})
+	require.NoError(t, err)
+	select {
+	case id := <-pushed:
+		assert.Equal(t, "acc-grp", id)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected initial settings change push")
+	}
+
+	// Unrelated group change must NOT trigger a push.
+	mgr.NotifyFlowGroupMembershipChanged(ctx, "acc-grp", "grp-other")
+	select {
+	case id := <-pushed:
+		t.Fatalf("unexpected push for unrelated group: %s", id)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Flow group membership change MUST trigger an immediate push.
+	mgr.NotifyFlowGroupMembershipChanged(ctx, "acc-grp", "grp-flow")
+	select {
+	case id := <-pushed:
+		assert.Equal(t, "acc-grp", id)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected immediate push for flow group membership change")
+	}
+
+	// Disabled flow must NOT trigger a push even for a previously referenced group.
+	_, err = extraMgr.UpdateExtraSettings(ctx, "acc-grp", "user-1", &types.ExtraSettings{
+		FlowEnabled: false,
+		FlowGroups:  []string{"grp-flow"},
+	})
+	require.NoError(t, err)
+	select {
+	case <-pushed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected push when disabling flow")
+	}
+
+	mgr.NotifyFlowGroupMembershipChanged(ctx, "acc-grp", "grp-flow")
+	select {
+	case id := <-pushed:
+		t.Fatalf("unexpected push when flow is disabled: %s", id)
+	case <-time.After(100 * time.Millisecond):
+	}
+}

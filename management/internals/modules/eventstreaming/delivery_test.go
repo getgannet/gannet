@@ -730,3 +730,75 @@ func TestDispatcher_EnqueueStreamEventDeliversAndIsolatesMeta(t *testing.T) {
 		t.Fatal("timed out waiting for streamed event delivery")
 	}
 }
+
+func TestDispatcher_FiltersByIntegrationEventTypes(t *testing.T) {
+	conn := dbtest.NewConn(t, &Integration{})
+	repo := NewRepository(conn, newTestFieldEncrypt(t))
+	ctx := context.Background()
+
+	activityOnly, err := repo.Create(ctx, &Integration{
+		AccountID:  "acc-filter",
+		Name:       "Activity Only",
+		Platform:   PlatformGenericHTTP,
+		Enabled:    true,
+		EventTypes: []EventType{EventTypeActivity},
+		Config:     map[string]string{"url": "https://activity.example.invalid"},
+	})
+	require.NoError(t, err)
+
+	trafficOnly, err := repo.Create(ctx, &Integration{
+		AccountID:  "acc-filter",
+		Name:       "Traffic Only",
+		Platform:   PlatformGenericHTTP,
+		Enabled:    true,
+		EventTypes: []EventType{EventTypeNetworkTraffic},
+		Config:     map[string]string{"url": "https://traffic.example.invalid"},
+	})
+	require.NoError(t, err)
+
+	bothLegacy, err := repo.Create(ctx, &Integration{
+		AccountID: "acc-filter",
+		Name:      "Both Legacy",
+		Platform:  PlatformGenericHTTP,
+		Enabled:   true,
+		Config:    map[string]string{"url": "https://both.example.invalid"},
+	})
+	require.NoError(t, err)
+
+	var mu sync.Mutex
+	received := make(map[IntegrationID][]EventType)
+	sender := senderFunc(func(_ context.Context, integration *Integration, event StreamEvent) error {
+		mu.Lock()
+		received[integration.ID] = append(received[integration.ID], event.EffectiveEventType())
+		mu.Unlock()
+		return nil
+	})
+
+	d := NewDispatcher(repo, DispatcherOptions{
+		QueueSize: 16,
+		Workers:   2,
+		Sender:    sender,
+	})
+	defer d.Stop()
+
+	require.True(t, d.Enqueue(sampleActivityEvent("acc-filter", 1)))
+	require.True(t, d.EnqueueStreamEvent(StreamEvent{
+		Timestamp:    time.Now().UTC(),
+		Activity:     "Network traffic event",
+		ActivityCode: NetworkTrafficActivityCode,
+		Message:      "Network traffic event",
+		AccountID:    "acc-filter",
+		EventType:    EventTypeNetworkTraffic,
+	}))
+
+	// Expected deliveries: activityOnly (1) + trafficOnly (1) + bothLegacy (2) = 4.
+	require.Eventually(t, func() bool {
+		return d.DeliveredCount() == 4
+	}, 2*time.Second, 10*time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []EventType{EventTypeActivity}, received[activityOnly.ID])
+	assert.Equal(t, []EventType{EventTypeNetworkTraffic}, received[trafficOnly.ID])
+	assert.ElementsMatch(t, []EventType{EventTypeActivity, EventTypeNetworkTraffic}, received[bothLegacy.ID])
+}

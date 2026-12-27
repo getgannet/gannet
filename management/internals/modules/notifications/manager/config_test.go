@@ -66,11 +66,22 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Setenv(EnvSMTPHost, "smtp.example.com")
 		t.Setenv(EnvSMTPPort, "not-a-port")
 		t.Setenv(EnvSMTPTLS, "definitely-not-bool")
+		t.Setenv(EnvSMTPInsecureSkipVerify, "not-a-bool")
 		t.Setenv(EnvAllowHTTPWebhooks, "nope")
 
 		cfg := ConfigFromEnv(nil)
 		assert.Equal(t, uint16(587), cfg.SMTP.Port)
 		assert.True(t, cfg.SMTP.TLS)
+		assert.False(t, cfg.SMTP.InsecureSkipVerify)
 		assert.False(t, cfg.AllowHTTPWebhooks)
+	})
+
+	t.Run("NB_SMTP_INSECURE_SKIP_VERIFY opt-in", func(t *testing.T) {
+		t.Setenv(EnvSMTPHost, "smtp-relay.lan")
+		t.Setenv(EnvSMTPFrom, "alerts@example.com")
+		t.Setenv(EnvSMTPInsecureSkipVerify, "true")
+
+		cfg := ConfigFromEnv(nil)
+		assert.True(t, cfg.SMTP.InsecureSkipVerify)
 	})
 }

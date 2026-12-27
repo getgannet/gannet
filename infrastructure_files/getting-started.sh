@@ -1191,7 +1191,7 @@ ${dashboard_appsec_middleware}      - traefik.http.routers.netbird-dashboard.pri
     labels:
       - traefik.enable=true
       # gRPC router (needs h2c backend for HTTP/2 cleartext)
-      - traefik.http.routers.netbird-grpc.rule=Host(\`$NETBIRD_DOMAIN\`) && (PathPrefix(\`/signalexchange.SignalExchange/\`) || PathPrefix(\`/management.ManagementService/\`) || PathPrefix(\`/management.ProxyService/\`))
+      - traefik.http.routers.netbird-grpc.rule=Host(\`$NETBIRD_DOMAIN\`) && (PathPrefix(\`/signalexchange.SignalExchange/\`) || PathPrefix(\`/management.ManagementService/\`) || PathPrefix(\`/management.ProxyService/\`) || PathPrefix(\`/flow.FlowService/\`))
       - traefik.http.routers.netbird-grpc.entrypoints=websecure
       - traefik.http.routers.netbird-grpc.tls=true
       - traefik.http.routers.netbird-grpc.tls.certresolver=letsencrypt
@@ -1412,7 +1412,7 @@ $(if [[ -n "$tls_labels" ]]; then echo "      - traefik.http.routers.netbird-das
     labels:
       - traefik.enable=true
       # gRPC router (needs h2c backend for HTTP/2 cleartext)
-      - traefik.http.routers.netbird-grpc.rule=Host(\`$NETBIRD_DOMAIN\`) && (PathPrefix(\`/signalexchange.SignalExchange/\`) || PathPrefix(\`/management.ManagementService/\`))
+      - traefik.http.routers.netbird-grpc.rule=Host(\`$NETBIRD_DOMAIN\`) && (PathPrefix(\`/signalexchange.SignalExchange/\`) || PathPrefix(\`/management.ManagementService/\`) || PathPrefix(\`/flow.FlowService/\`))
       - traefik.http.routers.netbird-grpc.entrypoints=$TRAEFIK_ENTRYPOINT
       - traefik.http.routers.netbird-grpc.tls=true
 $(if [[ -n "$tls_labels" ]]; then echo "      - traefik.http.routers.netbird-grpc.${tls_labels}"; fi)
@@ -1593,8 +1593,8 @@ server {
         proxy_read_timeout 1d;
     }
 
-    # Native gRPC (signal + management)
-    location ~ ^/(signalexchange\.SignalExchange|management\.ManagementService)/ {
+    # Native gRPC (signal + management + flow)
+    location ~ ^/(signalexchange\.SignalExchange|management\.ManagementService|flow\.FlowService)/ {
         grpc_pass grpc://netbird_server;
         grpc_read_timeout 1d;
         grpc_send_timeout 1d;
@@ -1684,8 +1684,8 @@ location ~ ^/(relay|ws-proxy/) {
     proxy_read_timeout 1d;
 }
 
-# Native gRPC (signal + management)
-location ~ ^/(signalexchange\.SignalExchange|management\.ManagementService)/ {
+# Native gRPC (signal + management + flow)
+location ~ ^/(signalexchange\.SignalExchange|management\.ManagementService|flow\.FlowService)/ {
     grpc_pass grpc://${server_addr};
     # Overwrite rather than pass through: without this the client's own
     # x-forwarded-for metadata reaches NetBird as the connection IP.
@@ -1953,9 +1953,10 @@ print_manual_instructions() {
   echo "    /relay*, /ws-proxy/*           -> ${upstream_host}:${MANAGEMENT_HOST_PORT}"
   echo "    (HTTP with WebSocket upgrade, extended timeout)"
   echo ""
-  echo "  Native gRPC (signal + management):"
+  echo "  Native gRPC (signal + management + flow):"
   echo "    /signalexchange.SignalExchange/* -> ${upstream_host}:${MANAGEMENT_HOST_PORT}"
   echo "    /management.ManagementService/* -> ${upstream_host}:${MANAGEMENT_HOST_PORT}"
+  echo "    /flow.FlowService/*             -> ${upstream_host}:${MANAGEMENT_HOST_PORT}"
   echo "    (gRPC/h2c - plaintext HTTP/2)"
   echo ""
   echo "  HTTP (API + embedded IdP):"

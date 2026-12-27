@@ -347,3 +347,116 @@ func TestAPI_SecurityRegressions(t *testing.T) {
 	rec = doAPIRequest(t, setup.router, http.MethodPost, "/api/integrations/notifications/channels", "acc-1", "owner-1", oversized)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
+
+func TestAPI_UndecryptableKeyRotationRecovery(t *testing.T) {
+	ctx := context.Background()
+	sqlStore, err := store.NewSqliteStore(ctx, t.TempDir(), nil, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlStore.Close(ctx)) })
+
+	require.NoError(t, sqlStore.SaveUser(ctx, &types.User{
+		Id: "owner-1", AccountID: "acc-1", Role: types.UserRoleOwner,
+	}))
+
+	oldKey, err := crypt.GenerateKey()
+	require.NoError(t, err)
+	oldEnc, err := crypt.NewFieldEncrypt(oldKey)
+	require.NoError(t, err)
+	oldRepo := NewRepository(sqlStore.Conn(), oldEnc)
+
+	require.NoError(t, oldRepo.Create(ctx, &notifications.Channel{
+		ID:         "ch-old",
+		AccountID:  "acc-1",
+		Name:       "Old Webhook",
+		Type:       notifications.ChannelTypeWebhook,
+		Enabled:    true,
+		EventTypes: []notifications.EventType{notifications.EventUserJoin},
+		Target: &notifications.ChannelTarget{
+			Webhook: &notifications.WebhookTarget{
+				URL:     "https://old.example.com/hook",
+				Headers: map[string]string{"Authorization": "Bearer old-token"},
+			},
+		},
+	}))
+
+	// Rotate encryption key.
+	newKey, err := crypt.GenerateKey()
+	require.NoError(t, err)
+	newEnc, err := crypt.NewFieldEncrypt(newKey)
+	require.NoError(t, err)
+	newRepo := NewRepository(sqlStore.Conn(), newEnc)
+
+	// Add a healthy channel under the new key.
+	require.NoError(t, newRepo.Create(ctx, &notifications.Channel{
+		ID:         "ch-healthy",
+		AccountID:  "acc-1",
+		Name:       "Healthy Email",
+		Type:       notifications.ChannelTypeEmail,
+		Enabled:    true,
+		EventTypes: []notifications.EventType{notifications.EventUserJoin},
+		Target: &notifications.ChannelTarget{
+			Email: &notifications.EmailTarget{Emails: []string{"ops@example.com"}},
+		},
+	}))
+
+	// ListEnabledByAccount skips corrupted channel and returns healthy channel.
+	enabled, err := newRepo.ListEnabledByAccount(ctx, "acc-1")
+	require.NoError(t, err)
+	require.Len(t, enabled, 1)
+	assert.Equal(t, notifications.ChannelID("ch-healthy"), enabled[0].ID)
+
+	mgr := NewManagerWithSender(newRepo, permissions.NewManager(sqlStore), nil, DefaultConfig(), &recordingSender{})
+	t.Cleanup(mgr.Close)
+
+	root := mux.NewRouter()
+	RegisterEndpoints(root.PathPrefix("/api").Subrouter(), mgr)
+
+	// GET list must NOT return 500; returns both channels with corrupted target omitted.
+	rec := doAPIRequest(t, root, http.MethodGet, "/api/integrations/notifications/channels", "acc-1", "owner-1", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var list []notifications.ChannelResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
+	require.Len(t, list, 2)
+
+	// Updating corrupted channel with masked placeholder must fail with 422.
+	rec = doAPIRequest(t, root, http.MethodPut, "/api/integrations/notifications/channels/ch-old", "acc-1", "owner-1", map[string]any{
+		"name":        "Old Webhook",
+		"type":        "webhook",
+		"enabled":     true,
+		"event_types": []string{"user.join"},
+		"target": map[string]any{
+			"url":     "https://new.example.com/hook",
+			"headers": map[string]string{"Authorization": "Bearer ****"},
+		},
+	})
+	assert.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+
+	// Updating corrupted channel with fresh credentials recovers it cleanly.
+	rec = doAPIRequest(t, root, http.MethodPut, "/api/integrations/notifications/channels/ch-old", "acc-1", "owner-1", map[string]any{
+		"name":        "Recovered Webhook",
+		"type":        "webhook",
+		"enabled":     true,
+		"event_types": []string{"user.join"},
+		"target": map[string]any{
+			"url":     "https://new.example.com/hook",
+			"headers": map[string]string{"Authorization": "Bearer fresh-token"},
+		},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	recovered, err := newRepo.Get(ctx, "acc-1", "ch-old")
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer fresh-token", recovered.Target.Webhook.Headers["Authorization"])
+
+	// DELETE succeeds on an undecryptable channel without decrypting it.
+	require.NoError(t, oldRepo.Create(ctx, &notifications.Channel{
+		ID:         "ch-delete-me",
+		AccountID:  "acc-1",
+		Type:       notifications.ChannelTypeEmail,
+		Enabled:    true,
+		EventTypes: []notifications.EventType{notifications.EventUserJoin},
+		Target:     &notifications.ChannelTarget{Email: &notifications.EmailTarget{Emails: []string{"a@example.com"}}},
+	}))
+	rec = doAPIRequest(t, root, http.MethodDelete, "/api/integrations/notifications/channels/ch-delete-me", "acc-1", "owner-1", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}

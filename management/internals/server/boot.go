@@ -26,7 +26,6 @@ import (
 	"github.com/netbirdio/netbird/formatter/hook"
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
 	edrmanager "github.com/netbirdio/netbird/management/internals/modules/edr/manager"
-	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
 	notificationsmanager "github.com/netbirdio/netbird/management/internals/modules/notifications/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
 	accesslogsmanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs/manager"
@@ -215,7 +214,20 @@ func (s *BaseServer) EventStore() activity.Store {
 			log.Fatalf("failed to initialize event store: %v", err)
 		}
 
-		return eventstreaming.NewHookedStore(eventStore, s.EventStreamingDispatcher())
+		return eventStore
+	})
+}
+
+// TrafficFlowDBConn returns the database connection for high-volume network_traffic_events.
+// In SQLite mode it opens a dedicated WAL-mode database file (<datadir>/traffic_events.db);
+// in PostgreSQL mode it reuses the main DBConn.
+func (s *BaseServer) TrafficFlowDBConn() *db.Conn {
+	return CreateNamed(s, "trafficflow_events", func() *db.Conn {
+		conn, _, err := trafficflowmanager.OpenEventsConn(context.Background(), s.Config.Datadir, s.DBConn())
+		if err != nil {
+			log.Fatalf("open traffic flow events database connection: %v", err)
+		}
+		return conn
 	})
 }
 

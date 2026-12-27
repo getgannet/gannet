@@ -109,6 +109,7 @@ type Channel struct {
 	EventTypes      []EventType    `gorm:"serializer:json"`
 	ConfigEncrypted string         `gorm:"column:config;type:text"`
 	Target          *ChannelTarget `gorm:"-"`
+	ConfigCorrupted bool           `gorm:"-"`
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
@@ -291,6 +292,34 @@ func (c *Channel) SubscribesTo(eventType EventType) bool {
 	return slices.Contains(c.EventTypes, eventType)
 }
 
+// HasMaskedPlaceholders reports an error if the channel target contains masked
+// credential placeholders that cannot be resolved without a decryptable prior record.
+func (c *Channel) HasMaskedPlaceholders() error {
+	if c == nil || c.Target == nil {
+		return nil
+	}
+	switch c.Type {
+	case ChannelTypeWebhook:
+		if c.Target.Webhook == nil {
+			return nil
+		}
+		if urlContainsMask(c.Target.Webhook.URL) || headersContainMaskedSentinel(c.Target.Webhook.Headers, nil) {
+			return errors.New("stored webhook credentials cannot be decrypted; provide fresh credentials")
+		}
+	case ChannelTypeSlack:
+		if c.Target.Slack == nil {
+			return nil
+		}
+		if urlContainsMask(c.Target.Slack.URL) ||
+			strings.Contains(c.Target.Slack.URL, MaskValue) ||
+			strings.TrimSpace(c.Target.Slack.Token) == MaskValue ||
+			headersContainMaskedSentinel(c.Target.Slack.Headers, nil) {
+			return errors.New("stored slack credentials cannot be decrypted; provide fresh credentials")
+		}
+	}
+	return nil
+}
+
 // MergeSecretsFrom preserves stored secret values when an update submits masked
 // placeholders or omits unchanged credentials for the same endpoint URL.
 // Changing the target URL while retaining masked credential placeholders is
@@ -386,6 +415,32 @@ func urlContainsMask(rawURL string) bool {
 	return false
 }
 
+var sensitiveHeaderKeywords = []string{
+	"authorization",
+	"token",
+	"secret",
+	"password",
+	"credential",
+	"api-key",
+	"apikey",
+	"x-api_key",
+	"x-auth",
+	"x-access-key",
+	"x-key",
+	"cookie",
+	"signature",
+}
+
+func isSensitiveHeader(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, kw := range sensitiveHeaderKeywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func headersContainMaskedSentinel(incoming, existing map[string]string) bool {
 	if len(incoming) == 0 {
 		return false
@@ -400,7 +455,7 @@ func headersContainMaskedSentinel(incoming, existing map[string]string) bool {
 		if trimmed == MaskValue || trimmed == "Basic "+MaskValue || trimmed == "Bearer "+MaskValue {
 			return true
 		}
-		if prev, ok := existingByLower[strings.ToLower(k)]; ok && isMaskedHeaderValue(k, v, prev) {
+		if prev, ok := existingByLower[strings.ToLower(k)]; ok && isSensitiveHeader(k) && isMaskedHeaderValue(k, v, prev) {
 			return true
 		}
 	}
@@ -429,7 +484,10 @@ func mergeMaskedHeaders(incoming, existing map[string]string) map[string]string 
 
 func isMaskedHeaderValue(key, incoming, existing string) bool {
 	trimmed := strings.TrimSpace(incoming)
-	if trimmed == MaskValue || trimmed == MaskHeaderValue(key, existing) {
+	if trimmed == MaskValue {
+		return true
+	}
+	if isSensitiveHeader(key) && trimmed == MaskHeaderValue(key, existing) {
 		return true
 	}
 	if strings.EqualFold(key, "authorization") {
@@ -443,14 +501,19 @@ func isMaskedHeaderValue(key, incoming, existing string) bool {
 	return false
 }
 
-// MaskHeaders returns a copy of headers with every value masked.
+// MaskHeaders returns a copy of headers with sensitive header values masked
+// while leaving non-secret custom headers visible for display and round-trip updates.
 func MaskHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {
 		return nil
 	}
 	masked := make(map[string]string, len(headers))
 	for k, v := range headers {
-		masked[k] = MaskHeaderValue(k, v)
+		if isSensitiveHeader(k) {
+			masked[k] = MaskHeaderValue(k, v)
+		} else {
+			masked[k] = v
+		}
 	}
 	return masked
 }

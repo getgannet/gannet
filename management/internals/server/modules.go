@@ -119,6 +119,7 @@ func (s *BaseServer) AccountManager() account.Manager {
 			accountManager.AddAccountDeletionHook(s.SCIMManager().OnAccountDeleted)
 			accountManager.AddAccountDeletionHook(s.IdpPullManager().OnAccountDeleted)
 			accountManager.AddAccountDeletionHook(s.EventStreamingManager().DeleteAccountIntegrations)
+			accountManager.AddEventHook(forwardAuditEventToStreaming(s.EventStreamingDispatcher(), s.Store()))
 			notifMgr := s.NotificationsManager()
 			accountManager.AddEventHook(notifMgr.NotifyEvent)
 			accountManager.AddAccountDeletionHook(notifMgr.DeleteAccountChannels)
@@ -137,6 +138,7 @@ func (s *BaseServer) AccountManager() account.Manager {
 			accountManager.AddAccountDeletionHook(tfMgr.DeleteAccountData)
 			if secretsMgr, ok := s.SecretsManager().(*nbgrpc.TimeBasedAuthSecretsManager); ok {
 				tfMgr.SetOnFlowSettingsChanged(secretsMgr.PushFlowConfig)
+				accountManager.AddGroupMembershipHook(tfMgr.NotifyFlowGroupMembershipChanged)
 			}
 		})
 
@@ -358,10 +360,14 @@ func (s *BaseServer) edrManagerImpl() *edrmanager.Impl {
 	})
 }
 
-// TrafficFlowManager returns the traffic-flow logging and gRPC receiver manager backed by the shared DB connection.
+// TrafficFlowManager returns the traffic-flow logging and gRPC receiver manager.
+// Flow settings stay on the shared DBConn while SQLite deployments store high-volume
+// network_traffic_events on a dedicated WAL-mode SQLite connection closed after mgr.Close().
 func (s *BaseServer) TrafficFlowManager() trafficflow.Manager {
 	return Create(s, func() trafficflow.Manager {
-		repo := trafficflowmanager.NewRepository(s.DBConn())
+		mainConn := s.DBConn()
+		eventsConn := s.TrafficFlowDBConn()
+		repo := trafficflowmanager.NewSplitRepository(mainConn, eventsConn)
 		cfg := trafficflowmanager.ConfigFromEnv(s.Config, s.mgmtPort)
 		mgr := trafficflowmanager.NewManager(repo, s.Store(), s.PermissionsManager(), s.GeoLocationManager(), cfg)
 		restore := nbgrpc.SetFlowConfigProvider(mgr)
@@ -370,6 +376,11 @@ func (s *BaseServer) TrafficFlowManager() trafficflow.Manager {
 			stopOnce.Do(func() {
 				restore()
 				mgr.Close()
+				if eventsConn != mainConn {
+					if err := eventsConn.Close(); err != nil {
+						log.Debugf("close traffic flow events database connection: %v", err)
+					}
+				}
 			})
 		}
 		s.trafficFlowStop = stop

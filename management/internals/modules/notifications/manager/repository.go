@@ -35,14 +35,15 @@ func (r *sqlRepository) ListByAccount(ctx context.Context, accountID notificatio
 		Where("account_id = ?", accountID).
 		Order("created_at ASC, id ASC").
 		Find(&channels).Error; err != nil {
-		log.WithContext(ctx).WithField("account_id", accountID).Errorf("failed to list notification channels: %v", err)
-		return nil, status.Errorf(status.Internal, "failed to list notification channels")
+		log.WithContext(ctx).WithField("account_id", accountID).Errorf("list notification channels: %v", err)
+		return nil, status.Errorf(status.Internal, "list notification channels")
 	}
 
 	for _, ch := range channels {
 		if err := r.decryptTarget(ch); err != nil {
-			log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "channel_id": ch.ID}).Errorf("failed to decrypt notification channel config: %v", err)
-			return nil, status.Errorf(status.Internal, "failed to load notification channel")
+			log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "channel_id": ch.ID}).Errorf("decrypt notification channel config: %v", err)
+			ch.Target = nil
+			ch.ConfigCorrupted = true
 		}
 	}
 	return channels, nil
@@ -54,20 +55,49 @@ func (r *sqlRepository) ListEnabledByAccount(ctx context.Context, accountID noti
 		Where("account_id = ? AND enabled = ?", accountID, true).
 		Order("created_at ASC, id ASC").
 		Find(&channels).Error; err != nil {
-		log.WithContext(ctx).WithField("account_id", accountID).Errorf("failed to list enabled notification channels: %v", err)
-		return nil, status.Errorf(status.Internal, "failed to list notification channels")
+		log.WithContext(ctx).WithField("account_id", accountID).Errorf("list enabled notification channels: %v", err)
+		return nil, status.Errorf(status.Internal, "list notification channels")
 	}
 
+	healthy := make([]*notifications.Channel, 0, len(channels))
 	for _, ch := range channels {
 		if err := r.decryptTarget(ch); err != nil {
-			log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "channel_id": ch.ID}).Errorf("failed to decrypt notification channel config: %v", err)
-			return nil, status.Errorf(status.Internal, "failed to load notification channel")
+			log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "channel_id": ch.ID}).Errorf("decrypt notification channel config, skipping delivery: %v", err)
+			continue
 		}
+		healthy = append(healthy, ch)
 	}
-	return channels, nil
+	return healthy, nil
 }
 
 func (r *sqlRepository) Get(ctx context.Context, accountID notifications.AccountID, channelID notifications.ChannelID) (*notifications.Channel, error) {
+	ch, err := r.getRaw(ctx, accountID, channelID)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := r.decryptTarget(ch); err != nil {
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "channel_id": channelID}).Errorf("decrypt notification channel config: %v", err)
+		return nil, status.Errorf(status.Internal, "load notification channel")
+	}
+	return ch, nil
+}
+
+func (r *sqlRepository) GetMetadata(ctx context.Context, accountID notifications.AccountID, channelID notifications.ChannelID) (*notifications.Channel, error) {
+	ch, err := r.getRaw(ctx, accountID, channelID)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := r.decryptTarget(ch); err != nil {
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "channel_id": channelID}).Errorf("decrypt notification channel config (returning metadata only): %v", err)
+		ch.Target = nil
+		ch.ConfigCorrupted = true
+	}
+	return ch, nil
+}
+
+func (r *sqlRepository) getRaw(ctx context.Context, accountID notifications.AccountID, channelID notifications.ChannelID) (*notifications.Channel, error) {
 	var ch notifications.Channel
 	err := r.db.WithContext(ctx).
 		Where("account_id = ? AND id = ?", accountID, channelID).
@@ -76,13 +106,8 @@ func (r *sqlRepository) Get(ctx context.Context, accountID notifications.Account
 		return nil, notifications.NewNotFoundError(channelID)
 	}
 	if err != nil {
-		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "channel_id": channelID}).Errorf("failed to get notification channel: %v", err)
-		return nil, status.Errorf(status.Internal, "failed to get notification channel")
-	}
-
-	if err := r.decryptTarget(&ch); err != nil {
-		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "channel_id": channelID}).Errorf("failed to decrypt notification channel config: %v", err)
-		return nil, status.Errorf(status.Internal, "failed to load notification channel")
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "channel_id": channelID}).Errorf("get notification channel: %v", err)
+		return nil, status.Errorf(status.Internal, "get notification channel")
 	}
 	return &ch, nil
 }

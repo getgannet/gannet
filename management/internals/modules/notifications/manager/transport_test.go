@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/smtp"
 	"strings"
 	"sync"
 	"testing"
@@ -707,5 +708,83 @@ func TestEmailSender(t *testing.T) {
 		err = sender.Send(ctx, ch, samplePayload())
 		require.Error(t, err)
 		assert.Less(t, time.Since(start), time.Second, "SMTP I/O must abort promptly on context cancellation")
+	})
+
+	t.Run("allows PLAIN auth on non-localhost relay when TLS is explicitly disabled", func(t *testing.T) {
+		// Verify plainAuthUnencrypted accepts non-localhost hostname without TLS,
+		// unlike stdlib smtp.PlainAuth, while still rejecting host mismatches.
+		auth := newPlainAuthUnencrypted("", "relay-user", "relay-pass", "smtp-relay.lan")
+		mech, resp, err := auth.Start(&smtp.ServerInfo{Name: "smtp-relay.lan", TLS: false})
+		require.NoError(t, err)
+		assert.Equal(t, "PLAIN", mech)
+		assert.Equal(t, "\x00relay-user\x00relay-pass", string(resp))
+
+		_, _, err = auth.Start(&smtp.ServerInfo{Name: "evil.other.host", TLS: false})
+		require.Error(t, err)
+
+		// Also exercise end-to-end unencrypted PLAIN auth against the mock SMTP server.
+		srv, _ := startMockSMTPServer(t, false, false, 0)
+		host, portStr, err := net.SplitHostPort(srv.addr)
+		require.NoError(t, err)
+		var port uint16
+		_, err = fmt.Sscanf(portStr, "%d", &port)
+		require.NoError(t, err)
+
+		sender := NewEmailSender(SMTPConfig{
+			Host:     host,
+			Port:     port,
+			Username: "relay-user",
+			Password: "relay-pass",
+			From:     "alerts@example.com",
+			TLS:      false,
+			Timeout:  5 * time.Second,
+		}, nil)
+		ch := &notifications.Channel{
+			Type: notifications.ChannelTypeEmail,
+			Target: &notifications.ChannelTarget{
+				Email: &notifications.EmailTarget{Emails: []string{"admin@example.com"}},
+			},
+		}
+
+		require.NoError(t, sender.Send(context.Background(), ch, samplePayload()))
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		assert.Equal(t, "\x00relay-user\x00relay-pass", srv.authPayload)
+	})
+
+	t.Run("InsecureSkipVerify allows self-signed STARTTLS relay only when opted in", func(t *testing.T) {
+		srv, _ := startMockSMTPServer(t, true, false, 0)
+		host, portStr, err := net.SplitHostPort(srv.addr)
+		require.NoError(t, err)
+		var port uint16
+		_, err = fmt.Sscanf(portStr, "%d", &port)
+		require.NoError(t, err)
+
+		ch := &notifications.Channel{
+			Type: notifications.ChannelTypeEmail,
+			Target: &notifications.ChannelTarget{
+				Email: &notifications.EmailTarget{Emails: []string{"admin@example.com"}},
+			},
+		}
+
+		strictSender := NewEmailSender(SMTPConfig{
+			Host:               host,
+			Port:               port,
+			From:               "alerts@example.com",
+			TLS:                true,
+			InsecureSkipVerify: false,
+			Timeout:            5 * time.Second,
+		}, nil)
+		require.Error(t, strictSender.Send(context.Background(), ch, samplePayload()), "self-signed cert must be rejected by default")
+
+		optInSender := NewEmailSender(SMTPConfig{
+			Host:               host,
+			Port:               port,
+			From:               "alerts@example.com",
+			TLS:                true,
+			InsecureSkipVerify: true,
+			Timeout:            5 * time.Second,
+		}, nil)
+		require.NoError(t, optInSender.Send(context.Background(), ch, samplePayload()))
 	})
 }

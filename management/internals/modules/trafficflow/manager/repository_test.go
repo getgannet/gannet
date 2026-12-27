@@ -3,6 +3,9 @@ package manager
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -343,4 +346,76 @@ func TestRepository_AggregatedEventTypeFilter(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), total)
 	assert.Len(t, unknowns, 2)
+}
+
+func TestOpenEventsConn_DedicatedWALSQLiteAndSplitRepository(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+
+	sqlStore, err := store.NewSqliteStore(ctx, dataDir, nil, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlStore.Close(ctx)) })
+
+	eventsConn, dedicated, err := OpenEventsConn(ctx, dataDir, sqlStore.Conn())
+	require.NoError(t, err)
+	require.True(t, dedicated, "SQLite mode must open a dedicated events connection")
+	t.Cleanup(func() { assert.NoError(t, eventsConn.Close()) })
+
+	// Verify dedicated traffic_events.db file exists and uses WAL + NORMAL + 30s busy timeout.
+	_, statErr := os.Stat(filepath.Join(dataDir, defaultTrafficEventsSQLiteFile))
+	require.NoError(t, statErr)
+
+	var journalMode string
+	require.NoError(t, eventsConn.DB(nil).Raw("PRAGMA journal_mode").Scan(&journalMode).Error)
+	assert.Equal(t, "wal", strings.ToLower(journalMode))
+
+	var synchronous int
+	require.NoError(t, eventsConn.DB(nil).Raw("PRAGMA synchronous").Scan(&synchronous).Error)
+	assert.Equal(t, 1, synchronous, "synchronous must be NORMAL (1)")
+
+	var busyTimeout int
+	require.NoError(t, eventsConn.DB(nil).Raw("PRAGMA busy_timeout").Scan(&busyTimeout).Error)
+	assert.Equal(t, 30000, busyTimeout)
+
+	// Verify SplitRepository persists flow_settings on mainConn and traffic events on eventsConn.
+	repo := NewSplitRepository(sqlStore.Conn(), eventsConn)
+	require.NoError(t, repo.SaveFlowSettings(ctx, &trafficflow.FlowSettings{
+		AccountID:   "acc-split",
+		FlowEnabled: true,
+		FlowGroups:  []string{"grp-1"},
+	}))
+	now := time.Now().UTC()
+	require.NoError(t, repo.CreateBatch(ctx, []*trafficflow.TrafficEvent{
+		{
+			ID:               "ev-split-1",
+			AccountID:        "acc-split",
+			FlowID:           "flow-split-1",
+			EventType:        trafficflow.EventTypeStart,
+			Direction:        trafficflow.DirectionEgress,
+			ConnectionType:   trafficflow.ConnectionTypeP2P,
+			Protocol:         6,
+			ReporterID:       "peer-1",
+			Timestamp:        now,
+			ReceiveTimestamp: now,
+		},
+	}))
+
+	// Events must live in eventsConn and NOT in mainConn.
+	var mainEventCount, dedicatedEventCount int64
+	require.NoError(t, sqlStore.Conn().DB(nil).Model(&trafficflow.TrafficEvent{}).Where("account_id = ?", "acc-split").Count(&mainEventCount).Error)
+	require.NoError(t, eventsConn.DB(nil).Model(&trafficflow.TrafficEvent{}).Where("account_id = ?", "acc-split").Count(&dedicatedEventCount).Error)
+	assert.Zero(t, mainEventCount)
+	assert.Equal(t, int64(1), dedicatedEventCount)
+
+	// FlowSettings must live on mainConn.
+	gotSettings, err := repo.GetFlowSettings(ctx, "acc-split")
+	require.NoError(t, err)
+	assert.True(t, gotSettings.FlowEnabled)
+	assert.Equal(t, []string{"grp-1"}, gotSettings.FlowGroups)
+
+	events, total, err := repo.ListByAccount(ctx, "acc-split", trafficflow.TrafficEventFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), total)
+	require.Len(t, events, 1)
+	assert.Equal(t, "ev-split-1", events[0].ID)
 }
