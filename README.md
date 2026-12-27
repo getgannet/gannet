@@ -16,7 +16,18 @@ Gannet is an independent, community-driven fork of [NetBird](https://github.com/
 
 ## Status
 
-Gannet is in early development. This repository is initialized from the upstream NetBird codebase and does not yet contain Gannet feature work. Interfaces, layouts, and behavior may change without notice. It is not ready for production use.
+Gannet is in active pre-release development and tracks upstream NetBird `main` (currently synced through NetBird **`v0.86.0`** compatibility — see [`NOTICE.md`](NOTICE.md) for the exact upstream commit). All initial commercial-parity features have been independently implemented across Gannet and the [Gannet Dashboard](https://github.com/getgannet/dashboard):
+
+- Peer approval enforcement
+- Audit notifications (Email/SMTP, Webhook, Slack)
+- Audit and traffic-flow event streaming (Datadog, S3/S3-compatible, Firehose, Generic HTTP)
+- Network traffic-flow event ingestion, enrichment, retention, and API
+- SCIM 2.0 user and group provisioning (Okta, Entra ID, JumpCloud, Generic SCIM)
+- Google Workspace and Microsoft Entra ID API pull sync
+- EDR and MDM compliance integrations (CrowdStrike Falcon, Microsoft Intune, SentinelOne, Huntress, FleetDM) with grace periods and bypasses
+- Active-active high availability for Management and Signal (PostgreSQL, Valkey/Redis, NATS; see [`docs/ha-operations.md`](docs/ha-operations.md) and [`infrastructure_files/ha/`](infrastructure_files/ha/README.md))
+
+Interfaces and deployment templates may still evolve before the first tagged release.
 
 Gannet PR checks live in `.github/workflows`. Inherited NetBird release, sync, and publishing workflows are disabled under `.github/workflows-disabled/` and must be reviewed before they are restored.
 
