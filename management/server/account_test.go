@@ -35,6 +35,7 @@ import (
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map/update_channel"
 	"github.com/netbirdio/netbird/management/internals/controllers/peerliveness"
 	"github.com/netbirdio/netbird/management/internals/controllers/peerliveness/peerlivenesstest"
+	"github.com/netbirdio/netbird/management/internals/modules/idppull"
 	"github.com/netbirdio/netbird/management/internals/modules/peers"
 	ephemeral_manager "github.com/netbirdio/netbird/management/internals/modules/peers/ephemeral/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/domain"
@@ -42,6 +43,7 @@ import (
 	proxymanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/proxy/manager"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
 	reverseproxymanager "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service/manager"
+	"github.com/netbirdio/netbird/management/internals/modules/scim"
 	"github.com/netbirdio/netbird/management/internals/modules/zones"
 	networkmapdb "github.com/netbirdio/netbird/management/internals/network_map_db"
 	networkmapdbfactory "github.com/netbirdio/netbird/management/internals/network_map_db/factory"
@@ -5663,4 +5665,184 @@ func TestDefaultAccountManager_SyncUserJWTGroups_BumpsNetworkSerialWithoutPropag
 	})
 	require.NoError(t, err)
 	assert.Greater(t, networkSerial(t, manager, accountID), before)
+}
+
+func TestAccountManager_FirstLoginIntegrationUserReconciliation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("reconciles active pre-provisioned user and rekeys SCIM and IdP pull mappings", func(t *testing.T) {
+		manager, _, _ := createManagerWithNetworkMapStore(t)
+		manager.singleAccountMode = true
+		manager.singleAccountModeDomain = "netbird.selfhosted"
+
+		acc, err := createAccount(manager, "acc-reconcile", "owner-1", "netbird.selfhosted")
+		require.NoError(t, err)
+		acc.DomainCategory = types.PrivateCategory
+		acc.IsDomainPrimaryAccount = true
+		acc.Settings.Extra.UserApprovalRequired = true
+		require.NoError(t, manager.Store.SaveAccount(ctx, acc))
+
+		const placeholderID = "placeholder-uuid-alice"
+		const oidcSub = "oidc-real-sub-alice"
+
+		preUser := &types.User{
+			Id:         placeholderID,
+			AccountID:  acc.Id,
+			Role:       types.UserRoleUser,
+			AutoGroups: []string{"grp-eng", "grp-ops"},
+			Issued:     types.UserIssuedIntegration,
+			Email:      "Alice@Example.com",
+			Name:       "Alice Synced",
+		}
+		require.NoError(t, manager.Store.SaveUser(ctx, preUser))
+
+		sqlStore := manager.Store.(*store.SqlStore)
+		require.NoError(t, sqlStore.GetDB().Create(&scim.UserMapping{
+			ID:            "scim-map-1",
+			IntegrationID: 1,
+			AccountID:     acc.Id,
+			UserID:        placeholderID,
+			ExternalID:    "ext-alice",
+			UserName:      "alice@example.com",
+			Email:         "Alice@Example.com",
+			Active:        true,
+			Provisioned:   true,
+		}).Error)
+		require.NoError(t, sqlStore.GetDB().Create(&idppull.UserMapping{
+			ID:            "pull-map-1",
+			IntegrationID: 2,
+			AccountID:     acc.Id,
+			ExternalID:    "ext-alice",
+			UserID:        placeholderID,
+			Email:         "Alice@Example.com",
+			Name:          "Alice Synced",
+		}).Error)
+
+		gotAccountID, gotUserID, err := manager.GetAccountIDFromUserAuth(ctx, auth.UserAuth{
+			UserId: oidcSub,
+			Email:  "alice@example.com",
+			Name:   "Alice Login",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, acc.Id, gotAccountID)
+		assert.Equal(t, oidcSub, gotUserID)
+
+		// Reconciled user inherits AutoGroups, Issued, Name, and is not blocked by UserApprovalRequired.
+		reconciled, err := manager.Store.GetUserByUserID(ctx, store.LockingStrengthNone, oidcSub)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"grp-eng", "grp-ops"}, reconciled.AutoGroups)
+		assert.Equal(t, types.UserIssuedIntegration, reconciled.Issued)
+		assert.Equal(t, "Alice Synced", reconciled.Name)
+		assert.False(t, reconciled.Blocked)
+		assert.False(t, reconciled.PendingApproval)
+
+		// Old placeholder user row must be removed.
+		_, err = manager.Store.GetUserByUserID(ctx, store.LockingStrengthNone, placeholderID)
+		require.Error(t, err)
+
+		// Both SCIM and IdP pull mapping rows must now point to oidcSub.
+		var scimMap scim.UserMapping
+		require.NoError(t, sqlStore.GetDB().Take(&scimMap, "id = ?", "scim-map-1").Error)
+		assert.Equal(t, oidcSub, scimMap.UserID)
+
+		var pullMap idppull.UserMapping
+		require.NoError(t, sqlStore.GetDB().Take(&pullMap, "id = ?", "pull-map-1").Error)
+		assert.Equal(t, oidcSub, pullMap.UserID)
+	})
+
+	t.Run("denies login when pre-provisioned integration user is blocked", func(t *testing.T) {
+		manager, _, _ := createManagerWithNetworkMapStore(t)
+		manager.singleAccountMode = true
+		manager.singleAccountModeDomain = "netbird.selfhosted"
+
+		acc, err := createAccount(manager, "acc-blocked", "owner-1", "netbird.selfhosted")
+		require.NoError(t, err)
+		acc.DomainCategory = types.PrivateCategory
+		acc.IsDomainPrimaryAccount = true
+		require.NoError(t, manager.Store.SaveAccount(ctx, acc))
+
+		blockedUser := &types.User{
+			Id:        "placeholder-uuid-bob",
+			AccountID: acc.Id,
+			Role:      types.UserRoleUser,
+			Blocked:   true,
+			Issued:    types.UserIssuedIntegration,
+			Email:     "bob@example.com",
+			Name:      "Bob Offboarded",
+		}
+		require.NoError(t, manager.Store.SaveUser(ctx, blockedUser))
+
+		_, _, err = manager.GetAccountIDFromUserAuth(ctx, auth.UserAuth{
+			UserId: "oidc-real-sub-bob",
+			Email:  "BOB@example.com",
+			Name:   "Bob",
+		})
+		require.Error(t, err)
+		s, ok := status.FromError(err)
+		require.True(t, ok)
+		assert.Equal(t, status.PermissionDenied, s.Type(), "blocked pre-provisioned user must fail closed")
+
+		// Ensure no bypass user was created under oidc-real-sub-bob.
+		_, lookupErr := manager.Store.GetUserByUserID(ctx, store.LockingStrengthNone, "oidc-real-sub-bob")
+		require.Error(t, lookupErr)
+	})
+
+	t.Run("preserves multi-account isolation and does not hijack active users with prior login", func(t *testing.T) {
+		manager, _, _ := createManagerWithNetworkMapStore(t)
+
+		accA, err := createAccount(manager, "acc-a", "owner-a", "alpha.example")
+		require.NoError(t, err)
+		accA.DomainCategory = types.PrivateCategory
+		accA.IsDomainPrimaryAccount = true
+		require.NoError(t, manager.Store.SaveAccount(ctx, accA))
+
+		accB, err := createAccount(manager, "acc-b", "owner-b", "beta.example")
+		require.NoError(t, err)
+		accB.DomainCategory = types.PrivateCategory
+		accB.IsDomainPrimaryAccount = true
+		require.NoError(t, manager.Store.SaveAccount(ctx, accB))
+
+		// Blocked integration user in Account A must NOT block login into Account B.
+		require.NoError(t, manager.Store.SaveUser(ctx, &types.User{
+			Id:        "placeholder-a",
+			AccountID: accA.Id,
+			Role:      types.UserRoleUser,
+			Blocked:   true,
+			Issued:    types.UserIssuedIntegration,
+			Email:     "carol@beta.example",
+		}))
+
+		gotAccID, gotUserID, err := manager.GetAccountIDFromUserAuth(ctx, auth.UserAuth{
+			UserId:         "oidc-sub-carol-b",
+			Email:          "carol@beta.example",
+			Domain:         "beta.example",
+			DomainCategory: types.PrivateCategory,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, accB.Id, gotAccID)
+		assert.Equal(t, "oidc-sub-carol-b", gotUserID)
+
+		// Active integration user in Account B who already logged in must NOT be re-keyed by another sub.
+		loggedInAt := time.Now().UTC().Add(-time.Hour)
+		require.NoError(t, manager.Store.SaveUser(ctx, &types.User{
+			Id:        "active-int-user-b",
+			AccountID: accB.Id,
+			Role:      types.UserRoleUser,
+			Issued:    types.UserIssuedIntegration,
+			Email:     "dave@beta.example",
+			LastLogin: &loggedInAt,
+		}))
+
+		_, _, err = manager.GetAccountIDFromUserAuth(ctx, auth.UserAuth{
+			UserId:         "different-sub-dave",
+			Email:          "dave@beta.example",
+			Domain:         "beta.example",
+			DomainCategory: types.PrivateCategory,
+		})
+		require.NoError(t, err)
+
+		stillPresent, err := manager.Store.GetUserByUserID(ctx, store.LockingStrengthNone, "active-int-user-b")
+		require.NoError(t, err, "previously logged-in integration user must not be replaced")
+		assert.Equal(t, "active-int-user-b", stillPresent.Id)
+	})
 }

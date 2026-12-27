@@ -223,7 +223,7 @@ func TestAPI_FailClosedWhenFieldEncryptNil(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, rec.Code, "create must fail closed without encryption key")
 
 	rec = doAPIReq(t, router, testAccountID, testAdminUserID, http.MethodGet, "/api/integrations/azure-idp/1", nil)
-	assert.Equal(t, http.StatusInternalServerError, rec.Code, "read must fail closed without encryption key")
+	assert.Equal(t, http.StatusNotFound, rec.Code, "metadata-only read does not require encryption key and returns 404 when missing")
 
 	rec = doAPIReq(t, router, testAccountID, testAdminUserID, http.MethodPost, "/api/integrations/azure-idp/1/sync", nil)
 	assert.Equal(t, http.StatusInternalServerError, rec.Code, "sync must fail closed without encryption key")

@@ -123,6 +123,32 @@ type User struct {
 	Meta        *Meta    `json:"meta,omitempty"`
 }
 
+// UnmarshalJSON decodes a SCIM User resource, accepting both JSON booleans and
+// Entra-style string booleans ("True"/"False") for the active attribute.
+func (u *User) UnmarshalJSON(data []byte) error {
+	type userAlias User
+	aux := &struct {
+		Active json.RawMessage `json:"active,omitempty"`
+		*userAlias
+	}{
+		userAlias: (*userAlias)(u),
+	}
+	if err := json.Unmarshal(data, aux); err != nil {
+		return err
+	}
+	trimmed := strings.TrimSpace(string(aux.Active))
+	if trimmed == "" || trimmed == "null" {
+		u.Active = nil
+		return nil
+	}
+	active, err := ParseFlexibleBool(aux.Active)
+	if err != nil {
+		return fmt.Errorf("parse active: %w", err)
+	}
+	u.Active = &active
+	return nil
+}
+
 // GroupMember represents a member entry in an RFC 7643 Group resource.
 type GroupMember struct {
 	Value   string `json:"value"`

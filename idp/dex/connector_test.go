@@ -203,3 +203,41 @@ func TestUpdateConnector_AllowsSameTypeUpdate(t *testing.T) {
 	require.NoError(t, json.Unmarshal(conn.Config, &m))
 	assert.Equal(t, "https://login.microsoftonline.com/new/v2.0", m["issuer"])
 }
+
+func TestStaticEntraConnectorDefaultsUserIDKeyToOID(t *testing.T) {
+	conn := Connector{
+		ID:   "entra-static",
+		Type: "entra",
+		Name: "Entra Static",
+		Config: map[string]any{
+			"issuer":       "https://login.microsoftonline.com/tid/v2.0",
+			"clientID":     "client-id",
+			"clientSecret": "client-secret",
+		},
+	}
+
+	sc, err := conn.ToStorageConnector()
+	require.NoError(t, err)
+	assert.Equal(t, "oidc", sc.Type)
+
+	var cfg map[string]any
+	require.NoError(t, json.Unmarshal(sc.Config, &cfg))
+	assert.Equal(t, "oid", cfg["userIDKey"], "static entra connector must default userIDKey to oid")
+	assert.Equal(t, map[string]any{"email": "preferred_username"}, cfg["claimMapping"])
+
+	// Explicit userIDKey in config must not be overwritten.
+	customConn := Connector{
+		ID:   "entra-custom",
+		Type: "entra",
+		Name: "Entra Custom",
+		Config: map[string]any{
+			"issuer":    "https://login.microsoftonline.com/tid/v2.0",
+			"userIDKey": "sub",
+		},
+	}
+	scCustom, err := customConn.ToStorageConnector()
+	require.NoError(t, err)
+	var customCfg map[string]any
+	require.NoError(t, json.Unmarshal(scCustom.Config, &customCfg))
+	assert.Equal(t, "sub", customCfg["userIDKey"])
+}

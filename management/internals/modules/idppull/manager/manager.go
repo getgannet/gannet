@@ -530,7 +530,13 @@ func (m *managerImpl) UpdateGoogleIntegration(ctx context.Context, accountID, us
 	unlock := m.lockAccount(accountID)
 	defer unlock()
 
-	current, err := m.repo.GetIntegration(ctx, accountID, id, idppull.ProviderGoogle)
+	hasNewKey := input.ServiceAccountKey != nil && strings.TrimSpace(*input.ServiceAccountKey) != ""
+	var current *idppull.Integration
+	if hasNewKey {
+		current, err = m.repo.GetIntegration(ctx, accountID, id, idppull.ProviderGoogle)
+	} else {
+		current, err = m.repo.GetIntegrationWithCredential(ctx, accountID, id, idppull.ProviderGoogle)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -549,7 +555,6 @@ func (m *managerImpl) UpdateGoogleIntegration(ctx context.Context, accountID, us
 		}
 	}
 
-	hasNewKey := input.ServiceAccountKey != nil && strings.TrimSpace(*input.ServiceAccountKey) != ""
 	if identityChanged && !hasNewKey {
 		return nil, status.Errorf(status.InvalidArgument, "service_account_key is required when changing customer_id")
 	}
@@ -697,7 +702,13 @@ func (m *managerImpl) UpdateAzureIntegration(ctx context.Context, accountID, use
 	unlock := m.lockAccount(accountID)
 	defer unlock()
 
-	current, err := m.repo.GetIntegration(ctx, accountID, id, idppull.ProviderAzure)
+	hasNewSecret := input.ClientSecret != nil && strings.TrimSpace(*input.ClientSecret) != ""
+	var current *idppull.Integration
+	if hasNewSecret {
+		current, err = m.repo.GetIntegration(ctx, accountID, id, idppull.ProviderAzure)
+	} else {
+		current, err = m.repo.GetIntegrationWithCredential(ctx, accountID, id, idppull.ProviderAzure)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -726,7 +737,6 @@ func (m *managerImpl) UpdateAzureIntegration(ctx context.Context, accountID, use
 		}
 	}
 
-	hasNewSecret := input.ClientSecret != nil && strings.TrimSpace(*input.ClientSecret) != ""
 	if identityChanged && !hasNewSecret {
 		return nil, status.Errorf(status.InvalidArgument, "client_secret is required when changing tenant_id or client_id")
 	}
@@ -850,6 +860,7 @@ func (m *managerImpl) releaseIntegrationOwnership(ctx context.Context, integrati
 	if err != nil {
 		return err
 	}
+	usersToRelease := make([]*types.User, 0)
 	for _, u := range accountUsers {
 		if u.IsServiceUser || u.Role == types.UserRoleOwner {
 			continue
@@ -858,9 +869,12 @@ func (m *managerImpl) releaseIntegrationOwnership(ctx context.Context, integrati
 			updated := u.Copy()
 			updated.Issued = types.UserIssuedAPI
 			updated.IntegrationReference = integration_reference.IntegrationReference{}
-			if _, err := m.accountManager.SaveOrAddUser(ctx, integration.AccountID, activity.SystemInitiator, updated, false); err != nil {
-				return err
-			}
+			usersToRelease = append(usersToRelease, updated)
+		}
+	}
+	if len(usersToRelease) > 0 {
+		if _, err := m.accountManager.SaveOrAddUsers(ctx, integration.AccountID, activity.SystemInitiator, usersToRelease, false); err != nil {
+			return err
 		}
 	}
 

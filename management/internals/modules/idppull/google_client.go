@@ -111,15 +111,15 @@ func (c *ProviderClient) FetchGoogle(ctx context.Context, cfg GoogleFetchConfig)
 		return nil, err
 	}
 
-	for idx := range groups {
-		if !shouldFetchGroupMembers(groups[idx].Name, cfg.GroupPrefixes, cfg.UserGroupPrefixes) {
-			continue
+	err = fetchGroupMembersConcurrent(ctx, groups, cfg.GroupPrefixes, cfg.UserGroupPrefixes, defaultGroupMemberConcurrency, func(fetchCtx context.Context, groupID string) ([]string, error) {
+		members, memberErr := c.listGoogleGroupMembers(fetchCtx, dirBase, dirExpect, accessToken, groupID, emailToExtID)
+		if memberErr != nil {
+			return nil, fmt.Errorf("fetch Google group members: %w", memberErr)
 		}
-		members, err := c.listGoogleGroupMembers(ctx, dirBase, dirExpect, accessToken, groups[idx].ExternalID, emailToExtID)
-		if err != nil {
-			return nil, fmt.Errorf("fetch Google group members: %w", err)
-		}
-		groups[idx].MemberExternalIDs = members
+		return members, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return &RemoteDirectorySnapshot{
@@ -369,7 +369,8 @@ func (c *ProviderClient) listGoogleGroupMembers(
 	escapedGroupID := url.PathEscape(groupID)
 	for page := 0; page < c.maxPages; page++ {
 		query := url.Values{
-			"maxResults": {googleMemberPageSize},
+			"maxResults":               {googleMemberPageSize},
+			"includeDerivedMembership": {"true"},
 		}
 		if pageToken != "" {
 			query.Set("pageToken", pageToken)

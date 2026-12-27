@@ -279,6 +279,7 @@ func applyOIDCDefaults(connType string, config map[string]interface{}) map[strin
 		setDefault(augmented, "getUserInfo", true)
 	case "entra":
 		setDefault(augmented, "claimMapping", map[string]string{"email": "preferred_username"})
+		setDefault(augmented, "userIDKey", "oid")
 	case "okta", "pocketid":
 		augmented["scopes"] = []string{"openid", "profile", "email", "groups"}
 	case "adfs":

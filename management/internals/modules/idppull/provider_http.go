@@ -8,15 +8,17 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
 
 const (
-	defaultProviderHTTPTimeout = 30 * time.Second
-	defaultMaxResponseBytes    = 10 << 20 // 10 MiB
-	defaultMaxPaginationPages  = 500
-	maxSanitizedErrorLen       = 256
+	defaultProviderHTTPTimeout    = 30 * time.Second
+	defaultMaxResponseBytes       = 10 << 20 // 10 MiB
+	defaultMaxPaginationPages     = 500
+	defaultGroupMemberConcurrency = 5
+	maxSanitizedErrorLen          = 256
 )
 
 const (
@@ -271,4 +273,77 @@ func matchesAnyPrefix(name string, prefixes []string) bool {
 		}
 	}
 	return false
+}
+
+// fetchGroupMembersConcurrent fetches group memberships for matching groups using
+// a bounded worker pool, cancelling remaining work on the first error.
+func fetchGroupMembersConcurrent(
+	ctx context.Context,
+	groups []RemoteGroup,
+	groupPrefixes []string,
+	userGroupPrefixes []string,
+	maxWorkers int,
+	fetchFn func(ctx context.Context, groupID string) ([]string, error),
+) error {
+	targets := make([]int, 0, len(groups))
+	for idx := range groups {
+		if shouldFetchGroupMembers(groups[idx].Name, groupPrefixes, userGroupPrefixes) {
+			targets = append(targets, idx)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	if maxWorkers <= 0 {
+		maxWorkers = defaultGroupMemberConcurrency
+	}
+	workers := min(maxWorkers, len(targets))
+
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan int, len(targets))
+	for _, idx := range targets {
+		jobs <- idx
+	}
+	close(jobs)
+
+	results := make([][]string, len(groups))
+	var (
+		errOnce  sync.Once
+		firstErr error
+		wg       sync.WaitGroup
+	)
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if fetchCtx.Err() != nil {
+					return
+				}
+				members, err := fetchFn(fetchCtx, groups[idx].ExternalID)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+				results[idx] = members
+			}
+		}()
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+
+	for _, idx := range targets {
+		groups[idx].MemberExternalIDs = results[idx]
+	}
+	return nil
 }

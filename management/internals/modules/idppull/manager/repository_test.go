@@ -78,18 +78,35 @@ func TestRepository_EncryptionAndFailClosed(t *testing.T) {
 	assert.True(t, strings.HasPrefix(rawStored, encryptedCredentialPrefix), "stored credential must carry enc:v1: prefix")
 	assert.NotContains(t, rawStored, secretVal, "plaintext secret must never be stored in DB")
 
-	// Reading, listing, and updating without encryption key must fail closed.
-	_, err = nilEncryptRepo.GetIntegration(ctx, "acc-1", created.ID, idppull.ProviderAzure)
-	require.Error(t, err, "GetIntegration must fail closed when fieldEncrypt is nil")
+	// Metadata-only GetIntegration and ListIntegrations succeed without decrypting credentials.
+	metaOnly, err := nilEncryptRepo.GetIntegration(ctx, "acc-1", created.ID, idppull.ProviderAzure)
+	require.NoError(t, err, "metadata-only GetIntegration must not require encryption key")
+	assert.Empty(t, metaOnly.Credential)
+	assert.Empty(t, metaOnly.EncryptedCredential)
+	assert.Equal(t, "tenant-1", metaOnly.TenantID)
 
-	_, err = nilEncryptRepo.ListIntegrations(ctx, "acc-1", idppull.ProviderAzure)
-	require.Error(t, err, "ListIntegrations with existing rows must fail closed when fieldEncrypt is nil")
+	listed, err := nilEncryptRepo.ListIntegrations(ctx, "acc-1", idppull.ProviderAzure)
+	require.NoError(t, err, "metadata-only ListIntegrations must not require encryption key")
+	require.Len(t, listed, 1)
+	assert.Empty(t, listed[0].Credential)
+
+	// Credential-loading reads and updates without encryption key must fail closed.
+	_, err = nilEncryptRepo.GetIntegrationWithCredential(ctx, "acc-1", created.ID, idppull.ProviderAzure)
+	require.Error(t, err, "GetIntegrationWithCredential must fail closed when fieldEncrypt is nil")
 
 	err = nilEncryptRepo.UpdateIntegration(ctx, created)
 	require.Error(t, err, "UpdateIntegration must fail closed when fieldEncrypt is nil")
 
+	// Credential-loading read with a rotated/mismatched key must fail closed while metadata reads still succeed.
+	rotatedRepo := NewRepository(sqlStore.Conn(), newTestFieldEncrypt(t))
+	_, err = rotatedRepo.GetIntegrationWithCredential(ctx, "acc-1", created.ID, idppull.ProviderAzure)
+	require.Error(t, err, "GetIntegrationWithCredential must fail closed with rotated encryption key")
+	metaWithRotatedKey, err := rotatedRepo.GetIntegration(ctx, "acc-1", created.ID, idppull.ProviderAzure)
+	require.NoError(t, err, "metadata-only GetIntegration must succeed with rotated key")
+	assert.Equal(t, created.ID, metaWithRotatedKey.ID)
+
 	// Reading with valid fieldEncrypt decrypts properly.
-	loaded, err := repo.GetIntegration(ctx, "acc-1", created.ID, idppull.ProviderAzure)
+	loaded, err := repo.GetIntegrationWithCredential(ctx, "acc-1", created.ID, idppull.ProviderAzure)
 	require.NoError(t, err)
 	assert.Equal(t, secretVal, loaded.Credential)
 
@@ -122,12 +139,12 @@ func TestRepository_EncryptionAndFailClosed(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, status.AlreadyExists, s.Type())
 
-	// Tampered unencrypted credential row must fail closed on read.
+	// Tampered unencrypted credential row must fail closed on credential-loading read.
 	require.NoError(t, sqlStore.Conn().DB(nil).
 		Table("idp_pull_integrations").
 		Where("id = ?", created.ID).
 		Update("encrypted_credential", "plaintext-tampered").Error)
-	_, err = repo.GetIntegration(ctx, "acc-1", created.ID, idppull.ProviderAzure)
+	_, err = repo.GetIntegrationWithCredential(ctx, "acc-1", created.ID, idppull.ProviderAzure)
 	require.Error(t, err, "unencrypted DB value must fail closed")
 }
 

@@ -1187,6 +1187,12 @@ func (am *DefaultAccountManager) BuildUserInfosForAccount(ctx context.Context, a
 			if err != nil {
 				return nil, err
 			}
+		} else if localUser.Issued == types.UserIssuedIntegration {
+			info, err = localUser.ToUserInfo(nil)
+			if err != nil {
+				return nil, err
+			}
+			info.NonDeletable = localUser.NonDeletable
 		} else {
 			name := ""
 			if localUser.IsServiceUser {
