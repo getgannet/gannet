@@ -177,7 +177,7 @@ func TestBaseServerHAFoundationSharedKeyMigrationsLeasesHealthAndDrain(t *testin
 	require.NoError(t, replica2.initHA(ctx))
 	t.Cleanup(func() { replica2.stopHA(context.Background()) })
 
-	// Verify pinned migration ledger recorded all 4 HA steps including Slice 3 peer jobs.
+	// Verify pinned migration ledger recorded all 5 HA steps including Gannet modules upgrade.
 	runner, err := migrate.NewRunner(conn, migrate.StoreManagement)
 	require.NoError(t, err)
 	applied, err := runner.AppliedVersions(ctx)
@@ -186,6 +186,7 @@ func TestBaseServerHAFoundationSharedKeyMigrationsLeasesHealthAndDrain(t *testin
 	assert.Contains(t, applied, migrate.Version("0002_ha_worker_leases"))
 	assert.Contains(t, applied, migrate.Version("0003_ha_server_key"))
 	assert.Contains(t, applied, migrate.Version("0004_ha_peer_jobs"))
+	assert.Contains(t, applied, migrate.Version("0005_gannet_modules_schema"))
 
 	// Both replicas must share the exact same Management server WireGuard key.
 	key1, ok1 := replica1.haServerKey()
@@ -518,4 +519,66 @@ func TestBaseServerConcurrentStopHAWorkersWaitsForTeardown(t *testing.T) {
 	<-stop1Done
 	<-stop2Done
 	assert.True(t, exited.Load())
+}
+
+func TestHAManagementMigrationUpgradeStep0005(t *testing.T) {
+	ctx := context.Background()
+
+	steps := haManagementMigrationSteps()
+	var foundStep *migrate.Step
+	for i := range steps {
+		if steps[i].Version == migrate.Version("0005_gannet_modules_schema") {
+			foundStep = &steps[i]
+			break
+		}
+	}
+	require.NotNil(t, foundStep, "haManagementMigrationSteps must include 0005_gannet_modules_schema")
+	assert.True(t, foundStep.NonTransactional, "0005_gannet_modules_schema must be non-transactional")
+
+	// Simulate an existing HA cluster DB that already recorded steps 0001..0004 before
+	// Gannet module tables existed.
+	conn, err := db.OpenSqliteFile(ctx, t.TempDir(), "ha_upgrade_0005.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	require.NoError(t, conn.DB(nil).AutoMigrate(&migrate.Record{}))
+	now := time.Now().UTC()
+	for _, ver := range []string{
+		"0001_base_schema",
+		"0002_ha_worker_leases",
+		"0003_ha_server_key",
+		"0004_ha_peer_jobs",
+	} {
+		require.NoError(t, conn.DB(nil).Create(&migrate.Record{
+			StoreName:   string(migrate.StoreManagement),
+			Version:     ver,
+			Description: "pre-upgrade step",
+			AppliedAt:   now,
+		}).Error)
+	}
+
+	runner, err := migrate.NewRunner(conn, migrate.StoreManagement)
+	require.NoError(t, err)
+	require.NoError(t, runner.Run(ctx, steps))
+
+	applied, err := runner.AppliedVersions(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, applied, migrate.Version("0005_gannet_modules_schema"))
+
+	for _, table := range []string{
+		"edr_integrations",
+		"edr_devices",
+		"edr_peer_bypasses",
+		"idp_pull_integrations",
+		"scim_integrations",
+		"notification_channels",
+		"event_streaming_integrations",
+		"flow_settings",
+		"network_traffic_events",
+	} {
+		assert.True(t, conn.DB(nil).Migrator().HasTable(table), "expected table %s after 0005_gannet_modules_schema", table)
+	}
+
+	// Re-running migrations must be a clean no-op.
+	require.NoError(t, runner.Run(ctx, steps))
 }

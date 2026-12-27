@@ -1413,3 +1413,48 @@ func TestCreateCombinedHandlerRoutesFlowWSProxy(t *testing.T) {
 
 	assert.False(t, restCalled, "/ws-proxy/flow must be routed to wsProxy rather than REST httpHandler")
 }
+
+func TestCombinedConfigNATSTLSFieldsAndValidation(t *testing.T) {
+	clearCombinedConfigEnvironment(t)
+	contents := `server:
+  exposedAddress: "https://gannet.example.com:443"
+  authSecret: "secret"
+  dataDir: "/tmp/gannet"
+  store:
+    engine: "postgres"
+    dsn: "postgres://pg:5432/gannet"
+    encryptionKey: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+  activityStore:
+    engine: "postgres"
+    dsn: "postgres://pg:5432/gannet"
+  accessLogStore:
+    engine: "postgres"
+    dsn: "postgres://pg:5432/gannet"
+  authStore:
+    engine: "postgres"
+    dsn: "postgres://pg:5432/gannet"
+  auth:
+    issuer: "https://gannet.example.com/oauth2"
+    sessionCookieEncryptionKey: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+  ha:
+    enabled: true
+    natsEndpoints: "tls://nats-1:4222"
+    tlsCaFile: "/etc/gannet/nats/ca.crt"
+    tlsCertFile: "/etc/gannet/nats/client.crt"
+    tlsKeyFile: "/etc/gannet/nats/client.key"
+    redisAddr: "redis://valkey:6379/0"
+`
+	path := writeCombinedConfig(t, "ha-tls.yaml", contents)
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate())
+
+	mgmtCfg, err := cfg.ToManagementConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "/etc/gannet/nats/ca.crt", mgmtCfg.HA.TLSCAFile)
+	assert.Equal(t, "/etc/gannet/nats/client.crt", mgmtCfg.HA.TLSCertFile)
+	assert.Equal(t, "/etc/gannet/nats/client.key", mgmtCfg.HA.TLSKeyFile)
+
+	cfg.Server.HA.TLSKeyFile = ""
+	require.ErrorContains(t, cfg.Validate(), "TLS configuration")
+}

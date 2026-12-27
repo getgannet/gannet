@@ -17,6 +17,12 @@ const (
 	EnvSingleNodeMode = "SINGLE_NODE_MODE"
 	// EnvNATSEndpoints configures the comma-separated NATS Core endpoints for Signal HA.
 	EnvNATSEndpoints = "NATS_ENDPOINTS"
+	// EnvNATSTLSCAFile configures the optional CA bundle PEM file for Signal HA NATS TLS.
+	EnvNATSTLSCAFile = "NATS_TLS_CA_FILE"
+	// EnvNATSTLSCertFile configures the optional client certificate PEM file for Signal HA NATS mTLS.
+	EnvNATSTLSCertFile = "NATS_TLS_CERT_FILE"
+	// EnvNATSTLSKeyFile configures the optional client private key PEM file for Signal HA NATS mTLS.
+	EnvNATSTLSKeyFile = "NATS_TLS_KEY_FILE"
 	// EnvPeerQueueSize configures the bounded inbound per-peer queue capacity in Signal HA.
 	EnvPeerQueueSize = "NB_SIGNAL_PEER_QUEUE_SIZE"
 	// EnvHealthListenAddr configures the optional internal HTTP health listener for Signal.
@@ -30,6 +36,9 @@ const (
 type Config struct {
 	SingleNodeMode   bool
 	NATSEndpoints    string
+	TLSCAFile        string
+	TLSCertFile      string
+	TLSKeyFile       string
 	PeerQueueSize    int
 	HealthListenAddr string
 }
@@ -49,6 +58,9 @@ func LoadConfigFromEnv() (Config, error) {
 	cfg := Config{
 		SingleNodeMode:   singleNode,
 		NATSEndpoints:    strings.TrimSpace(os.Getenv(EnvNATSEndpoints)),
+		TLSCAFile:        strings.TrimSpace(os.Getenv(EnvNATSTLSCAFile)),
+		TLSCertFile:      strings.TrimSpace(os.Getenv(EnvNATSTLSCertFile)),
+		TLSKeyFile:       strings.TrimSpace(os.Getenv(EnvNATSTLSKeyFile)),
 		PeerQueueSize:    PeerQueueSizeFromEnv(),
 		HealthListenAddr: strings.TrimSpace(os.Getenv(EnvHealthListenAddr)),
 	}
@@ -69,6 +81,9 @@ func (c Config) Validate() error {
 	if !c.SingleNodeMode {
 		if _, err := hanats.ParseEndpoints(c.NATSEndpoints); err != nil {
 			return fmt.Errorf("invalid %s: %w", EnvNATSEndpoints, err)
+		}
+		if err := hanats.ValidateTLSConfig(c.TLSCAFile, c.TLSCertFile, c.TLSKeyFile); err != nil {
+			return fmt.Errorf("invalid NATS TLS configuration: %w", err)
 		}
 	}
 

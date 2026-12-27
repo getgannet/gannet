@@ -72,7 +72,10 @@ func TestInventoryCompletenessAndTaskNames(t *testing.T) {
 		}
 	}
 
-	assert.GreaterOrEqual(t, categoryCounts[CategorySingletonLease], 7)
+	assert.GreaterOrEqual(t, categoryCounts[CategorySingletonLease], 10)
+	assert.True(t, seenTasks[TaskEDRSync], "inventory must include TaskEDRSync")
+	assert.True(t, seenTasks[TaskIdpPullSync], "inventory must include TaskIdpPullSync")
+	assert.True(t, seenTasks[TaskTrafficFlowRetentionCleanup], "inventory must include TaskTrafficFlowRetentionCleanup")
 	assert.GreaterOrEqual(t, categoryCounts[CategoryKeyedOrIdempotent], 3)
 	assert.GreaterOrEqual(t, categoryCounts[CategoryEveryReplica], 10)
 }

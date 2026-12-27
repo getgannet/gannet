@@ -26,6 +26,9 @@ func clearSignalCmdHAEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv(signaldispatcher.EnvSingleNodeMode, "")
 	t.Setenv(signaldispatcher.EnvNATSEndpoints, "")
+	t.Setenv(signaldispatcher.EnvNATSTLSCAFile, "")
+	t.Setenv(signaldispatcher.EnvNATSTLSCertFile, "")
+	t.Setenv(signaldispatcher.EnvNATSTLSKeyFile, "")
 	t.Setenv(signaldispatcher.EnvPeerQueueSize, "")
 	t.Setenv(signaldispatcher.EnvHealthListenAddr, "")
 }

@@ -1294,3 +1294,63 @@ func TestManager_RotatedEncryptionKeyAllowsMetadataCredentialReplaceAndDelete(t 
 	// DeleteIntegration must succeed even when the stored ciphertext cannot be decrypted (Google still uses key1).
 	require.NoError(t, rotatedMgr.DeleteGoogleIntegration(ctx, testAccountID, testAdminUserID, origGoogle.ID))
 }
+
+func TestManager_RunSchedulerExternallyManaged(t *testing.T) {
+	ctx := context.Background()
+	var calls atomic.Int32
+	fetcher := &stubFetcher{
+		azureFn: func(_ context.Context, _ idppull.AzureFetchConfig) (*idppull.RemoteDirectorySnapshot, error) {
+			calls.Add(1)
+			return &idppull.RemoteDirectorySnapshot{}, nil
+		},
+	}
+
+	// Do not call Start() (mirrors HA mode); true enables field encryption for credentials.
+	env := newTestEnv(t, Options{
+		Fetcher:               fetcher,
+		SchedulerTickInterval: 20 * time.Millisecond,
+		Workers:               2,
+	}, true)
+
+	_, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
+		ClientSecret: base64.StdEncoding.EncodeToString([]byte("sched-secret")),
+		ClientID:     "client-1",
+		TenantID:     "tenant-1",
+	})
+	require.NoError(t, err)
+
+	time.Sleep(60 * time.Millisecond)
+	assert.Equal(t, int32(0), calls.Load(), "scheduler must not run until RunScheduler is invoked")
+
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.mgr.RunScheduler(runCtx)
+	}()
+
+	require.Eventually(t, func() bool {
+		return calls.Load() >= 1
+	}, 2*time.Second, 15*time.Millisecond, "RunScheduler should execute due IdP pull sync")
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunScheduler did not exit after context cancellation")
+	}
+
+	// Re-invoking RunScheduler (simulating HA lease re-acquisition) must work cleanly.
+	runCtx2, cancel2 := context.WithCancel(ctx)
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		env.mgr.RunScheduler(runCtx2)
+	}()
+	cancel2()
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second RunScheduler invocation did not exit after context cancellation")
+	}
+}

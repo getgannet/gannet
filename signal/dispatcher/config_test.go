@@ -11,6 +11,9 @@ func clearSignalHAEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv(EnvSingleNodeMode, "")
 	t.Setenv(EnvNATSEndpoints, "")
+	t.Setenv(EnvNATSTLSCAFile, "")
+	t.Setenv(EnvNATSTLSCertFile, "")
+	t.Setenv(EnvNATSTLSKeyFile, "")
 	t.Setenv(EnvPeerQueueSize, "")
 	t.Setenv(EnvHealthListenAddr, "")
 }
@@ -87,6 +90,31 @@ func TestLoadConfigFromEnv_HAModeValidation(t *testing.T) {
 		_, err := LoadConfigFromEnv()
 		require.Error(t, err)
 		assert.ErrorContains(t, err, EnvHealthListenAddr)
+	})
+
+	t.Run("loads valid NATS TLS/mTLS env vars", func(t *testing.T) {
+		clearSignalHAEnv(t)
+		t.Setenv(EnvSingleNodeMode, "false")
+		t.Setenv(EnvNATSEndpoints, "tls://nats-1:4222")
+		t.Setenv(EnvNATSTLSCAFile, "/etc/nats/ca.crt")
+		t.Setenv(EnvNATSTLSCertFile, "/etc/nats/client.crt")
+		t.Setenv(EnvNATSTLSKeyFile, "/etc/nats/client.key")
+
+		cfg, err := LoadConfigFromEnv()
+		require.NoError(t, err)
+		assert.Equal(t, "/etc/nats/ca.crt", cfg.TLSCAFile)
+		assert.Equal(t, "/etc/nats/client.crt", cfg.TLSCertFile)
+		assert.Equal(t, "/etc/nats/client.key", cfg.TLSKeyFile)
+	})
+
+	t.Run("rejects partial NATS mTLS cert/key env vars", func(t *testing.T) {
+		clearSignalHAEnv(t)
+		t.Setenv(EnvSingleNodeMode, "false")
+		t.Setenv(EnvNATSEndpoints, "tls://nats-1:4222")
+		t.Setenv(EnvNATSTLSCertFile, "/etc/nats/client.crt")
+
+		_, err := LoadConfigFromEnv()
+		require.ErrorContains(t, err, "TLS configuration")
 	})
 }
 

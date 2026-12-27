@@ -104,6 +104,9 @@ type ServerConfig struct {
 type HAConfig struct {
 	Enabled           bool          `yaml:"enabled"`
 	NATSEndpoints     string        `yaml:"natsEndpoints"`
+	TLSCAFile         string        `yaml:"tlsCaFile"`
+	TLSCertFile       string        `yaml:"tlsCertFile"`
+	TLSKeyFile        string        `yaml:"tlsKeyFile"`
 	RedisAddr         string        `yaml:"redisAddr"`
 	ReconcileInterval time.Duration `yaml:"reconcileInterval"`
 	HealthListenAddr  string        `yaml:"healthListenAddr"`
@@ -631,6 +634,9 @@ func (c *CombinedConfig) buildHAConfig() nbconfig.HAConfig {
 	return nbconfig.HAConfig{
 		Enabled:           c.Server.HA.Enabled,
 		NATSEndpoints:     c.Server.HA.NATSEndpoints,
+		TLSCAFile:         c.Server.HA.TLSCAFile,
+		TLSCertFile:       c.Server.HA.TLSCertFile,
+		TLSKeyFile:        c.Server.HA.TLSKeyFile,
 		RedisAddr:         c.Server.HA.RedisAddr,
 		ReconcileInterval: &reconcile,
 		HealthListenAddr:  c.Server.HA.HealthListenAddr,

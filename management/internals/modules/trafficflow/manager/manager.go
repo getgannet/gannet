@@ -172,6 +172,27 @@ func (m *managerImpl) DeleteAccountData(ctx context.Context, accountID string) e
 	return errors.Join(errSettings, errEvents)
 }
 
+// InvalidateAccountCache evicts cached enrichment metadata for accountID.
+func (m *managerImpl) InvalidateAccountCache(accountID string) {
+	if m.enricher != nil {
+		m.enricher.InvalidateAccount(trafficflow.AccountID(accountID))
+	}
+}
+
+// CleanupExpiredEvents deletes traffic events older than the configured retention period.
+func (m *managerImpl) CleanupExpiredEvents(ctx context.Context) error {
+	if m.worker == nil {
+		return nil
+	}
+	_, err := m.worker.CleanupOnce(ctx)
+	return err
+}
+
+// RetentionConfig returns the configured retention days and cleanup interval.
+func (m *managerImpl) RetentionConfig() (int, time.Duration) {
+	return m.cfg.RetentionDays, m.cfg.CleanupInterval
+}
+
 func (m *managerImpl) Close() {
 	if m.worker != nil {
 		m.worker.Stop()

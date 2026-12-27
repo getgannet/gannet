@@ -511,3 +511,58 @@ func TestMCPOffByDefault(t *testing.T) {
 
 	assert.Equal(t, metrics.MCPMetrics{}, m.mcpMetrics()(), "the metrics report MCP off and unused")
 }
+
+func TestResolveMCPGrantStoreAddr(t *testing.T) {
+	t.Run("standalone falls back to env cache address", func(t *testing.T) {
+		t.Setenv(nbcache.RedisStoreEnvVar, "")
+		t.Setenv("NB_IDP_CACHE_REDIS_ADDRESS", "")
+
+		srv := NewServer(&Config{
+			NbConfig: &nbconfig.Config{
+				HA: nbconfig.HAConfig{Enabled: false, RedisAddr: "redis://ignored:6379/0"},
+			},
+		})
+		addr, err := srv.resolveMCPGrantStoreAddr()
+		require.NoError(t, err)
+		assert.Empty(t, addr)
+
+		t.Setenv(nbcache.RedisStoreEnvVar, "redis://standalone-redis:6379/0")
+		addr, err = srv.resolveMCPGrantStoreAddr()
+		require.NoError(t, err)
+		assert.Equal(t, "redis://standalone-redis:6379/0", addr)
+	})
+
+	t.Run("HA mode uses server.ha.redisAddr even when env is unset", func(t *testing.T) {
+		t.Setenv(nbcache.RedisStoreEnvVar, "")
+		t.Setenv("NB_IDP_CACHE_REDIS_ADDRESS", "")
+
+		srv := NewServer(&Config{
+			NbConfig: &nbconfig.Config{
+				HA: nbconfig.HAConfig{
+					Enabled:   true,
+					RedisAddr: "  redis://valkey.ha:6379/0  ",
+				},
+			},
+		})
+		addr, err := srv.resolveMCPGrantStoreAddr()
+		require.NoError(t, err)
+		assert.Equal(t, "redis://valkey.ha:6379/0", addr)
+	})
+
+	t.Run("HA mode fails closed when server.ha.redisAddr is empty", func(t *testing.T) {
+		t.Setenv(nbcache.RedisStoreEnvVar, "")
+		t.Setenv("NB_IDP_CACHE_REDIS_ADDRESS", "")
+
+		srv := NewServer(&Config{
+			NbConfig: &nbconfig.Config{
+				HA: nbconfig.HAConfig{
+					Enabled:   true,
+					RedisAddr: "   ",
+				},
+			},
+		})
+		addr, err := srv.resolveMCPGrantStoreAddr()
+		require.ErrorContains(t, err, "server.ha.redisAddr")
+		assert.Empty(t, addr)
+	})
+}

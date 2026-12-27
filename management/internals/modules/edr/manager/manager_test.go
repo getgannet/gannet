@@ -435,3 +435,53 @@ func TestManager_DisableIntegrationClearsStateAndHidesBypasses(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, bypassedAfterDisable, "disabled EDR integration must not expose stale bypasses")
 }
+
+func TestManager_RunSchedulerExternallyManaged(t *testing.T) {
+	vendorClient := &stubVendorClient{}
+	h := newAPITestHarness(t, VendorRegistry{edr.VendorFleetDM: vendorClient})
+	ctx := context.Background()
+
+	// Construct a manager with startScheduler=false (HA mode) and short tick interval.
+	mgr := NewManagerWithOptions(
+		h.mgr.repo,
+		h.sqlStore,
+		h.mgr.permissionsManager,
+		VendorRegistry{edr.VendorFleetDM: vendorClient},
+		20*time.Millisecond,
+		false,
+	)
+	t.Cleanup(mgr.Stop)
+
+	_, _, err := mgr.CreateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+		Vendor:             edr.VendorFleetDM,
+		Enabled:            true,
+		Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+		APIURL:             "https://fleet.example.com",
+		LastSyncedInterval: 24,
+		Credentials:        &edr.Credentials{APIToken: "tok"},
+	})
+	require.NoError(t, err)
+
+	// Without RunScheduler active, no background sync runs.
+	time.Sleep(60 * time.Millisecond)
+	assert.Equal(t, int32(0), vendorClient.calls.Load(), "disabled local scheduler must not poll vendor API")
+
+	// Start RunScheduler under a lease-like context; it should poll due integrations and exit cleanly on cancel.
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.RunScheduler(runCtx)
+	}()
+
+	require.Eventually(t, func() bool {
+		return vendorClient.calls.Load() >= 1
+	}, 2*time.Second, 15*time.Millisecond, "RunScheduler should dispatch due EDR sync")
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunScheduler did not exit after context cancellation")
+	}
+}

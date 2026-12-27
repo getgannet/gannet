@@ -7,6 +7,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 
+	"github.com/netbirdio/netbird/management/internals/ha/fanout"
 	"github.com/netbirdio/netbird/management/internals/modules/agentnetwork"
 	"github.com/netbirdio/netbird/management/internals/modules/edr"
 	edrmanager "github.com/netbirdio/netbird/management/internals/modules/edr/manager"
@@ -137,7 +138,17 @@ func (s *BaseServer) AccountManager() account.Manager {
 			tfMgr.AddEventHook(forwardTrafficEventToStreaming(s.EventStreamingDispatcher()))
 			accountManager.AddAccountDeletionHook(tfMgr.DeleteAccountData)
 			if secretsMgr, ok := s.SecretsManager().(*nbgrpc.TimeBasedAuthSecretsManager); ok {
-				tfMgr.SetOnFlowSettingsChanged(secretsMgr.PushFlowConfig)
+				if coord := s.HAFanoutCoordinator(); coord != nil {
+					coord.RegisterFlowConfigUpdater(func(pushCtx context.Context, accountID fanout.AccountID) {
+						secretsMgr.PushFlowConfig(pushCtx, string(accountID))
+					})
+					tfMgr.SetOnFlowSettingsChanged(func(pushCtx context.Context, accountID string) {
+						secretsMgr.PushFlowConfig(pushCtx, accountID)
+						coord.PublishFlowConfigUpdated(pushCtx, fanout.AccountID(accountID))
+					})
+				} else {
+					tfMgr.SetOnFlowSettingsChanged(secretsMgr.PushFlowConfig)
+				}
 				accountManager.AddGroupMembershipHook(tfMgr.NotifyFlowGroupMembershipChanged)
 			}
 		})
@@ -294,13 +305,21 @@ func (s *BaseServer) EventStreamingDispatcher() *eventstreaming.Dispatcher {
 // EventStreamingManager returns the permission-checked manager for event streaming integrations.
 func (s *BaseServer) EventStreamingManager() eventstreaming.Manager {
 	return Create(s, func() eventstreaming.Manager {
-		return eventstreamingmanager.NewManager(
+		mgr := eventstreamingmanager.NewManager(
 			s.EventStreamingRepository(),
 			s.EventStreamingDispatcher(),
 			s.AccountManager(),
 			s.PermissionsManager(),
 			eventstreaming.DefaultValidationOptions(),
 		)
+		if s.isHAEnabled() {
+			mgr.SetOnIntegrationChanged(func(ctx context.Context, accountID string) {
+				if coord := s.HAFanoutCoordinator(); coord != nil {
+					coord.PublishCacheInvalidated(ctx, fanout.AccountID(accountID), "event_streaming", "update")
+				}
+			})
+		}
+		return mgr
 	})
 }
 
@@ -353,7 +372,7 @@ func (s *BaseServer) EDRManager() edr.Manager {
 func (s *BaseServer) edrManagerImpl() *edrmanager.Impl {
 	return Create(s, func() *edrmanager.Impl {
 		repo := edrmanager.NewRepository(s.DBConn(), s.FieldEncrypt())
-		mgr := edrmanager.NewManager(repo, s.Store(), s.PermissionsManager())
+		mgr := edrmanager.NewManagerWithSchedulerEnabled(repo, s.Store(), s.PermissionsManager(), !s.isHAEnabled())
 		s.edrStop = mgr.Stop
 		s.OnStop(mgr.Stop)
 		return mgr
@@ -369,6 +388,7 @@ func (s *BaseServer) TrafficFlowManager() trafficflow.Manager {
 		eventsConn := s.TrafficFlowDBConn()
 		repo := trafficflowmanager.NewSplitRepository(mainConn, eventsConn)
 		cfg := trafficflowmanager.ConfigFromEnv(s.Config, s.mgmtPort)
+		cfg.DisableRetentionLoop = s.isHAEnabled()
 		mgr := trafficflowmanager.NewManager(repo, s.Store(), s.PermissionsManager(), s.GeoLocationManager(), cfg)
 		restore := nbgrpc.SetFlowConfigProvider(mgr)
 		var stopOnce sync.Once

@@ -155,6 +155,39 @@ func (m *managerImpl) Start() {
 	m.mu.Unlock()
 }
 
+// RunScheduler runs the periodic IdP pull sync scheduler and its bounded worker
+// pool until ctx is cancelled or Stop is called, waiting for in-flight workers
+// to finish before returning. Intended for externally managed execution such as
+// an HA leased singleton worker.
+func (m *managerImpl) RunScheduler(ctx context.Context) {
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	defer m.wg.Done()
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopRootWatch := context.AfterFunc(m.rootCtx, cancel)
+	defer stopRootWatch()
+
+	jobCh := make(chan idppull.IntegrationSchedule, defaultJobQueueSize)
+	var localWG sync.WaitGroup
+	for range m.workers {
+		localWG.Add(1)
+		go func() {
+			defer localWG.Done()
+			m.runWorkerOn(runCtx, jobCh)
+		}()
+	}
+
+	m.runSchedulerLoop(runCtx, jobCh)
+	localWG.Wait()
+}
+
 // Stop cancels all scheduled and in-flight syncs and waits until every worker exits.
 // Stop is idempotent and concurrent callers block until clean shutdown completes.
 func (m *managerImpl) Stop() {
@@ -253,7 +286,10 @@ func (m *managerImpl) untrackIntegrationLocked(accountID string, id idppull.Inte
 
 func (m *managerImpl) runScheduler(ctx context.Context) {
 	defer m.wg.Done()
+	m.runSchedulerLoop(ctx, m.jobCh)
+}
 
+func (m *managerImpl) runSchedulerLoop(ctx context.Context, jobCh chan<- idppull.IntegrationSchedule) {
 	ticker := time.NewTicker(m.tickInterval)
 	defer ticker.Stop()
 
@@ -262,12 +298,12 @@ func (m *managerImpl) runScheduler(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.enqueueDueIntegrations(ctx)
+			m.enqueueDueIntegrations(ctx, jobCh)
 		}
 	}
 }
 
-func (m *managerImpl) enqueueDueIntegrations(ctx context.Context) {
+func (m *managerImpl) enqueueDueIntegrations(ctx context.Context, jobCh chan<- idppull.IntegrationSchedule) {
 	schedules, err := m.repo.ListEnabledSchedules(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -282,7 +318,7 @@ func (m *managerImpl) enqueueDueIntegrations(ctx context.Context) {
 			continue
 		}
 		select {
-		case m.jobCh <- sched:
+		case jobCh <- sched:
 		case <-ctx.Done():
 			return
 		default:
@@ -355,12 +391,15 @@ func (m *managerImpl) clearBackoff(id idppull.IntegrationID) {
 
 func (m *managerImpl) runWorker(ctx context.Context) {
 	defer m.wg.Done()
+	m.runWorkerOn(ctx, m.jobCh)
+}
 
+func (m *managerImpl) runWorkerOn(ctx context.Context, jobCh <-chan idppull.IntegrationSchedule) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case sched := <-m.jobCh:
+		case sched := <-jobCh:
 			if ctx.Err() != nil {
 				return
 			}

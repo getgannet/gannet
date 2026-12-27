@@ -49,7 +49,7 @@ func NewWorker(repo trafficflow.Repository, enricher *Enricher, cfg Config) *Wor
 	w.wg.Add(1)
 	go w.runIngest()
 
-	if cfg.RetentionDays > 0 {
+	if cfg.RetentionDays > 0 && !cfg.DisableRetentionLoop {
 		w.wg.Add(1)
 		go w.runRetention(retentionCtx)
 	}

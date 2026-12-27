@@ -57,8 +57,11 @@ func initSignalHA(ctx context.Context, meter metric.Meter) (*haRuntime, error) {
 	}
 
 	natsClient, err := hanats.Connect(hanats.Config{
-		Endpoints: cfg.NATSEndpoints,
-		Name:      "gannet-signal",
+		Endpoints:   cfg.NATSEndpoints,
+		Name:        "gannet-signal",
+		TLSCAFile:   cfg.TLSCAFile,
+		TLSCertFile: cfg.TLSCertFile,
+		TLSKeyFile:  cfg.TLSKeyFile,
 	})
 	if err != nil {
 		rt.closeOnStartupError()

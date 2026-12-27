@@ -630,3 +630,37 @@ func TestAPI_UndecryptableKeyRotationRecovery(t *testing.T) {
 	rec = env.doRequest(t, testAccountID, testAdminUserID, http.MethodDelete, fmt.Sprintf("/api/integrations/event-streaming/%d", oldItem2.ID), nil)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
+
+func TestManager_OnIntegrationChangedCallback(t *testing.T) {
+	env := newTestEnv(t, eventstreaming.ValidationOptions{})
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	var changed []string
+	env.manager.SetOnIntegrationChanged(func(_ context.Context, accountID string) {
+		mu.Lock()
+		changed = append(changed, accountID)
+		mu.Unlock()
+	})
+
+	created, err := env.manager.CreateIntegration(ctx, testAccountID, testAdminUserID, eventstreaming.CreateIntegrationInput{
+		Name:     "HA Hook",
+		Platform: eventstreaming.PlatformGenericHTTP,
+		Enabled:  true,
+		Config:   map[string]string{"url": "https://events.example.com/ingest"},
+	})
+	require.NoError(t, err)
+
+	disabled := false
+	_, err = env.manager.UpdateIntegration(ctx, testAccountID, testAdminUserID, created.ID, eventstreaming.UpdateIntegrationInput{
+		Enabled: &disabled,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, env.manager.DeleteIntegration(ctx, testAccountID, testAdminUserID, created.ID))
+	require.NoError(t, env.manager.DeleteAccountIntegrations(ctx, testAccountID))
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{testAccountID, testAccountID, testAccountID, testAccountID}, changed)
+}

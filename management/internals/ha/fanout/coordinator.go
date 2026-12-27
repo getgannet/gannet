@@ -101,6 +101,9 @@ type PeerRebuilder interface {
 // CacheInvalidator invalidates process-local caches for an account before rebuilding.
 type CacheInvalidator func(ctx context.Context, accountID AccountID)
 
+// FlowConfigUpdater pushes updated FlowConfig messages to locally connected peers of accountID.
+type FlowConfigUpdater func(ctx context.Context, accountID AccountID)
+
 // ReconcileReason describes why a reconciliation pass ran.
 type ReconcileReason string
 
@@ -212,14 +215,16 @@ type Coordinator struct {
 	cfg       Config
 	metrics   *coordinatorMetrics
 
-	mu              sync.Mutex
-	localPeers      map[PeerID]AccountID
-	accountPeers    map[AccountID]map[PeerID]struct{}
-	dirtyPeers      map[AccountID]map[PeerID]struct{}
-	pendingDeletes  map[AccountID]map[PeerID]struct{}
-	inFlight        map[AccountID]struct{}
-	overflowStreaks map[PeerID]int
-	invalidators    []CacheInvalidator
+	mu                 sync.Mutex
+	localPeers         map[PeerID]AccountID
+	accountPeers       map[AccountID]map[PeerID]struct{}
+	dirtyPeers         map[AccountID]map[PeerID]struct{}
+	pendingDeletes     map[AccountID]map[PeerID]struct{}
+	pendingFlowConfig  map[AccountID]struct{}
+	inFlight           map[AccountID]struct{}
+	overflowStreaks    map[PeerID]int
+	invalidators       []CacheInvalidator
+	flowConfigUpdaters []FlowConfigUpdater
 
 	subMu          sync.Mutex
 	sub            Subscription
@@ -278,18 +283,19 @@ func NewCoordinator(bus Bus, rebuilder PeerRebuilder, cfg Config) (*Coordinator,
 	}
 
 	return &Coordinator{
-		bus:             bus,
-		rebuilder:       rebuilder,
-		cfg:             cfg,
-		metrics:         metrics,
-		localPeers:      make(map[PeerID]AccountID),
-		accountPeers:    make(map[AccountID]map[PeerID]struct{}),
-		dirtyPeers:      make(map[AccountID]map[PeerID]struct{}),
-		pendingDeletes:  make(map[AccountID]map[PeerID]struct{}),
-		inFlight:        make(map[AccountID]struct{}),
-		overflowStreaks: make(map[PeerID]int),
-		workNotify:      make(chan struct{}, 1),
-		reconcileNotify: make(chan ReconcileReason, 1),
+		bus:               bus,
+		rebuilder:         rebuilder,
+		cfg:               cfg,
+		metrics:           metrics,
+		localPeers:        make(map[PeerID]AccountID),
+		accountPeers:      make(map[AccountID]map[PeerID]struct{}),
+		dirtyPeers:        make(map[AccountID]map[PeerID]struct{}),
+		pendingDeletes:    make(map[AccountID]map[PeerID]struct{}),
+		pendingFlowConfig: make(map[AccountID]struct{}),
+		inFlight:          make(map[AccountID]struct{}),
+		overflowStreaks:   make(map[PeerID]int),
+		workNotify:        make(chan struct{}, 1),
+		reconcileNotify:   make(chan ReconcileReason, 1),
 	}, nil
 }
 
@@ -301,6 +307,17 @@ func (c *Coordinator) RegisterCacheInvalidator(fn CacheInvalidator) {
 	}
 	c.mu.Lock()
 	c.invalidators = append(c.invalidators, fn)
+	c.mu.Unlock()
+}
+
+// RegisterFlowConfigUpdater registers a callback executed on the worker pool when a
+// remote replica publishes a FlowConfig update hint for an account.
+func (c *Coordinator) RegisterFlowConfigUpdater(fn FlowConfigUpdater) {
+	if fn == nil {
+		return
+	}
+	c.mu.Lock()
+	c.flowConfigUpdaters = append(c.flowConfigUpdaters, fn)
 	c.mu.Unlock()
 }
 
@@ -408,6 +425,7 @@ func (c *Coordinator) Stop() {
 	clear(c.accountPeers)
 	clear(c.dirtyPeers)
 	clear(c.pendingDeletes)
+	clear(c.pendingFlowConfig)
 	clear(c.inFlight)
 	clear(c.overflowStreaks)
 	c.mu.Unlock()
@@ -543,6 +561,32 @@ func (c *Coordinator) PublishPeersDisconnected(ctx context.Context, accountID Ac
 	c.publishPeerChunks(ctx, HintKindPeersDisconnected, accountID, peerIDs)
 }
 
+// PublishFlowConfigUpdated publishes a FlowConfig update hint so all other replicas push
+// updated FlowConfig payloads to their locally connected peers for accountID.
+func (c *Coordinator) PublishFlowConfigUpdated(ctx context.Context, accountID AccountID) {
+	c.publishHint(ctx, Hint{
+		Version:          HintProtocolVersion,
+		Kind:             HintKindFlowConfigUpdated,
+		AccountID:        accountID,
+		OriginInstanceID: c.cfg.InstanceID,
+		Resource:         "flow_config",
+		Operation:        "update",
+	})
+}
+
+// PublishCacheInvalidated publishes an account-scoped cache invalidation hint so other
+// replicas evict process-local caches without triggering full peer network map rebuilds.
+func (c *Coordinator) PublishCacheInvalidated(ctx context.Context, accountID AccountID, resource, operation string) {
+	c.publishHint(ctx, Hint{
+		Version:          HintProtocolVersion,
+		Kind:             HintKindCacheInvalidated,
+		AccountID:        accountID,
+		OriginInstanceID: c.cfg.InstanceID,
+		Resource:         resource,
+		Operation:        operation,
+	})
+}
+
 func (c *Coordinator) publishPeerChunks(ctx context.Context, kind HintKind, accountID AccountID, peerIDs []PeerID) {
 	for start := 0; start < len(peerIDs); start += MaxPeersPerHint {
 		end := min(start+MaxPeersPerHint, len(peerIDs))
@@ -584,10 +628,17 @@ func (c *Coordinator) recordPublishError(ctx context.Context, hint Hint, err err
 
 	// Never fail the already-committed PostgreSQL write; mark affected local peers dirty
 	// so this replica converges cleanly while remote replicas converge on reconcile.
-	if hint.Kind == HintKindAccountUpdated || len(hint.PeerIDs) == 0 {
+	switch hint.Kind {
+	case HintKindFlowConfigUpdated, HintKindCacheInvalidated:
+		return
+	case HintKindAccountUpdated:
 		c.MarkAccountDirty(hint.AccountID)
-	} else {
-		c.MarkPeersDirty(hint.AccountID, hint.PeerIDs)
+	default:
+		if len(hint.PeerIDs) == 0 {
+			c.MarkAccountDirty(hint.AccountID)
+		} else {
+			c.MarkPeersDirty(hint.AccountID, hint.PeerIDs)
+		}
 	}
 }
 
@@ -922,7 +973,27 @@ func (c *Coordinator) handleHintPayload(data []byte) {
 				c.UnregisterLocalPeer(PeerID(pid))
 			}
 		}
+	case HintKindFlowConfigUpdated:
+		// Dispatch asynchronously onto the bounded worker pool so DB reads in
+		// PushFlowConfig never block the NATS subscription callback goroutine.
+		c.enqueueFlowConfigUpdate(hint.AccountID)
+	case HintKindCacheInvalidated:
+		// Account caches were already invalidated above; no peer map rebuild needed.
 	}
+}
+
+func (c *Coordinator) enqueueFlowConfigUpdate(accountID AccountID) {
+	if accountID == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.stopped || len(c.flowConfigUpdaters) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	c.pendingFlowConfig[accountID] = struct{}{}
+	c.mu.Unlock()
+	c.signalWorker()
 }
 
 func (c *Coordinator) enqueuePeersDeleted(accountID AccountID, peerIDs []PeerID) {
@@ -998,6 +1069,7 @@ type workerTaskKind int
 const (
 	workerTaskRebuild workerTaskKind = iota
 	workerTaskDelete
+	workerTaskFlowConfig
 )
 
 type workerTask struct {
@@ -1021,6 +1093,8 @@ func (c *Coordinator) rebuildWorker(ctx context.Context) {
 			switch task.kind {
 			case workerTaskDelete:
 				c.applyPeerDeletes(opCtx, task.accountID, task.peerIDs)
+			case workerTaskFlowConfig:
+				c.applyFlowConfigUpdate(opCtx, task.accountID)
 			case workerTaskRebuild:
 				if err := c.rebuildAccountPeers(opCtx, task.accountID, task.peerIDs); err != nil {
 					c.rebuildsErrors.Add(1)
@@ -1063,6 +1137,17 @@ func (c *Coordinator) applyPeerDeletes(ctx context.Context, accountID AccountID,
 	}
 }
 
+func (c *Coordinator) applyFlowConfigUpdate(ctx context.Context, accountID AccountID) {
+	c.mu.Lock()
+	updaters := make([]FlowConfigUpdater, len(c.flowConfigUpdaters))
+	copy(updaters, c.flowConfigUpdaters)
+	c.mu.Unlock()
+
+	for _, fn := range updaters {
+		fn(ctx, accountID)
+	}
+}
+
 func (c *Coordinator) popNextWork() (workerTask, bool, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1073,10 +1158,25 @@ func (c *Coordinator) popNextWork() (workerTask, bool, bool) {
 	if acc, list, ok := c.popAccountPeersLocked(c.pendingDeletes); ok {
 		return workerTask{kind: workerTaskDelete, accountID: acc, peerIDs: list}, true, c.hasReadyWorkLocked()
 	}
+	if acc, ok := c.popAccountSetLocked(c.pendingFlowConfig); ok {
+		return workerTask{kind: workerTaskFlowConfig, accountID: acc}, true, c.hasReadyWorkLocked()
+	}
 	if acc, list, ok := c.popAccountPeersLocked(c.dirtyPeers); ok {
 		return workerTask{kind: workerTaskRebuild, accountID: acc, peerIDs: list}, true, c.hasReadyWorkLocked()
 	}
 	return workerTask{}, false, false
+}
+
+func (c *Coordinator) popAccountSetLocked(queue map[AccountID]struct{}) (AccountID, bool) {
+	for acc := range queue {
+		if _, running := c.inFlight[acc]; running {
+			continue
+		}
+		delete(queue, acc)
+		c.inFlight[acc] = struct{}{}
+		return acc, true
+	}
+	return "", false
 }
 
 func (c *Coordinator) popAccountPeersLocked(queue map[AccountID]map[PeerID]struct{}) (AccountID, []PeerID, bool) {
@@ -1105,6 +1205,11 @@ func (c *Coordinator) popAccountPeersLocked(queue map[AccountID]map[PeerID]struc
 
 func (c *Coordinator) hasReadyWorkLocked() bool {
 	for acc := range c.pendingDeletes {
+		if _, running := c.inFlight[acc]; !running {
+			return true
+		}
+	}
+	for acc := range c.pendingFlowConfig {
 		if _, running := c.inFlight[acc]; !running {
 			return true
 		}
