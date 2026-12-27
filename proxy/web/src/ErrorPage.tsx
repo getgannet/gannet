@@ -9,7 +9,7 @@ import type { ErrorData } from "@/data";
 
 export function ErrorPage({ code, title, message, proxy = true, destination = true, requestId, simple = false, retryUrl }: Readonly<ErrorData>) {
   useEffect(() => {
-    document.title = `${title} - NetBird Service`;
+    document.title = `${title} - Gannet Service`;
   }, [title]);
 
   const [timestamp] = useState(() => new Date().toISOString());
@@ -50,7 +50,7 @@ export function ErrorPage({ code, title, message, proxy = true, destination = tr
         </Button>
         <Button
           variant="secondary"
-          onClick={() => globalThis.open("https://docs.netbird.io", "_blank", "noopener,noreferrer")}
+          onClick={() => globalThis.open("https://github.com/getgannet/gannet", "_blank", "noopener,noreferrer")}
         >
           <BookText size={16} />
           Documentation

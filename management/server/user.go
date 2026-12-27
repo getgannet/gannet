@@ -176,7 +176,7 @@ func (am *DefaultAccountManager) createNewIdpUser(ctx context.Context, accountID
 	}
 
 	if user != nil {
-		return nil, status.Errorf(status.UserAlreadyExists, "can't invite a user with an existing NetBird account")
+		return nil, status.Errorf(status.UserAlreadyExists, "can't invite a user with an existing Gannet account")
 	}
 
 	users, err := am.idpManager.GetUserByEmail(ctx, invite.Email)
@@ -185,7 +185,7 @@ func (am *DefaultAccountManager) createNewIdpUser(ctx context.Context, accountID
 	}
 
 	if len(users) > 0 {
-		return nil, status.Errorf(status.UserAlreadyExists, "can't invite a user with an existing NetBird account")
+		return nil, status.Errorf(status.UserAlreadyExists, "can't invite a user with an existing Gannet account")
 	}
 
 	return am.idpManager.CreateUser(ctx, invite.Email, invite.Name, accountID, inviterUser.Email)
@@ -216,7 +216,7 @@ func (am *DefaultAccountManager) createEmbeddedIdpUser(ctx context.Context, acco
 
 	for _, user := range existingUsers {
 		if strings.EqualFold(user.Email, invite.Email) {
-			return nil, status.Errorf(status.UserAlreadyExists, "can't invite a user with an existing NetBird account")
+			return nil, status.Errorf(status.UserAlreadyExists, "can't invite a user with an existing Gannet account")
 		}
 	}
 
@@ -418,7 +418,7 @@ func (am *DefaultAccountManager) InviteUser(ctx context.Context, accountID strin
 	// check if user account is already invited and account is not activated
 	pendingInvite := user.AppMetadata.WTPendingInvite
 	if pendingInvite == nil || !*pendingInvite {
-		return status.Errorf(status.PreconditionFailed, "can't invite a user with an activated NetBird account")
+		return status.Errorf(status.PreconditionFailed, "can't invite a user with an activated Gannet account")
 	}
 
 	err = am.idpManager.InviteUserByID(ctx, user.ID)

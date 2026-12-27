@@ -204,7 +204,7 @@ func initializeConfig() error {
 	}
 	applyAccessLogStoreEnv(config.Server.AccessLogStore)
 
-	log.Infof("Starting combined NetBird server")
+	log.Infof("Starting combined Gannet server")
 	logConfig(config)
 	logEnvVars()
 	return nil
