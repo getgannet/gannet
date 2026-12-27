@@ -6,6 +6,7 @@ import (
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
 	nbpeer "github.com/netbirdio/netbird/management/server/peer"
 	"github.com/netbirdio/netbird/management/server/types"
+	"github.com/netbirdio/netbird/shared/management/networkmap"
 	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
 )
 
@@ -68,6 +69,10 @@ func (w *ControllerWrapper) GetValidatedPeerWithMap(ctx context.Context, isRequi
 
 func (w *ControllerWrapper) GetValidatedPeerWithComponents(ctx context.Context, isRequiresApproval bool, accountID string, p *nbpeer.Peer) (*nbpeer.Peer, *types.NetworkMapComponents, []*nmdata.PostureChecks, int64, error) {
 	return w.inner.GetValidatedPeerWithComponents(ctx, isRequiresApproval, accountID, p)
+}
+
+func (w *ControllerWrapper) GetValidatedPeerWithNetworkMapData(ctx context.Context, isRequiresApproval bool, accountID string, peer *nbpeer.Peer) (*nbpeer.Peer, *networkmap.NetworkMapData, []*nmdata.PostureChecks, int64, error) {
+	return w.inner.GetValidatedPeerWithNetworkMapData(ctx, isRequiresApproval, accountID, peer)
 }
 
 func (w *ControllerWrapper) GetDNSDomain(settings *types.Settings) string {

@@ -16,7 +16,6 @@ import (
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
 	"github.com/netbirdio/netbird/management/internals/server/config"
 	accountmgr "github.com/netbirdio/netbird/management/server/account"
-	"github.com/netbirdio/netbird/management/server/integrations/integrated_validator"
 	nbpeer "github.com/netbirdio/netbird/management/server/peer"
 	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/management/server/types"
@@ -68,34 +67,25 @@ func TestSendInitialSync_ComponentPathUsesValidatorApproval(t *testing.T) {
 		Status: &nbpeer.PeerStatus{RequiresApproval: true},
 	}
 
-	mockValidator := integrated_validator.NewMockIntegratedValidator(ctrl)
-	mockValidator.EXPECT().
-		IsNotValidPeer(gomock.Any(), "account-1", peer, []string{"all"}, settings.Extra).
-		Return(true, false, nil)
-
-	components := types.EmptyNetworkMapComponents(&types.NetworkMapComponents{
+	restrictedNmapData := &networkmap.NetworkMapData{
 		Network: &nmdata.Network{
 			Identifier: "network-1",
 			Net:        net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net.CIDRMask(16, 32)},
 		},
-	})
+	}
 	mockController := network_map.NewMockController(ctrl)
 	mockController.EXPECT().GetDNSDomain(settings).Return("netbird.cloud")
-	mockController.EXPECT().
-		GetValidatedPeerWithComponents(gomock.Any(), true, "account-1", peer).
-		Return(peer, components, nil, int64(0), nil)
 
 	s := &Server{
-		config:                  &config.Config{},
-		accountManager:          mockAccountManager,
-		secretsManager:          &TimeBasedAuthSecretsManager{wgKey: serverKey},
-		integratedPeerValidator: mockValidator,
-		networkMapController:    mockController,
-		challenger:              newCertChallenger("", serverKey),
+		config:               &config.Config{},
+		accountManager:       mockAccountManager,
+		secretsManager:       &TimeBasedAuthSecretsManager{wgKey: serverKey},
+		networkMapController: mockController,
+		challenger:           newCertChallenger("", serverKey),
 	}
 
 	stream := &initialSyncRecordingStream{}
-	err = s.sendInitialSync(ctx, clientKey.PublicKey(), peer, &types.NetworkMap{}, nil, stream, 0, settings, func() {})
+	err = s.sendInitialSync(ctx, clientKey.PublicKey(), peer, restrictedNmapData, nil, stream, 0, settings, nil, func() {})
 	require.NoError(t, err)
 	require.NotNil(t, stream.sent)
 

@@ -200,11 +200,22 @@ func setPeerApprovalEnabled(t *testing.T, manager *DefaultAccountManager, accoun
 func syncPeerMap(t *testing.T, manager *DefaultAccountManager, accountID string, peer *nbpeer.Peer) (*types.NetworkMap, []*nmdata.PostureChecks, int64) {
 	t.Helper()
 
-	_, networkMap, postureChecks, dnsFwdPort, err := manager.SyncPeer(context.Background(), types.PeerSync{
+	ctx := context.Background()
+	syncedPeer, peerNotValid, _, _, err := manager.SyncPeer(ctx, types.PeerSync{
 		WireGuardPubKey: peer.Key,
 		Meta:            peer.Meta,
 	}, accountID)
 	require.NoError(t, err)
+
+	settings, err := manager.Store.GetAccountSettings(ctx, store.LockingStrengthNone, accountID)
+	require.NoError(t, err)
+
+	validatedPeer, nmapData, postureChecks, dnsFwdPort, err := manager.networkMapController.GetValidatedPeerWithNetworkMapData(ctx, peerNotValid, accountID, syncedPeer)
+	require.NoError(t, err)
+
+	dnsName := manager.networkMapController.GetDNSDomain(settings)
+	peersCustomZone := nmapData.PeersCustomZone(ctx, accountID, dnsName)
+	networkMap := nmapData.GetPeerNetworkMap(ctx, validatedPeer.ID, peersCustomZone)
 	return networkMap, postureChecks, dnsFwdPort
 }
 
