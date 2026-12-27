@@ -27,8 +27,10 @@ import (
 const (
 	// envRelayAuthSecret is the standalone relay --auth-secret env name so split
 	// and combined deployments share it.
-	envRelayAuthSecret    = "NB_AUTH_SECRET" //nolint:gosec // env var name, not a credential
-	envStoreEncryptionKey = "NB_STORE_ENCRYPTION_KEY"
+	envRelayAuthSecret            = "NB_AUTH_SECRET" //nolint:gosec // env var name, not a credential
+	envStoreEncryptionKey         = "NB_STORE_ENCRYPTION_KEY"
+	envSessionCookieEncryptionKey = "NB_IDP_SESSION_COOKIE_ENCRYPTION_KEY" //nolint:gosec // env var name, not a credential
+	encryptionKeyFileName         = "encryption.key"
 )
 
 // CombinedConfig is the root configuration for the combined server.
@@ -76,14 +78,17 @@ type ServerConfig struct {
 	SignalURI string       `yaml:"signalUri"` // External signal server (disables local signal)
 
 	// Management settings (simplified mode)
-	DisableAnonymousMetrics bool               `yaml:"disableAnonymousMetrics"`
-	DisableGeoliteUpdate    bool               `yaml:"disableGeoliteUpdate"`
-	Auth                    AuthConfig         `yaml:"auth"`
-	Store                   StoreConfig        `yaml:"store"`
-	ActivityStore           StoreConfig        `yaml:"activityStore"`
-	AccessLogStore          StoreConfig        `yaml:"accessLogStore"`
-	AuthStore               StoreConfig        `yaml:"authStore"`
-	ReverseProxy            ReverseProxyConfig `yaml:"reverseProxy"`
+	DisableAnonymousMetrics     bool               `yaml:"disableAnonymousMetrics"`
+	DisableGeoliteUpdate        bool               `yaml:"disableGeoliteUpdate"`
+	DisableLegacyManagementPort bool               `yaml:"disableLegacyManagementPort"`
+	Auth                        AuthConfig         `yaml:"auth"`
+	Store                       StoreConfig        `yaml:"store"`
+	ActivityStore               StoreConfig        `yaml:"activityStore"`
+	AccessLogStore              StoreConfig        `yaml:"accessLogStore"`
+	AuthStore                   StoreConfig        `yaml:"authStore"`
+	ReverseProxy                ReverseProxyConfig `yaml:"reverseProxy"`
+	SMTP                        *SMTPConfig        `yaml:"smtp,omitempty"`
+	TrafficFlow                 *TrafficFlowConfig `yaml:"trafficFlow,omitempty"`
 
 	SupportedSyncMessageVersions           *int           `yaml:"supportedSyncMessageVersions,omitempty"`
 	PerAccountSupportedSyncMessageVersions map[string]int `yaml:"perAccountSupportedSyncMessageVersions,omitempty"`
@@ -238,6 +243,26 @@ type ReverseProxyConfig struct {
 	TrustedPeers                  []string `yaml:"trustedPeers"`
 	AccessLogRetentionDays        int      `yaml:"accessLogRetentionDays"`
 	AccessLogCleanupIntervalHours int      `yaml:"accessLogCleanupIntervalHours"`
+}
+
+// SMTPConfig contains optional SMTP settings for email audit notifications.
+type SMTPConfig struct {
+	Host     string `yaml:"host"`
+	Port     uint16 `yaml:"port"`
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
+	From     string `yaml:"from"`
+	TLS      *bool  `yaml:"tls,omitempty"`
+}
+
+// TrafficFlowConfig contains optional settings for network traffic-flow collection and retention.
+type TrafficFlowConfig struct {
+	ReceiverURL          string        `yaml:"receiverUrl"`
+	RetentionDays        int           `yaml:"retentionDays"`
+	CleanupIntervalHours int           `yaml:"cleanupIntervalHours"`
+	Interval             time.Duration `yaml:"interval"`
+	TokenTTL             time.Duration `yaml:"tokenTtl"`
+	QueueSize            int           `yaml:"queueSize"`
 }
 
 // DefaultConfig returns a CombinedConfig with default values
@@ -428,8 +453,12 @@ func (c *CombinedConfig) applyManagementDefaults(exposedHost string) {
 		}
 	}
 
-	// Copy reverse proxy config from server
-	if len(c.Server.ReverseProxy.TrustedHTTPProxies) > 0 || c.Server.ReverseProxy.TrustedHTTPProxiesCount > 0 || len(c.Server.ReverseProxy.TrustedPeers) > 0 {
+	// Copy reverse proxy config from server whenever any field is configured.
+	if len(c.Server.ReverseProxy.TrustedHTTPProxies) > 0 ||
+		c.Server.ReverseProxy.TrustedHTTPProxiesCount > 0 ||
+		len(c.Server.ReverseProxy.TrustedPeers) > 0 ||
+		c.Server.ReverseProxy.AccessLogRetentionDays != 0 ||
+		c.Server.ReverseProxy.AccessLogCleanupIntervalHours != 0 {
 		c.Management.ReverseProxy = c.Server.ReverseProxy
 	}
 }
@@ -587,6 +616,11 @@ func (c *CombinedConfig) validateHA() error {
 	}
 	if authEngine != "postgres" {
 		return fmt.Errorf("server.authStore.engine (or server.auth.storage.type) must be postgres when server.ha.enabled is true, got %q", authEngine)
+	}
+
+	if strings.TrimSpace(c.Server.Auth.SessionCookieEncryptionKey) == "" &&
+		strings.TrimSpace(os.Getenv(envSessionCookieEncryptionKey)) == "" {
+		return fmt.Errorf("server.auth.sessionCookieEncryptionKey (or %s) is required when server.ha.enabled is true", envSessionCookieEncryptionKey)
 	}
 
 	return nil
@@ -827,6 +861,39 @@ func (c *CombinedConfig) ToManagementConfig() (*nbconfig.Config, error) {
 	callbackURL := strings.TrimSuffix(httpConfig.AuthIssuer, "/oauth2")
 	httpConfig.AuthCallbackURL = callbackURL + types.ProxyCallbackEndpointFull
 
+	var smtpCfg *nbconfig.SMTPConfig
+	if c.Server.SMTP != nil {
+		smtpCfg = &nbconfig.SMTPConfig{
+			Host:     c.Server.SMTP.Host,
+			Port:     c.Server.SMTP.Port,
+			Username: c.Server.SMTP.Username,
+			Password: c.Server.SMTP.Password,
+			From:     c.Server.SMTP.From,
+			TLS:      c.Server.SMTP.TLS,
+		}
+	}
+
+	var trafficFlowCfg *nbconfig.TrafficFlowConfig
+	if c.Server.TrafficFlow != nil {
+		trafficFlowCfg = &nbconfig.TrafficFlowConfig{
+			ReceiverURL:          c.Server.TrafficFlow.ReceiverURL,
+			RetentionDays:        c.Server.TrafficFlow.RetentionDays,
+			CleanupIntervalHours: c.Server.TrafficFlow.CleanupIntervalHours,
+			Interval:             util.Duration{Duration: c.Server.TrafficFlow.Interval},
+			TokenTTL:             util.Duration{Duration: c.Server.TrafficFlow.TokenTTL},
+			QueueSize:            c.Server.TrafficFlow.QueueSize,
+		}
+	}
+	if c.Server.ExposedAddress != "" {
+		if trafficFlowCfg == nil {
+			trafficFlowCfg = &nbconfig.TrafficFlowConfig{}
+		}
+		if strings.TrimSpace(trafficFlowCfg.ReceiverURL) == "" {
+			exposedProto, _, exposedHostPort := parseExposedAddress(c.Server.ExposedAddress)
+			trafficFlowCfg.ReceiverURL = fmt.Sprintf("%s://%s", exposedProto, exposedHostPort)
+		}
+	}
+
 	return &nbconfig.Config{
 		Stuns:                              stuns,
 		Relay:                              relayConfig,
@@ -836,6 +903,8 @@ func (c *CombinedConfig) ToManagementConfig() (*nbconfig.Config, error) {
 		HttpConfig:                         httpConfig,
 		StoreConfig:                        storeConfig,
 		ReverseProxy:                       reverseProxy,
+		SMTP:                               smtpCfg,
+		TrafficFlow:                        trafficFlowCfg,
 		DisableDefaultPolicy:               mgmt.DisableDefaultPolicy,
 		EmbeddedIdP:                        embeddedIdP,
 		HighestSupportedSyncMessageVersion: c.Server.SupportedSyncMessageVersions,
@@ -869,7 +938,7 @@ func ApplyEmbeddedIdPConfig(ctx context.Context, cfg *nbconfig.Config, mgmtPort 
 	if cfg.EmbeddedIdP.Storage.Type == "" {
 		cfg.EmbeddedIdP.Storage.Type = "sqlite3"
 	}
-	if cfg.EmbeddedIdP.Storage.Config.File == "" && cfg.Datadir != "" {
+	if cfg.EmbeddedIdP.Storage.Type != "postgres" && cfg.EmbeddedIdP.Storage.Config.File == "" && cfg.Datadir != "" {
 		cfg.EmbeddedIdP.Storage.Config.File = filePath.Join(cfg.Datadir, "idp.db")
 	}
 
@@ -892,32 +961,53 @@ func ApplyEmbeddedIdPConfig(ctx context.Context, cfg *nbconfig.Config, mgmtPort 
 	return nil
 }
 
-// EnsureEncryptionKey generates an encryption key if not set.
-// Unlike management server, we don't write back to the config file.
+// EnsureEncryptionKey loads or persists a DataStoreEncryptionKey under Datadir when not
+// explicitly configured, so encrypted integrations survive standalone restarts. In HA mode,
+// an explicit shared key is required across all replicas.
 func EnsureEncryptionKey(ctx context.Context, cfg *nbconfig.Config) error {
-	if cfg.DataStoreEncryptionKey != "" {
+	if strings.TrimSpace(cfg.DataStoreEncryptionKey) != "" {
 		return nil
 	}
 	if cfg.HA.Enabled {
 		return fmt.Errorf("server.store.encryptionKey is required when HA is enabled and must be identical across all replicas")
 	}
 
-	log.WithContext(ctx).Infof("DataStoreEncryptionKey is not set, generating a new key")
+	if cfg.Datadir != "" {
+		keyPath := filePath.Join(cfg.Datadir, encryptionKeyFileName)
+		if data, err := os.ReadFile(keyPath); err == nil {
+			if persisted := strings.TrimSpace(string(data)); persisted != "" {
+				cfg.DataStoreEncryptionKey = persisted
+				log.WithContext(ctx).Infof("DataStoreEncryptionKey loaded from %s", keyPath)
+				return nil
+			}
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("read persisted encryption key %s: %w", keyPath, err)
+		}
+
+		key, err := crypt.GenerateKey()
+		if err != nil {
+			return fmt.Errorf("generate datastore encryption key: %w", err)
+		}
+		if err := util.WriteBytesWithRestrictedPermission(ctx, keyPath, []byte(key+"\n")); err != nil {
+			return fmt.Errorf("persist datastore encryption key to %s: %w", keyPath, err)
+		}
+		cfg.DataStoreEncryptionKey = key
+		log.WithContext(ctx).Infof("DataStoreEncryptionKey generated and persisted to %s; back up this file or set server.store.encryptionKey", keyPath)
+		return nil
+	}
+
+	log.WithContext(ctx).Warnf("DataStoreEncryptionKey is not set and server.dataDir is empty; generating an ephemeral key")
 	key, err := crypt.GenerateKey()
 	if err != nil {
-		return fmt.Errorf("failed to generate datastore encryption key: %v", err)
+		return fmt.Errorf("generate datastore encryption key: %w", err)
 	}
 	cfg.DataStoreEncryptionKey = key
-	keyPreview := key[:8] + "..."
-	log.WithContext(ctx).Warnf("DataStoreEncryptionKey generated (%s); add it to your config file under 'server.store.encryptionKey' to persist across restarts", keyPreview)
-
 	return nil
 }
 
 // EnsurePeerAuthSigningKey creates the configured peer auth signing key when the file does not
-// exist yet. Unlike a standalone Management, which may run several instances that must share
-// one key, a combined server is the only signer and its local Relay and Signal derive the public
-// key from the same file. No configured file leaves peer auth off.
+// exist yet in standalone mode. In HA mode, every replica must share the same pre-provisioned
+// signing key file rather than generating divergent local keys.
 func EnsurePeerAuthSigningKey(ctx context.Context, cfg *CombinedConfig) error {
 	path := cfg.Server.PeerAuth.SigningKeyFile
 	if path == "" {
@@ -925,6 +1015,9 @@ func EnsurePeerAuthSigningKey(ctx context.Context, cfg *CombinedConfig) error {
 	}
 	if _, err := os.Stat(path); err == nil || !os.IsNotExist(err) {
 		return err
+	}
+	if cfg.Server.HA.Enabled {
+		return fmt.Errorf("server.peerAuth.signingKeyFile %q must exist and be shared across all replicas when HA is enabled", path)
 	}
 
 	_, key, err := ed25519.GenerateKey(rand.Reader)

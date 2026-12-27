@@ -11,7 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/netbirdio/netbird/management/internals/modules/edr"
+	nbpeer "github.com/netbirdio/netbird/management/server/peer"
+	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
+	"github.com/netbirdio/netbird/util/crypt"
 )
 
 type stubVendorClient struct {
@@ -112,7 +115,8 @@ func TestManager_SyncReconcilesComplianceAutoClearsBypassAndNotifies(t *testing.
 	require.NoError(t, err)
 	assert.False(t, bypassed, "bypass must be automatically cleared when device becomes naturally compliant")
 
-	// 3. Third sync reports device non-compliant -> invalidation and validation change callbacks fire.
+	// 3. Third sync reports device non-compliant -> validation change callback fires
+	// without firing invalidationNotifier (which would expire SSO logins).
 	nonCompliantDev := *compliantDev
 	nonCompliantDev.Compliant = false
 	require.NoError(t, nonCompliantDev.SetAttributes(edr.DeviceAttributes{ComplianceState: "noncompliant"}))
@@ -121,7 +125,7 @@ func TestManager_SyncReconcilesComplianceAutoClearsBypassAndNotifies(t *testing.
 	require.NoError(t, h.mgr.SyncNow(ctx, edr.AccountID(h.accountID), edr.VendorIntune))
 
 	mu.Lock()
-	assert.NotEmpty(t, invalidatedCall, "transition from compliant to non-compliant must fire invalidation listener")
+	assert.Empty(t, invalidatedCall, "EDR compliance transitions must not expire SSO logins via invalidation listener")
 	assert.NotEmpty(t, changedCalls)
 	mu.Unlock()
 }
@@ -302,4 +306,132 @@ func TestSyncScheduler_ConcurrentStopWaitsForInFlightSync(t *testing.T) {
 	close(release)
 	stopWG.Wait()
 	assert.Len(t, stopDone, 2)
+}
+
+func TestManager_UndecryptableCredentialsDoNotBrickComplianceOrRecovery(t *testing.T) {
+	h := newAPITestHarness(t, nil)
+	ctx := context.Background()
+
+	_, _, err := h.mgr.CreateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+		Vendor:             edr.VendorFleetDM,
+		Enabled:            true,
+		Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+		APIURL:             "https://fleet.example.com",
+		LastSyncedInterval: 24,
+		Credentials:        &edr.Credentials{APIToken: "initial-secret"},
+	})
+	require.NoError(t, err)
+
+	// Simulate an encryption key change on restart by constructing a new repository/manager
+	// with a different FieldEncrypt key over the same SQLite DB.
+	otherKey, err := crypt.GenerateKey()
+	require.NoError(t, err)
+	otherEnc, err := crypt.NewFieldEncrypt(otherKey)
+	require.NoError(t, err)
+	rotatedRepo := NewRepository(h.sqlStore.Conn(), otherEnc)
+	rotatedMgr := NewManagerWithOptions(rotatedRepo, h.sqlStore, h.mgr.permissionsManager, nil, time.Hour, false)
+
+	// Read-only metadata & compliance checks must still succeed instead of bricking the account.
+	got, _, err := rotatedMgr.GetIntegration(ctx, h.accountID, h.ownerID, edr.VendorFleetDM)
+	require.NoError(t, err)
+	assert.Equal(t, "https://fleet.example.com", got.APIURL)
+
+	active, err := rotatedMgr.HasActiveIntegration(ctx, h.accountID)
+	require.NoError(t, err)
+	assert.True(t, active)
+
+	peerObj, err := h.sqlStore.GetPeerByID(ctx, store.LockingStrengthNone, h.accountID, h.peerID)
+	require.NoError(t, err)
+	nonCompliant, _, err := rotatedMgr.IsPeerNonCompliant(ctx, h.accountID, peerObj, []string{h.groupID})
+	require.NoError(t, err)
+	assert.True(t, nonCompliant)
+
+	// Supplying fresh non-masked credentials via PUT must recover cleanly.
+	_, _, err = rotatedMgr.UpdateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+		Vendor:             edr.VendorFleetDM,
+		Enabled:            true,
+		Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+		APIURL:             "https://fleet.example.com",
+		LastSyncedInterval: 24,
+		Credentials:        &edr.Credentials{APIToken: "rotated-secret"},
+	})
+	require.NoError(t, err)
+
+	loaded, err := rotatedRepo.GetIntegration(ctx, edr.AccountID(h.accountID), edr.VendorFleetDM)
+	require.NoError(t, err)
+	assert.Equal(t, "rotated-secret", loaded.Credentials.APIToken)
+
+	// Deleting an integration encrypted under an old key must also succeed.
+	thirdKey, err := crypt.GenerateKey()
+	require.NoError(t, err)
+	thirdEnc, err := crypt.NewFieldEncrypt(thirdKey)
+	require.NoError(t, err)
+	deleteRepo := NewRepository(h.sqlStore.Conn(), thirdEnc)
+	deleteMgr := NewManagerWithOptions(deleteRepo, h.sqlStore, h.mgr.permissionsManager, nil, time.Hour, false)
+	require.NoError(t, deleteMgr.DeleteIntegration(ctx, h.accountID, h.ownerID, edr.VendorFleetDM))
+}
+
+func TestManager_ExemptsTemporaryWASMBrowserPeers(t *testing.T) {
+	h := newAPITestHarness(t, nil)
+	ctx := context.Background()
+
+	_, _, err := h.mgr.CreateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+		Vendor:             edr.VendorFleetDM,
+		Enabled:            true,
+		Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+		APIURL:             "https://fleet.example.com",
+		LastSyncedInterval: 24,
+		Credentials:        &edr.Credentials{APIToken: "tok"},
+	})
+	require.NoError(t, err)
+
+	wasmPeer := &nbpeer.Peer{
+		ID:        "wasm-peer-1",
+		AccountID: h.accountID,
+		Ephemeral: true,
+		Meta: nbpeer.PeerSystemMeta{
+			GoOS:          "js",
+			KernelVersion: "wasm",
+		},
+	}
+	nonCompliant, reason, err := h.mgr.IsPeerNonCompliant(ctx, h.accountID, wasmPeer, []string{h.groupID})
+	require.NoError(t, err)
+	assert.False(t, nonCompliant, "temporary WASM browser peers must be exempt from EDR device matching")
+	assert.Empty(t, reason)
+}
+
+func TestManager_DisableIntegrationClearsStateAndHidesBypasses(t *testing.T) {
+	h := newAPITestHarness(t, nil)
+	ctx := context.Background()
+
+	_, _, err := h.mgr.CreateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+		Vendor:             edr.VendorFleetDM,
+		Enabled:            true,
+		Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+		APIURL:             "https://fleet.example.com",
+		LastSyncedInterval: 24,
+		Credentials:        &edr.Credentials{APIToken: "tok"},
+	})
+	require.NoError(t, err)
+
+	_, err = h.mgr.BypassPeerCompliance(ctx, h.accountID, h.ownerID, h.peerID)
+	require.NoError(t, err)
+
+	bypassed, err := h.mgr.ListBypassedPeers(ctx, h.accountID, h.ownerID)
+	require.NoError(t, err)
+	require.Len(t, bypassed, 1)
+
+	_, _, err = h.mgr.UpdateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+		Vendor:             edr.VendorFleetDM,
+		Enabled:            false,
+		Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+		APIURL:             "https://fleet.example.com",
+		LastSyncedInterval: 24,
+		Credentials:        &edr.Credentials{APIToken: edr.MaskValue},
+	})
+	require.NoError(t, err)
+
+	bypassedAfterDisable, err := h.mgr.ListBypassedPeers(ctx, h.accountID, h.ownerID)
+	require.NoError(t, err)
+	assert.Empty(t, bypassedAfterDisable, "disabled EDR integration must not expose stale bypasses")
 }

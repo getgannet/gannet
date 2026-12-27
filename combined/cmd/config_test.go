@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +15,11 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
+	"google.golang.org/grpc"
+
+	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
+	"github.com/netbirdio/netbird/util/wsproxy"
 )
 
 func TestLoadConfigIgnoresEmptyNumericEnvironment(t *testing.T) {
@@ -1224,6 +1231,8 @@ func TestCombinedConfigHAValidation(t *testing.T) {
   exposedAddress: "https://netbird.example.com"
   authSecret: "shared-secret"
   dataDir: "/tmp/netbird"
+  auth:
+    sessionCookieEncryptionKey: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
   store:
     engine: "postgres"
     dsn: "postgres://gannet:pgpass@pg:5432/gannet"
@@ -1296,4 +1305,111 @@ func TestCombinedConfigHAValidation(t *testing.T) {
 		assert.Equal(t, 30*time.Second, mgmtCfg.HA.EffectiveReconcileInterval())
 		assert.Equal(t, "0.0.0.0:9001", mgmtCfg.HA.HealthListenAddr)
 	})
+
+	t.Run("rejects missing sessionCookieEncryptionKey in HA mode", func(t *testing.T) {
+		noCookieYAML := strings.Replace(validYAML, `  auth:
+    sessionCookieEncryptionKey: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+`, "", 1)
+		path := writeCombinedConfig(t, "ha_missing_cookie_key.yaml", noCookieYAML)
+		cfg, err := LoadConfig(path)
+		require.NoError(t, err)
+		require.ErrorContains(t, cfg.Validate(), "sessionCookieEncryptionKey")
+	})
+
+	t.Run("accepts NB_IDP_SESSION_COOKIE_ENCRYPTION_KEY env var in HA mode", func(t *testing.T) {
+		t.Setenv(envSessionCookieEncryptionKey, "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+		noCookieYAML := strings.Replace(validYAML, `  auth:
+    sessionCookieEncryptionKey: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+`, "", 1)
+		path := writeCombinedConfig(t, "ha_env_cookie_key.yaml", noCookieYAML)
+		cfg, err := LoadConfig(path)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Validate())
+	})
+}
+
+func TestEnsureEncryptionKeyPersistsAcrossRestarts(t *testing.T) {
+	dir := t.TempDir()
+	cfg1 := &nbconfig.Config{Datadir: dir}
+	require.NoError(t, EnsureEncryptionKey(context.Background(), cfg1))
+	require.NotEmpty(t, cfg1.DataStoreEncryptionKey)
+
+	keyPath := filepath.Join(dir, encryptionKeyFileName)
+	info, err := os.Stat(keyPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+
+	cfg2 := &nbconfig.Config{Datadir: dir}
+	require.NoError(t, EnsureEncryptionKey(context.Background(), cfg2))
+	assert.Equal(t, cfg1.DataStoreEncryptionKey, cfg2.DataStoreEncryptionKey, "subsequent restart must reuse persisted key")
+}
+
+func TestEnsurePeerAuthSigningKeyFailsClosedInHAMode(t *testing.T) {
+	dir := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.Server.HA.Enabled = true
+	cfg.Server.PeerAuth.SigningKeyFile = filepath.Join(dir, "missing-peer-auth.pem")
+
+	err := EnsurePeerAuthSigningKey(context.Background(), cfg)
+	require.ErrorContains(t, err, "must exist and be shared across all replicas")
+	_, statErr := os.Stat(cfg.Server.PeerAuth.SigningKeyFile)
+	assert.True(t, os.IsNotExist(statErr), "HA mode must not auto-generate a local divergent signing key")
+}
+
+func TestCombinedConfigMapsSMTPFlowAndReverseProxyRetention(t *testing.T) {
+	clearCombinedConfigEnvironment(t)
+	contents := `server:
+  exposedAddress: "https://gannet.example.com:443"
+  authSecret: "secret"
+  dataDir: "/tmp/gannet"
+  disableLegacyManagementPort: true
+  reverseProxy:
+    accessLogRetentionDays: 14
+    accessLogCleanupIntervalHours: 6
+  smtp:
+    host: "smtp.internal"
+    port: 2525
+    from: "alerts@gannet.example.com"
+    tls: false
+  trafficFlow:
+    retentionDays: 7
+    queueSize: 2048
+`
+	path := writeCombinedConfig(t, "parity.yaml", contents)
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate())
+	assert.True(t, cfg.Server.DisableLegacyManagementPort)
+
+	mgmtCfg, err := cfg.ToManagementConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 14, mgmtCfg.ReverseProxy.AccessLogRetentionDays)
+	assert.Equal(t, 6, mgmtCfg.ReverseProxy.AccessLogCleanupIntervalHours)
+	require.NotNil(t, mgmtCfg.SMTP)
+	assert.Equal(t, "smtp.internal", mgmtCfg.SMTP.Host)
+	assert.Equal(t, uint16(2525), mgmtCfg.SMTP.Port)
+	require.NotNil(t, mgmtCfg.SMTP.TLS)
+	assert.False(t, *mgmtCfg.SMTP.TLS)
+	require.NotNil(t, mgmtCfg.TrafficFlow)
+	assert.Equal(t, "https://gannet.example.com:443", mgmtCfg.TrafficFlow.ReceiverURL)
+	assert.Equal(t, 7, mgmtCfg.TrafficFlow.RetentionDays)
+	assert.Equal(t, 2048, mgmtCfg.TrafficFlow.QueueSize)
+}
+
+func TestCreateCombinedHandlerRoutesFlowWSProxy(t *testing.T) {
+	grpcSrv := grpc.NewServer()
+	defer grpcSrv.Stop()
+
+	restCalled := false
+	restHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		restCalled = true
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+
+	h := createCombinedHandler(grpcSrv, restHandler, nil, nil, noop.NewMeterProvider().Meter("test"), DefaultConfig())
+	req := httptest.NewRequest(http.MethodGet, wsproxy.ProxyPath+wsproxy.FlowComponent, nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	assert.False(t, restCalled, "/ws-proxy/flow must be routed to wsProxy rather than REST httpHandler")
 }

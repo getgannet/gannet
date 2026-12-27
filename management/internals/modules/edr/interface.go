@@ -32,7 +32,9 @@ func NewBypassNotFoundError(peerID PeerID) error {
 // Repository manages persistent EDR integrations, synced devices, and peer bypasses.
 type Repository interface {
 	GetIntegration(ctx context.Context, accountID AccountID, vendor Vendor) (*Integration, error)
+	GetIntegrationMeta(ctx context.Context, accountID AccountID, vendor Vendor) (*Integration, error)
 	GetActiveIntegration(ctx context.Context, accountID AccountID) (*Integration, error)
+	GetActiveIntegrationMeta(ctx context.Context, accountID AccountID) (*Integration, error)
 	ListAllEnabledIntegrations(ctx context.Context) ([]*Integration, error)
 	CreateIntegration(ctx context.Context, integration *Integration) error
 	UpdateIntegration(ctx context.Context, integration *Integration) error

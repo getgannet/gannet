@@ -57,11 +57,12 @@ func NormalizeUUID(uuid string) string {
 
 // PeerIdentity carries the peer attributes needed for EDR compliance evaluation.
 type PeerIdentity struct {
-	ID           PeerID
-	SerialNumber string
-	HardwareUUID string
-	CreatedAt    time.Time
-	Embedded     bool
+	ID               PeerID
+	SerialNumber     string
+	HardwareUUID     string
+	CreatedAt        time.Time
+	Embedded         bool
+	TemporaryBrowser bool
 }
 
 // EvaluationResult describes the outcome of evaluating a peer against an EDR integration.
@@ -302,7 +303,7 @@ func EvaluatePeer(
 	if integration == nil || !integration.Enabled {
 		return EvaluationResult{Compliant: true}
 	}
-	if peer.Embedded {
+	if peer.Embedded || peer.TemporaryBrowser {
 		return EvaluationResult{Compliant: true}
 	}
 	if !PeerInTargetGroups(integration, peerGroups) {
