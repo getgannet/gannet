@@ -305,3 +305,67 @@ func TestExtraSettingsManager_NotifyFlowGroupMembershipChanged(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+func TestManager_ExternalRetentionAndCacheInvalidation(t *testing.T) {
+	ctx := context.Background()
+	repo, sqlStore := newTestSQLiteRepo(t)
+	permMgr := permissions.NewManager(sqlStore)
+
+	now := time.Now().UTC()
+	require.NoError(t, repo.CreateBatch(ctx, []*trafficflow.TrafficEvent{
+		{
+			ID:               "evt-old",
+			AccountID:        "acc-ret",
+			FlowID:           "flow-old",
+			EventType:        trafficflow.EventTypeStart,
+			Direction:        trafficflow.DirectionEgress,
+			ConnectionType:   trafficflow.ConnectionTypeP2P,
+			Timestamp:        now.AddDate(0, 0, -40),
+			ReceiveTimestamp: now.AddDate(0, 0, -40),
+			WindowStart:      now.AddDate(0, 0, -40),
+			WindowEnd:        now.AddDate(0, 0, -40),
+		},
+		{
+			ID:               "evt-new",
+			AccountID:        "acc-ret",
+			FlowID:           "flow-new",
+			EventType:        trafficflow.EventTypeStart,
+			Direction:        trafficflow.DirectionEgress,
+			ConnectionType:   trafficflow.ConnectionTypeP2P,
+			Timestamp:        now,
+			ReceiveTimestamp: now,
+			WindowStart:      now,
+			WindowEnd:        now,
+		},
+	}))
+
+	mgr := NewManager(repo, sqlStore, permMgr, nil, Config{
+		SigningSecret:        "sec",
+		RetentionDays:        30,
+		CleanupInterval:      12 * time.Hour,
+		DisableRetentionLoop: true,
+	})
+	defer mgr.Close()
+
+	days, interval := mgr.RetentionConfig()
+	assert.Equal(t, 30, days)
+	assert.Equal(t, 12*time.Hour, interval)
+
+	// Because DisableRetentionLoop is true, old events remain until CleanupExpiredEvents runs.
+	time.Sleep(50 * time.Millisecond)
+	events, total, err := repo.ListByAccount(ctx, "acc-ret", trafficflow.TrafficEventFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), total)
+	assert.Len(t, events, 2)
+
+	// Explicit CleanupExpiredEvents (invoked by HA singleton worker) removes expired events.
+	require.NoError(t, mgr.CleanupExpiredEvents(ctx))
+	events, total, err = repo.ListByAccount(ctx, "acc-ret", trafficflow.TrafficEventFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), total)
+	require.Len(t, events, 1)
+	assert.Equal(t, "evt-new", events[0].ID)
+
+	// InvalidateAccountCache should not panic or fail.
+	mgr.InvalidateAccountCache("acc-ret")
+}

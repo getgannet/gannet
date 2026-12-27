@@ -5,6 +5,7 @@ import (
 	"context"
 	"maps"
 	"strconv"
+	"sync"
 
 	"github.com/netbirdio/netbird/management/internals/modules/eventstreaming"
 	"github.com/netbirdio/netbird/management/server/account"
@@ -21,6 +22,29 @@ type managerImpl struct {
 	accountManager     account.Manager
 	permissionsManager permissions.Manager
 	validationOpts     eventstreaming.ValidationOptions
+
+	mu        sync.RWMutex
+	onChanged func(ctx context.Context, accountID string)
+}
+
+// SetOnIntegrationChanged registers an optional callback invoked after an account's
+// event streaming integrations are created, updated, or deleted.
+func (m *managerImpl) SetOnIntegrationChanged(fn func(ctx context.Context, accountID string)) {
+	m.mu.Lock()
+	m.onChanged = fn
+	m.mu.Unlock()
+}
+
+func (m *managerImpl) invalidateAccount(ctx context.Context, accountID string) {
+	if m.sink != nil {
+		m.sink.InvalidateAccount(accountID)
+	}
+	m.mu.RLock()
+	cb := m.onChanged
+	m.mu.RUnlock()
+	if cb != nil {
+		cb(ctx, accountID)
+	}
 }
 
 // NewManager returns an event streaming manager backed by repo and sink.
@@ -110,9 +134,7 @@ func (m *managerImpl) CreateIntegration(
 		return nil, err
 	}
 
-	if m.sink != nil {
-		m.sink.InvalidateAccount(accountID)
-	}
+	m.invalidateAccount(ctx, accountID)
 	m.recordAuditEvent(ctx, userID, created, activity.IntegrationCreated)
 	return created.MaskedCopy(), nil
 }
@@ -197,9 +219,7 @@ func (m *managerImpl) UpdateIntegration(
 		return nil, err
 	}
 
-	if m.sink != nil {
-		m.sink.InvalidateAccount(accountID)
-	}
+	m.invalidateAccount(ctx, accountID)
 	m.recordAuditEvent(ctx, userID, updated, activity.IntegrationUpdated)
 	return updated.MaskedCopy(), nil
 }
@@ -221,9 +241,7 @@ func (m *managerImpl) DeleteIntegration(ctx context.Context, accountID, userID s
 		return err
 	}
 
-	if m.sink != nil {
-		m.sink.InvalidateAccount(accountID)
-	}
+	m.invalidateAccount(ctx, accountID)
 	m.recordAuditEvent(ctx, userID, existing, activity.IntegrationDeleted)
 	return nil
 }
@@ -234,9 +252,7 @@ func (m *managerImpl) DeleteAccountIntegrations(ctx context.Context, accountID s
 	if err := m.repo.DeleteByAccount(ctx, accountID); err != nil {
 		return err
 	}
-	if m.sink != nil {
-		m.sink.InvalidateAccount(accountID)
-	}
+	m.invalidateAccount(ctx, accountID)
 	return nil
 }
 

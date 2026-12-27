@@ -219,6 +219,12 @@ func haManagementMigrationSteps() []migrate.Step {
 			Description: "active-active HA peer job response_deadline and one-active-pending-job constraint",
 			Apply:       hajobs.RunSchemaMigration,
 		},
+		{
+			Version:          "0005_gannet_modules_schema",
+			Description:      "idempotent schema reconciliation for Gannet modules and upstream schema updates",
+			NonTransactional: true,
+			Apply:            store.RunBaseSchemaMigrations,
+		},
 	}
 }
 
@@ -319,8 +325,11 @@ func (s *BaseServer) initHA(ctx context.Context) error {
 	}
 
 	natsClient, err := hanats.Connect(hanats.Config{
-		Endpoints: s.Config.HA.NATSEndpoints,
-		Name:      "gannet-management-" + string(s.haInstanceID),
+		Endpoints:   s.Config.HA.NATSEndpoints,
+		Name:        "gannet-management-" + string(s.haInstanceID),
+		TLSCAFile:   s.Config.HA.TLSCAFile,
+		TLSCertFile: s.Config.HA.TLSCertFile,
+		TLSKeyFile:  s.Config.HA.TLSKeyFile,
 	})
 	if err != nil {
 		cleanupCache()
@@ -671,6 +680,50 @@ func (s *BaseServer) registerHASingletonWorkers(metricsWorker *metrics.Worker) e
 		}); err != nil {
 			return fmt.Errorf("register self-hosted metrics worker: %w", err)
 		}
+	}
+
+	edrMgr := s.edrManagerImpl()
+	if _, err := reg.Register(haworker.SingletonConfig{
+		TaskName: haworker.TaskEDRSync,
+	}, func(workCtx context.Context, _ lease.Lease) error {
+		edrMgr.RunScheduler(workCtx)
+		return workCtx.Err()
+	}); err != nil {
+		return fmt.Errorf("register EDR sync worker: %w", err)
+	}
+
+	idpPullMgr := s.IdpPullManager()
+	if _, err := reg.Register(haworker.SingletonConfig{
+		TaskName: haworker.TaskIdpPullSync,
+	}, func(workCtx context.Context, _ lease.Lease) error {
+		idpPullMgr.RunScheduler(workCtx)
+		return workCtx.Err()
+	}); err != nil {
+		return fmt.Errorf("register IdP pull sync worker: %w", err)
+	}
+
+	tfMgr := s.TrafficFlowManager()
+	if retentionDays, cleanupInterval := tfMgr.RetentionConfig(); retentionDays > 0 {
+		if _, err := reg.RegisterPeriodic(
+			haworker.SingletonConfig{TaskName: haworker.TaskTrafficFlowRetentionCleanup},
+			cleanupInterval,
+			true,
+			func(workCtx context.Context, _ lease.Lease) error {
+				return tfMgr.CleanupExpiredEvents(workCtx)
+			},
+		); err != nil {
+			return fmt.Errorf("register traffic flow retention cleanup worker: %w", err)
+		}
+	}
+
+	if coord := s.HAFanoutCoordinator(); coord != nil {
+		esDispatcher := s.EventStreamingDispatcher()
+		coord.RegisterCacheInvalidator(func(_ context.Context, accountID fanout.AccountID) {
+			esDispatcher.InvalidateAccount(string(accountID))
+		})
+		coord.RegisterCacheInvalidator(func(_ context.Context, accountID fanout.AccountID) {
+			tfMgr.InvalidateAccountCache(string(accountID))
+		})
 	}
 
 	return nil

@@ -441,6 +441,12 @@ func (s *BaseServer) Stop() error {
 	hooksCtx, cancelHooks := context.WithDeadline(ctx, deadline.Add(-shutdownIdPReserve))
 	runExtensionShutdownHooks(hooksCtx, s.grpcExtensions)
 	cancelHooks()
+	if s.cancel != nil {
+		s.cancel()
+	}
+	// Release HA leases before draining module batch queues (such as traffic-flow
+	// events) so standby replicas can take over immediately while PostgreSQL is healthy.
+	s.stopHAWorkers()
 	if s.notificationsStop != nil {
 		s.notificationsStop()
 	}
@@ -456,7 +462,6 @@ func (s *BaseServer) Stop() error {
 	if s.eventStreamingStop != nil {
 		s.eventStreamingStop()
 	}
-	s.stopHAWorkers()
 	s.closeHADependencies()
 	_ = s.Store().Close(ctx)
 	_ = s.EventStore().Close(ctx)

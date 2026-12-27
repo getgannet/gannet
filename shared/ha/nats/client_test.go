@@ -3,8 +3,18 @@ package nats
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -376,4 +386,171 @@ func TestClientRegisterReconnectHandler_FiresOnDeferredInitialConnect(t *testing
 	require.Eventually(t, func() bool {
 		return client.Status().Connected && handlerCalls.Load() == 1
 	}, 3*time.Second, 20*time.Millisecond, "deferred initial connect must invoke registered reconnect handlers")
+}
+
+func TestValidateTLSConfig(t *testing.T) {
+	assert.NoError(t, ValidateTLSConfig("", "", ""))
+	assert.NoError(t, ValidateTLSConfig("/etc/ca.pem", "", ""))
+	assert.NoError(t, ValidateTLSConfig("", "/etc/client.crt", "/etc/client.key"))
+	assert.NoError(t, ValidateTLSConfig("/etc/ca.pem", "/etc/client.crt", "/etc/client.key"))
+
+	require.ErrorContains(t, ValidateTLSConfig("", "/etc/client.crt", ""), "must both be set or both be empty")
+	require.ErrorContains(t, ValidateTLSConfig("/etc/ca.pem", "", "/etc/client.key"), "must both be set or both be empty")
+}
+
+func TestConnectTLSOptionsAndMTLS(t *testing.T) {
+	t.Run("rejects partial client cert/key", func(t *testing.T) {
+		_, err := Connect(Config{
+			Endpoints:   "tls://127.0.0.1:4222",
+			TLSCertFile: "/tmp/only-cert.pem",
+		})
+		require.ErrorContains(t, err, "must both be set or both be empty")
+
+		_, err = Connect(Config{
+			Endpoints:  "tls://127.0.0.1:4222",
+			TLSKeyFile: "/tmp/only-key.pem",
+		})
+		require.ErrorContains(t, err, "must both be set or both be empty")
+	})
+
+	t.Run("missing CA file returns error with redacted credentials", func(t *testing.T) {
+		_, err := Connect(Config{
+			Endpoints: "tls://user:supersecret@127.0.0.1:4222",
+			TLSCAFile: filepath.Join(t.TempDir(), "missing-ca.pem"),
+		})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "supersecret")
+	})
+
+	t.Run("connects over mTLS with CA and client cert/key", func(t *testing.T) {
+		dir := t.TempDir()
+		caFile, serverCert, clientCertFile, clientKeyFile, caPool := generateTestMTLSFiles(t, dir)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }()
+
+		var peerVerified atomic.Bool
+		serverTLS := &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{serverCert},
+			ClientCAs:    caPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			rawConn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer func() { _ = rawConn.Close() }()
+
+			info := fmt.Sprintf("INFO {\"server_id\":\"mini-tls\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"tls_required\":true,\"tls_verify\":true,\"host\":\"127.0.0.1\",\"port\":%d}\r\n",
+				ln.Addr().(*net.TCPAddr).Port)
+			if _, wErr := rawConn.Write([]byte(info)); wErr != nil {
+				return
+			}
+
+			tlsConn := tls.Server(rawConn, serverTLS)
+			if hsErr := tlsConn.Handshake(); hsErr != nil {
+				return
+			}
+			if len(tlsConn.ConnectionState().PeerCertificates) > 0 {
+				peerVerified.Store(true)
+			}
+
+			reader := bufio.NewReader(tlsConn)
+			for {
+				line, rErr := reader.ReadString('\n')
+				if rErr != nil {
+					return
+				}
+				if strings.HasPrefix(strings.TrimSpace(line), "PING") {
+					if _, wErr := tlsConn.Write([]byte("PONG\r\n")); wErr != nil {
+						return
+					}
+				}
+			}
+		}()
+
+		client, err := Connect(Config{
+			Endpoints:      "tls://" + ln.Addr().String(),
+			Name:           "test-mtls",
+			TLSCAFile:      caFile,
+			TLSCertFile:    clientCertFile,
+			TLSKeyFile:     clientKeyFile,
+			ConnectTimeout: 2 * time.Second,
+			ReconnectWait:  50 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = client.Close()
+			<-done
+		})
+
+		assert.True(t, client.Status().Connected, "mTLS NATS client should connect")
+		assert.True(t, peerVerified.Load(), "server should verify client certificate")
+	})
+}
+
+func generateTestMTLSFiles(t *testing.T, dir string) (string, tls.Certificate, string, string, *x509.CertPool) {
+	t.Helper()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-nats-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caFile := filepath.Join(dir, "ca.crt")
+	require.NoError(t, os.WriteFile(caFile, caPEM, 0600))
+
+	caPool := x509.NewCertPool()
+	require.True(t, caPool.AppendCertsFromPEM(caPEM))
+
+	signLeaf := func(cn string, isServer bool) (certPEM, keyPEM []byte) {
+		leafKey, genErr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, genErr)
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+		}
+		if isServer {
+			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+			tmpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
+		} else {
+			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}
+		der, createErr := x509.CreateCertificate(rand.Reader, tmpl, caTmpl, &leafKey.PublicKey, caKey)
+		require.NoError(t, createErr)
+		keyDER, marshalErr := x509.MarshalECPrivateKey(leafKey)
+		require.NoError(t, marshalErr)
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+			pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	}
+
+	srvCertPEM, srvKeyPEM := signLeaf("nats-server", true)
+	serverCert, err := tls.X509KeyPair(srvCertPEM, srvKeyPEM)
+	require.NoError(t, err)
+
+	cliCertPEM, cliKeyPEM := signLeaf("nats-client", false)
+	clientCertFile := filepath.Join(dir, "client.crt")
+	clientKeyFile := filepath.Join(dir, "client.key")
+	require.NoError(t, os.WriteFile(clientCertFile, cliCertPEM, 0600))
+	require.NoError(t, os.WriteFile(clientKeyFile, cliKeyPEM, 0600))
+
+	return caFile, serverCert, clientCertFile, clientKeyFile, caPool
 }

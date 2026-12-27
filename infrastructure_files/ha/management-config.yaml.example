@@ -51,10 +51,23 @@ server:
     engine: "postgres"
     dsn: "postgres://gannet:CHANGE_ME_POSTGRES_PASSWORD@postgres:5432/gannet?sslmode=disable"
 
+  # Restrict trusted reverse proxies to your load balancer subnet(s) in production so
+  # Management does not default to trusting X-Forwarded-For from 0.0.0.0/0.
+  # reverseProxy:
+  #   trustedHTTPProxies:
+  #     - "10.0.0.0/8"
+  #     - "172.16.0.0/12"
+  #   trustedPeers:
+  #     - "10.0.0.0/8"
+
   # Active-active HA settings (disabled by default when omitted).
   ha:
     enabled: true
     natsEndpoints: "nats://gannet:CHANGE_ME_NATS_PASSWORD@nats-1:4222,nats://gannet:CHANGE_ME_NATS_PASSWORD@nats-2:4222,nats://gannet:CHANGE_ME_NATS_PASSWORD@nats-3:4222"
+    # Optional NATS TLS/mTLS client files (required when NATS enables tls.verify):
+    # tlsCaFile: "/etc/gannet/nats/ca.crt"
+    # tlsCertFile: "/etc/gannet/nats/client.crt"
+    # tlsKeyFile: "/etc/gannet/nats/client.key"
     # Valkey is the reference cache store; Redis 7+ is supported through the same setting.
     redisAddr: "redis://:CHANGE_ME_VALKEY_PASSWORD@valkey:6379/0"
     # Periodic PostgreSQL reconciliation interval for missed NATS change hints.

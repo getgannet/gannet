@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"time"
@@ -31,7 +32,12 @@ func (s *BaseServer) MCPBroker() *mcpapi.Broker {
 			log.Warnf("MCP OAuth disabled, MCP clients must use a personal access token: %v", err)
 			return nil
 		}
-		grants, err := mcpapi.NewGrantStore(context.Background(), nbcache.GetAddrFromEnv())
+		redisAddr, err := s.resolveMCPGrantStoreAddr()
+		if err != nil {
+			log.Warnf("MCP OAuth disabled, MCP clients must use a personal access token: %v", err)
+			return nil
+		}
+		grants, err := mcpapi.NewGrantStore(context.Background(), redisAddr)
 		if err != nil {
 			log.Warnf("MCP OAuth disabled, MCP clients must use a personal access token: %v", err)
 			return nil
@@ -56,6 +62,19 @@ func (s *BaseServer) MCPBroker() *mcpapi.Broker {
 		s.OnStop(broker.Close)
 		return broker
 	})
+}
+
+// resolveMCPGrantStoreAddr returns the Redis/Valkey endpoint for the MCP OAuth grant store.
+// In HA mode it requires server.ha.redisAddr and never falls back to an in-memory store.
+func (s *BaseServer) resolveMCPGrantStoreAddr() (string, error) {
+	if s.isHAEnabled() {
+		addr := strings.TrimSpace(s.Config.HA.RedisAddr)
+		if addr == "" {
+			return "", errors.New("HA mode requires server.ha.redisAddr for MCP OAuth grant store")
+		}
+		return addr, nil
+	}
+	return nbcache.GetAddrFromEnv(), nil
 }
 
 // closeGrantStore closes the Redis connection of a grant store no broker took over.

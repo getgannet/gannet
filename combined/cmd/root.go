@@ -384,8 +384,11 @@ func (s *serverInstances) createSignalServer(ctx context.Context, cfg *CombinedC
 	var natsDisp *signaldispatcher.NATSDispatcher
 	if cfg.Server.HA.Enabled {
 		natsClient, err := hanats.Connect(hanats.Config{
-			Endpoints: cfg.Server.HA.NATSEndpoints,
-			Name:      "gannet-combined-signal",
+			Endpoints:   cfg.Server.HA.NATSEndpoints,
+			Name:        "gannet-combined-signal",
+			TLSCAFile:   cfg.Server.HA.TLSCAFile,
+			TLSCertFile: cfg.Server.HA.TLSCertFile,
+			TLSKeyFile:  cfg.Server.HA.TLSKeyFile,
 		})
 		if err != nil {
 			cleanupSTUNListeners(s.stunListeners)

@@ -20,7 +20,9 @@ func (s *BaseServer) IdpPullManager() idppull.Manager {
 			s.PermissionsManager(),
 			idppullmanager.Options{},
 		)
-		mgr.Start()
+		if !s.isHAEnabled() {
+			mgr.Start()
+		}
 		s.idpPullStop = mgr.Stop
 		s.OnStop(mgr.Stop)
 		return mgr

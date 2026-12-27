@@ -361,4 +361,5 @@ type Manager interface {
 	UpdateIntegration(ctx context.Context, accountID, userID string, id IntegrationID, input UpdateIntegrationInput) (*Integration, error)
 	DeleteIntegration(ctx context.Context, accountID, userID string, id IntegrationID) error
 	DeleteAccountIntegrations(ctx context.Context, accountID string) error
+	SetOnIntegrationChanged(fn func(ctx context.Context, accountID string))
 }

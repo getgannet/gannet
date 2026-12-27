@@ -684,6 +684,7 @@ type Repository interface {
 // manual synchronization, and scheduled background synchronization.
 type Manager interface {
 	Start()
+	RunScheduler(ctx context.Context)
 	Stop()
 
 	// OnAccountDeleted stops in-flight syncs and releases in-memory state for a deleted account.

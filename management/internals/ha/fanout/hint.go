@@ -40,6 +40,8 @@ const (
 	HintKindPeersUpdated      HintKind = "peers_updated"
 	HintKindPeersDeleted      HintKind = "peers_deleted"
 	HintKindPeersDisconnected HintKind = "peers_disconnected"
+	HintKindFlowConfigUpdated HintKind = "flow_config_updated"
+	HintKindCacheInvalidated  HintKind = "cache_invalidated"
 )
 
 var (
@@ -88,7 +90,7 @@ func (h Hint) Validate() error {
 	}
 
 	switch h.Kind {
-	case HintKindAccountUpdated:
+	case HintKindAccountUpdated, HintKindFlowConfigUpdated, HintKindCacheInvalidated:
 		return nil
 	case HintKindPeersUpdated, HintKindPeersDeleted, HintKindPeersDisconnected:
 		if len(h.PeerIDs) == 0 {

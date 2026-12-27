@@ -43,17 +43,18 @@ const (
 // Config controls traffic-flow receiver advertisement, token signing, ingestion buffering,
 // and retention cleanup.
 type Config struct {
-	ReceiverURL     string
-	SigningSecret   string
-	FlowInterval    time.Duration
-	TokenTTL        time.Duration
-	RetentionDays   int
-	CleanupInterval time.Duration
-	QueueSize       int
-	BatchSize       int
-	FlushInterval   time.Duration
-	EnricherTTL     time.Duration
-	ShutdownTimeout time.Duration
+	ReceiverURL          string
+	SigningSecret        string
+	FlowInterval         time.Duration
+	TokenTTL             time.Duration
+	RetentionDays        int
+	CleanupInterval      time.Duration
+	DisableRetentionLoop bool
+	QueueSize            int
+	BatchSize            int
+	FlushInterval        time.Duration
+	EnricherTTL          time.Duration
+	ShutdownTimeout      time.Duration
 }
 
 // ConfigFromEnv builds a Config from the management server config, port, and environment variables.

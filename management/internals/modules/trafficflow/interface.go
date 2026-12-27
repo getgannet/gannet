@@ -41,6 +41,12 @@ type Manager interface {
 	NotifyFlowGroupMembershipChanged(ctx context.Context, accountID, groupID string)
 	// DeleteAccountData removes all flow settings and traffic events owned by accountID.
 	DeleteAccountData(ctx context.Context, accountID string) error
+	// InvalidateAccountCache evicts cached enrichment metadata for accountID.
+	InvalidateAccountCache(accountID string)
+	// CleanupExpiredEvents deletes traffic events older than the configured retention period.
+	CleanupExpiredEvents(ctx context.Context) error
+	// RetentionConfig returns the configured retention days and cleanup interval.
+	RetentionConfig() (retentionDays int, cleanupInterval time.Duration)
 	// Close stops ingestion and retention background workers cleanly. It is idempotent.
 	Close()
 }

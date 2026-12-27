@@ -952,3 +952,95 @@ func (m *miniNATS) stop() {
 	m.mu.Unlock()
 	m.wg.Wait()
 }
+
+func TestCoordinatorFlowConfigAndCacheInvalidationFanout(t *testing.T) {
+	ctx := context.Background()
+	bus := newFakeBus()
+
+	rebuilderA := &fakeRebuilder{}
+	rebuilderB := &fakeRebuilder{}
+
+	coordA, err := NewCoordinator(bus, rebuilderA, Config{
+		InstanceID:        lease.InstanceID("replica-a"),
+		ReconcileInterval: time.Hour,
+		DisableJitter:     true,
+	})
+	require.NoError(t, err)
+	coordB, err := NewCoordinator(bus, rebuilderB, Config{
+		InstanceID:        lease.InstanceID("replica-b"),
+		ReconcileInterval: time.Hour,
+		DisableJitter:     true,
+	})
+	require.NoError(t, err)
+
+	var aFlowCalls atomic.Int32
+	bFlowCh := make(chan AccountID, 4)
+	bCacheCh := make(chan AccountID, 8)
+
+	coordA.RegisterFlowConfigUpdater(func(_ context.Context, _ AccountID) {
+		aFlowCalls.Add(1)
+	})
+	coordB.RegisterFlowConfigUpdater(func(_ context.Context, accountID AccountID) {
+		bFlowCh <- accountID
+	})
+	coordB.RegisterCacheInvalidator(func(_ context.Context, accountID AccountID) {
+		bCacheCh <- accountID
+	})
+
+	coordB.RegisterLocalPeer("acc-flow", "peer-b1")
+
+	require.NoError(t, coordA.Start(ctx))
+	t.Cleanup(coordA.Stop)
+	require.NoError(t, coordB.Start(ctx))
+	t.Cleanup(coordB.Stop)
+
+	// Drain startup reconcile invalidation if any.
+	for len(bCacheCh) > 0 {
+		<-bCacheCh
+	}
+	rebuildsBefore := rebuilderB.rebuildCount()
+
+	// FlowConfig update from A triggers FlowConfigUpdater and cache invalidation on B,
+	// while A ignores its own hint.
+	coordA.PublishFlowConfigUpdated(ctx, "acc-flow")
+	select {
+	case got := <-bFlowCh:
+		assert.Equal(t, AccountID("acc-flow"), got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for FlowConfigUpdater on remote replica")
+	}
+	select {
+	case got := <-bCacheCh:
+		assert.Equal(t, AccountID("acc-flow"), got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cache invalidator on FlowConfig update")
+	}
+	assert.Equal(t, int32(0), aFlowCalls.Load(), "origin replica must ignore its own FlowConfig hint")
+
+	// Cache invalidation hint from A invalidates B's caches without triggering network map rebuilds.
+	coordA.PublishCacheInvalidated(ctx, "acc-es", "event_streaming", "update")
+	select {
+	case got := <-bCacheCh:
+		assert.Equal(t, AccountID("acc-es"), got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cache invalidator on cache_invalidated hint")
+	}
+	assert.Equal(t, rebuildsBefore, rebuilderB.rebuildCount(), "cache_invalidated hint must not trigger peer map rebuilds")
+}
+
+func TestHintEncodeDecodeFlowConfigAndCacheInvalidated(t *testing.T) {
+	for _, kind := range []HintKind{HintKindFlowConfigUpdated, HintKindCacheInvalidated} {
+		raw, err := (Hint{
+			Version:          HintProtocolVersion,
+			Kind:             kind,
+			AccountID:        "acc-1",
+			OriginInstanceID: lease.InstanceID("inst-1"),
+		}).Encode()
+		require.NoError(t, err)
+
+		decoded, err := DecodeHint(raw)
+		require.NoError(t, err)
+		assert.Equal(t, kind, decoded.Kind)
+		assert.Equal(t, AccountID("acc-1"), decoded.AccountID)
+	}
+}

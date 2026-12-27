@@ -34,9 +34,10 @@ type Impl struct {
 	permissionsManager permissions.Manager
 	vendors            VendorRegistry
 	grace              *edr.GraceTracker
-	scheduler          *SyncScheduler
+	tickInterval       time.Duration
 
 	mu                       sync.RWMutex
+	scheduler                *SyncScheduler
 	accountManager           account.Manager
 	validationChangeNotifier PeerValidationNotifier
 	nowFunc                  func() time.Time
@@ -49,7 +50,18 @@ func NewManager(
 	st store.Store,
 	permissionsManager permissions.Manager,
 ) *Impl {
-	return NewManagerWithOptions(repo, st, permissionsManager, NewDefaultVendorRegistry(nil), defaultSchedulerTickInterval, true)
+	return NewManagerWithSchedulerEnabled(repo, st, permissionsManager, true)
+}
+
+// NewManagerWithSchedulerEnabled creates an EDR manager with the default vendor API clients,
+// starting the local background sync scheduler only when startScheduler is true.
+func NewManagerWithSchedulerEnabled(
+	repo edr.Repository,
+	st store.Store,
+	permissionsManager permissions.Manager,
+	startScheduler bool,
+) *Impl {
+	return NewManagerWithOptions(repo, st, permissionsManager, NewDefaultVendorRegistry(nil), defaultSchedulerTickInterval, startScheduler)
 }
 
 // NewManagerWithOptions creates an EDR manager with custom vendor clients and scheduler settings.
@@ -64,12 +76,16 @@ func NewManagerWithOptions(
 	if vendors == nil {
 		vendors = NewDefaultVendorRegistry(nil)
 	}
+	if tickInterval <= 0 {
+		tickInterval = defaultSchedulerTickInterval
+	}
 	m := &Impl{
 		repo:               repo,
 		store:              st,
 		permissionsManager: permissionsManager,
 		vendors:            vendors,
 		grace:              edr.NewGraceTracker(),
+		tickInterval:       tickInterval,
 		nowFunc:            func() time.Time { return time.Now().UTC() },
 		lastNonCompliant:   make(map[edr.AccountID]map[edr.PeerID]struct{}),
 	}
@@ -77,6 +93,37 @@ func NewManagerWithOptions(
 		m.scheduler = NewSyncScheduler(repo, m.SyncNow, tickInterval, defaultMaxConcurrentSyncs)
 	}
 	return m
+}
+
+// RunScheduler runs the periodic EDR sync scheduler until ctx is cancelled,
+// waiting for any in-flight syncs to finish before returning. Intended for
+// externally managed execution such as an HA leased singleton worker.
+func (m *Impl) RunScheduler(ctx context.Context) {
+	sched := newSyncScheduler(ctx, m.repo, m.SyncNow, m.tickInterval, defaultMaxConcurrentSyncs)
+
+	m.mu.Lock()
+	m.scheduler = sched
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		if m.scheduler == sched {
+			m.scheduler = nil
+		}
+		m.mu.Unlock()
+		sched.Stop()
+	}()
+
+	sched.runLoop(sched.ctx)
+}
+
+func (m *Impl) triggerSync(accountID edr.AccountID, vendor edr.Vendor) {
+	m.mu.RLock()
+	sched := m.scheduler
+	m.mu.RUnlock()
+	if sched != nil {
+		sched.TriggerSync(accountID, vendor)
+	}
 }
 
 // SetAccountManager wires the account manager for audit event emission and peer updates.
@@ -119,13 +166,15 @@ func (m *Impl) now() time.Time {
 
 // Stop halts the background sync scheduler cleanly and releases in-memory tracking state.
 func (m *Impl) Stop() {
-	if m.scheduler != nil {
-		m.scheduler.Stop()
-	}
-	m.grace.Clear()
 	m.mu.Lock()
+	sched := m.scheduler
+	m.scheduler = nil
 	clear(m.lastNonCompliant)
 	m.mu.Unlock()
+	if sched != nil {
+		sched.Stop()
+	}
+	m.grace.Clear()
 }
 
 // GetIntegration retrieves the configured EDR integration for vendor without exposing secrets.
@@ -185,9 +234,7 @@ func (m *Impl) CreateIntegration(ctx context.Context, accountID, userID string, 
 	m.storeEvent(ctx, userID, fmt.Sprintf("%s:%s", accountID, integ.Vendor), accountID, activity.IntegrationCreated, integ.EventMeta())
 
 	if integ.Enabled {
-		if m.scheduler != nil {
-			m.scheduler.TriggerSync(integ.AccountID, integ.Vendor)
-		}
+		m.triggerSync(integ.AccountID, integ.Vendor)
 		m.notifyAccountPeersChanged(ctx, accountID)
 	}
 
@@ -267,8 +314,8 @@ func (m *Impl) UpdateIntegration(ctx context.Context, accountID, userID string, 
 
 	m.storeEvent(ctx, userID, fmt.Sprintf("%s:%s", accountID, integ.Vendor), accountID, activity.IntegrationUpdated, integ.EventMeta())
 
-	if integ.Enabled && m.scheduler != nil {
-		m.scheduler.TriggerSync(integ.AccountID, integ.Vendor)
+	if integ.Enabled {
+		m.triggerSync(integ.AccountID, integ.Vendor)
 	}
 	m.notifyAccountPeersChanged(ctx, accountID)
 

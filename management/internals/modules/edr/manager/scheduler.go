@@ -45,6 +45,13 @@ type SyncScheduler struct {
 
 // NewSyncScheduler creates and starts a background SyncScheduler.
 func NewSyncScheduler(repo edr.Repository, syncFn syncFunc, tickInterval time.Duration, maxConcurrent int) *SyncScheduler {
+	s := newSyncScheduler(context.Background(), repo, syncFn, tickInterval, maxConcurrent)
+	s.wg.Add(1)
+	go s.loop(s.ctx)
+	return s
+}
+
+func newSyncScheduler(parentCtx context.Context, repo edr.Repository, syncFn syncFunc, tickInterval time.Duration, maxConcurrent int) *SyncScheduler {
 	if tickInterval <= 0 {
 		tickInterval = defaultSchedulerTickInterval
 	}
@@ -52,8 +59,8 @@ func NewSyncScheduler(repo edr.Repository, syncFn syncFunc, tickInterval time.Du
 		maxConcurrent = defaultMaxConcurrentSyncs
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &SyncScheduler{
+	ctx, cancel := context.WithCancel(parentCtx)
+	return &SyncScheduler{
 		repo:         repo,
 		syncFn:       syncFn,
 		tickInterval: tickInterval,
@@ -64,16 +71,14 @@ func NewSyncScheduler(repo edr.Repository, syncFn syncFunc, tickInterval time.Du
 		ctx:          ctx,
 		cancel:       cancel,
 	}
-
-	s.wg.Add(1)
-	go s.loop(ctx)
-
-	return s
 }
 
 func (s *SyncScheduler) loop(ctx context.Context) {
 	defer s.wg.Done()
+	s.runLoop(ctx)
+}
 
+func (s *SyncScheduler) runLoop(ctx context.Context) {
 	ticker := time.NewTicker(s.tickInterval)
 	defer ticker.Stop()
 

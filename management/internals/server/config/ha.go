@@ -29,6 +29,9 @@ const (
 type HAConfig struct {
 	Enabled           bool           `json:"enabled" yaml:"enabled"`
 	NATSEndpoints     string         `json:"natsEndpoints" yaml:"natsEndpoints"`
+	TLSCAFile         string         `json:"tlsCaFile,omitempty" yaml:"tlsCaFile,omitempty"`
+	TLSCertFile       string         `json:"tlsCertFile,omitempty" yaml:"tlsCertFile,omitempty"`
+	TLSKeyFile        string         `json:"tlsKeyFile,omitempty" yaml:"tlsKeyFile,omitempty"`
 	RedisAddr         string         `json:"redisAddr" yaml:"redisAddr"`
 	ReconcileInterval *util.Duration `json:"reconcileInterval,omitempty" yaml:"reconcileInterval,omitempty"`
 	HealthListenAddr  string         `json:"healthListenAddr,omitempty" yaml:"healthListenAddr,omitempty"`
@@ -55,6 +58,9 @@ func (h HAConfig) Validate(storeEngine types.Engine, envRedisAddr string) error 
 
 	if _, err := hanats.ParseEndpoints(h.NATSEndpoints); err != nil {
 		return fmt.Errorf("invalid server.ha.natsEndpoints: %w", err)
+	}
+	if err := hanats.ValidateTLSConfig(h.TLSCAFile, h.TLSCertFile, h.TLSKeyFile); err != nil {
+		return fmt.Errorf("invalid server.ha TLS configuration: %w", err)
 	}
 
 	trimmedRedis := strings.TrimSpace(h.RedisAddr)

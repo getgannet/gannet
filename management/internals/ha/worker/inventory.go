@@ -33,6 +33,9 @@ const (
 	TaskStaleProxyCleanup            lease.TaskName = "reverse_proxy_stale_cleanup"
 	TaskPeerJobReaper                lease.TaskName = "ha_peer_job_reaper"
 	TaskSelfHostedMetrics            lease.TaskName = "selfhosted_anonymous_metrics"
+	TaskEDRSync                      lease.TaskName = "edr_sync"
+	TaskIdpPullSync                  lease.TaskName = "idp_pull_sync"
+	TaskTrafficFlowRetentionCleanup  lease.TaskName = "traffic_flow_retention_cleanup"
 )
 
 // Keyed lease namespaces used by LeasedScheduler and KeyedExecutor.
@@ -113,6 +116,30 @@ func Inventory() []InventoryEntry {
 			Category:  CategorySingletonLease,
 			TaskName:  TaskSelfHostedMetrics,
 			Rationale: "Pushes installation-wide anonymous telemetry keyed by installationID; leasing prevents duplicate global reports.",
+		},
+		{
+			Service:   "management",
+			Name:      "edr_sync",
+			Location:  "management/internals/modules/edr/manager/scheduler.go",
+			Category:  CategorySingletonLease,
+			TaskName:  TaskEDRSync,
+			Rationale: "Polls external EDR vendor APIs and replaces cached compliance devices; leasing prevents N-way vendor rate-limit hits and duplicate DB writes.",
+		},
+		{
+			Service:   "management",
+			Name:      "idp_pull_sync",
+			Location:  "management/internals/modules/idppull/manager/manager.go",
+			Category:  CategorySingletonLease,
+			TaskName:  TaskIdpPullSync,
+			Rationale: "Polls Google Workspace and Entra ID directories to reconcile users and groups; leasing prevents concurrent multi-replica sync races.",
+		},
+		{
+			Service:   "management",
+			Name:      "traffic_flow_retention_cleanup",
+			Location:  "management/internals/modules/trafficflow/manager/worker.go",
+			Category:  CategorySingletonLease,
+			TaskName:  TaskTrafficFlowRetentionCleanup,
+			Rationale: "Deletes expired rows from network_traffic_events; leasing avoids N-way retention DELETE contention across replicas.",
 		},
 
 		// Management: Keyed lease or transactionally idempotent work.

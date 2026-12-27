@@ -39,6 +39,9 @@ var ErrClientClosed = errors.New("nats client is closed")
 type Config struct {
 	Endpoints      string
 	Name           string
+	TLSCAFile      string
+	TLSCertFile    string
+	TLSKeyFile     string
 	ReconnectWait  time.Duration
 	ConnectTimeout time.Duration
 	DrainTimeout   time.Duration
@@ -46,6 +49,17 @@ type Config struct {
 	OnReconnect    func()
 	OnDisconnect   func(err error)
 	OnClosed       func()
+}
+
+// ValidateTLSConfig checks that optional NATS TLS/mTLS client file paths are consistent.
+// Client certificate and key paths must either both be set or both be empty.
+func ValidateTLSConfig(_, certFile, keyFile string) error {
+	hasCert := strings.TrimSpace(certFile) != ""
+	hasKey := strings.TrimSpace(keyFile) != ""
+	if hasCert != hasKey {
+		return errors.New("NATS TLS client certificate and key files must both be set or both be empty")
+	}
+	return nil
 }
 
 // Status reports the NATS client connection state with redacted server URLs and errors.
@@ -135,6 +149,9 @@ func Connect(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateTLSConfig(cfg.TLSCAFile, cfg.TLSCertFile, cfg.TLSKeyFile); err != nil {
+		return nil, err
+	}
 
 	reconnectWait := cfg.ReconnectWait
 	if reconnectWait <= 0 {
@@ -172,6 +189,12 @@ func Connect(cfg Config) (*Client, error) {
 	}
 	if cfg.Name != "" {
 		opts = append(opts, natsgo.Name(cfg.Name))
+	}
+	if caFile := strings.TrimSpace(cfg.TLSCAFile); caFile != "" {
+		opts = append(opts, natsgo.RootCAs(caFile))
+	}
+	if certFile, keyFile := strings.TrimSpace(cfg.TLSCertFile), strings.TrimSpace(cfg.TLSKeyFile); certFile != "" && keyFile != "" {
+		opts = append(opts, natsgo.ClientCert(certFile, keyFile))
 	}
 
 	nc, err := natsgo.Connect(strings.Join(endpoints, ","), opts...)

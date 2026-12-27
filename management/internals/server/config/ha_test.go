@@ -31,6 +31,9 @@ func TestHAConfigJSONUnmarshal(t *testing.T) {
 		"ha": {
 			"enabled": true,
 			"natsEndpoints": "nats://nats-1:4222,nats://nats-2:4222",
+			"tlsCaFile": "/etc/gannet/ca.crt",
+			"tlsCertFile": "/etc/gannet/client.crt",
+			"tlsKeyFile": "/etc/gannet/client.key",
 			"redisAddr": "redis://valkey:6379/0",
 			"reconcileInterval": "15s",
 			"healthListenAddr": "127.0.0.1:9001"
@@ -41,6 +44,9 @@ func TestHAConfigJSONUnmarshal(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(raw), &cfg))
 	assert.True(t, cfg.HA.Enabled)
 	assert.Equal(t, "nats://nats-1:4222,nats://nats-2:4222", cfg.HA.NATSEndpoints)
+	assert.Equal(t, "/etc/gannet/ca.crt", cfg.HA.TLSCAFile)
+	assert.Equal(t, "/etc/gannet/client.crt", cfg.HA.TLSCertFile)
+	assert.Equal(t, "/etc/gannet/client.key", cfg.HA.TLSKeyFile)
 	assert.Equal(t, "redis://valkey:6379/0", cfg.HA.RedisAddr)
 	assert.Equal(t, 15*time.Second, cfg.HA.EffectiveReconcileInterval())
 	assert.Equal(t, "127.0.0.1:9001", cfg.HA.HealthListenAddr)
@@ -133,6 +139,32 @@ func TestHAConfigValidation(t *testing.T) {
 			engine:  types.PostgresStoreEngine,
 			mutate:  func(h *HAConfig) { h.HealthListenAddr = "not-a-host-port" },
 			wantErr: "healthListenAddr",
+		},
+		{
+			name:   "accepts CA-only TLS configuration",
+			engine: types.PostgresStoreEngine,
+			mutate: func(h *HAConfig) { h.TLSCAFile = "/etc/gannet/ca.crt" },
+		},
+		{
+			name:   "accepts mTLS certificate and key pair",
+			engine: types.PostgresStoreEngine,
+			mutate: func(h *HAConfig) {
+				h.TLSCAFile = "/etc/gannet/ca.crt"
+				h.TLSCertFile = "/etc/gannet/client.crt"
+				h.TLSKeyFile = "/etc/gannet/client.key"
+			},
+		},
+		{
+			name:    "rejects TLS cert without key",
+			engine:  types.PostgresStoreEngine,
+			mutate:  func(h *HAConfig) { h.TLSCertFile = "/etc/gannet/client.crt" },
+			wantErr: "TLS configuration",
+		},
+		{
+			name:    "rejects TLS key without cert",
+			engine:  types.PostgresStoreEngine,
+			mutate:  func(h *HAConfig) { h.TLSKeyFile = "/etc/gannet/client.key" },
+			wantErr: "TLS configuration",
 		},
 	}
 
