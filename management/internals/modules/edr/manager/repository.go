@@ -36,6 +36,18 @@ func NewRepository(conn *db.Conn, fieldEncrypt *crypt.FieldEncrypt) edr.Reposito
 }
 
 func (r *sqlRepository) GetIntegration(ctx context.Context, accountID edr.AccountID, vendor edr.Vendor) (*edr.Integration, error) {
+	row, err := r.GetIntegrationMeta(ctx, accountID, vendor)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.hydrateCredentials(row); err != nil {
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "vendor": vendor}).Errorf("load EDR integration credentials: %v", err)
+		return nil, status.Errorf(status.Internal, "failed to load EDR integration")
+	}
+	return row, nil
+}
+
+func (r *sqlRepository) GetIntegrationMeta(ctx context.Context, accountID edr.AccountID, vendor edr.Vendor) (*edr.Integration, error) {
 	var row edr.Integration
 	err := r.db.WithContext(ctx).
 		Where("account_id = ? AND vendor = ?", accountID, vendor).
@@ -47,14 +59,26 @@ func (r *sqlRepository) GetIntegration(ctx context.Context, accountID edr.Accoun
 		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "vendor": vendor}).Errorf("get EDR integration: %v", err)
 		return nil, status.Errorf(status.Internal, "failed to get EDR integration")
 	}
-	if err := r.hydrateIntegration(&row); err != nil {
-		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "vendor": vendor}).Errorf("load EDR integration credentials: %v", err)
+	if err := r.hydrateMetadata(&row); err != nil {
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "vendor": vendor}).Errorf("load EDR integration metadata: %v", err)
 		return nil, status.Errorf(status.Internal, "failed to load EDR integration")
 	}
 	return &row, nil
 }
 
 func (r *sqlRepository) GetActiveIntegration(ctx context.Context, accountID edr.AccountID) (*edr.Integration, error) {
+	row, err := r.GetActiveIntegrationMeta(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.hydrateCredentials(row); err != nil {
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "vendor": row.Vendor}).Errorf("load active EDR integration: %v", err)
+		return nil, status.Errorf(status.Internal, "failed to load EDR integration")
+	}
+	return row, nil
+}
+
+func (r *sqlRepository) GetActiveIntegrationMeta(ctx context.Context, accountID edr.AccountID) (*edr.Integration, error) {
 	var row edr.Integration
 	err := r.db.WithContext(ctx).
 		Where("account_id = ? AND enabled = ?", accountID, true).
@@ -67,8 +91,8 @@ func (r *sqlRepository) GetActiveIntegration(ctx context.Context, accountID edr.
 		log.WithContext(ctx).WithField("account_id", accountID).Errorf("get active EDR integration: %v", err)
 		return nil, status.Errorf(status.Internal, "failed to get active EDR integration")
 	}
-	if err := r.hydrateIntegration(&row); err != nil {
-		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "vendor": row.Vendor}).Errorf("load active EDR integration: %v", err)
+	if err := r.hydrateMetadata(&row); err != nil {
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "vendor": row.Vendor}).Errorf("load active EDR integration metadata: %v", err)
 		return nil, status.Errorf(status.Internal, "failed to load EDR integration")
 	}
 	return &row, nil
@@ -348,7 +372,7 @@ func (r *sqlRepository) prepareForStore(integration *edr.Integration) error {
 	return nil
 }
 
-func (r *sqlRepository) hydrateIntegration(integration *edr.Integration) error {
+func (r *sqlRepository) hydrateMetadata(integration *edr.Integration) error {
 	if integration.MatchAttributesJSON != "" {
 		var attrs edr.MatchAttributes
 		if err := json.Unmarshal([]byte(integration.MatchAttributesJSON), &attrs); err != nil {
@@ -356,7 +380,10 @@ func (r *sqlRepository) hydrateIntegration(integration *edr.Integration) error {
 		}
 		integration.MatchAttributes = &attrs
 	}
+	return nil
+}
 
+func (r *sqlRepository) hydrateCredentials(integration *edr.Integration) error {
 	if integration.CredentialsEncrypted == "" {
 		return errors.New("stored EDR credentials are empty")
 	}
@@ -373,6 +400,13 @@ func (r *sqlRepository) hydrateIntegration(integration *edr.Integration) error {
 	}
 	integration.Credentials = &creds
 	return nil
+}
+
+func (r *sqlRepository) hydrateIntegration(integration *edr.Integration) error {
+	if err := r.hydrateMetadata(integration); err != nil {
+		return err
+	}
+	return r.hydrateCredentials(integration)
 }
 
 func isUniqueConstraintError(err error) bool {

@@ -188,11 +188,26 @@ func TestConfigValidateHADurableStores(t *testing.T) {
 		require.ErrorContains(t, cfg.ValidateHA(""), "postgres DSN for embedded IdP storage")
 	})
 
-	t.Run("accepts postgres embedded IdP storage", func(t *testing.T) {
+	t.Run("rejects postgres embedded IdP storage without sessionCookieEncryptionKey", func(t *testing.T) {
 		t.Setenv(envActivityStoreEngine, "postgres")
+		t.Setenv(envSessionCookieEncryptionKey, "")
 		cfg := baseCfg()
 		cfg.EmbeddedIdP = &idp.EmbeddedIdPConfig{
 			Enabled: true,
+			Storage: idp.EmbeddedStorageConfig{
+				Type:   "postgres",
+				Config: idp.EmbeddedStorageTypeConfig{DSN: "postgres://pg:5432/auth"},
+			},
+		}
+		require.ErrorContains(t, cfg.ValidateHA(""), "SessionCookieEncryptionKey")
+	})
+
+	t.Run("accepts postgres embedded IdP storage with sessionCookieEncryptionKey", func(t *testing.T) {
+		t.Setenv(envActivityStoreEngine, "postgres")
+		cfg := baseCfg()
+		cfg.EmbeddedIdP = &idp.EmbeddedIdPConfig{
+			Enabled:                    true,
+			SessionCookieEncryptionKey: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
 			Storage: idp.EmbeddedStorageConfig{
 				Type:   "postgres",
 				Config: idp.EmbeddedStorageTypeConfig{DSN: "postgres://pg:5432/auth"},

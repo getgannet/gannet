@@ -220,6 +220,29 @@ func hasDotPathSegment(p string) bool {
 	return false
 }
 
+// NeedsStoredCredentials reports whether an update payload omits or masks any vendor
+// credential field and therefore requires loading stored credentials to merge.
+func (i *Integration) NeedsStoredCredentials() bool {
+	if i == nil {
+		return true
+	}
+	if i.Credentials == nil {
+		return true
+	}
+	switch i.Vendor {
+	case VendorFalcon:
+		return IsMaskedSecret(i.Credentials.ClientID) || IsMaskedSecret(i.Credentials.Secret)
+	case VendorIntune:
+		return IsMaskedSecret(i.Credentials.Secret)
+	case VendorSentinelOne, VendorFleetDM:
+		return IsMaskedSecret(i.Credentials.APIToken)
+	case VendorHuntress:
+		return IsMaskedSecret(i.Credentials.APIKey) || IsMaskedSecret(i.Credentials.APISecret)
+	default:
+		return true
+	}
+}
+
 // MergeSecretsFrom preserves stored credentials on update when the vendor
 // endpoint, cloud region, or tenant has not changed. Changing the destination
 // endpoint with empty or masked credentials is rejected to prevent credential

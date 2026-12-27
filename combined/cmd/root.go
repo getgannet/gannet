@@ -702,15 +702,16 @@ func createManagementServer(cfg *CombinedConfig, mgmtConfig *nbconfig.Config, tl
 
 	mgmtSrv := newServer(
 		&mgmtServer.Config{
-			NbConfig:                mgmtConfig,
-			DNSDomain:               "",
-			MgmtSingleAccModeDomain: mgmtServer.DefaultSelfHostedDomain,
-			AutoResolveDomains:      true,
-			MgmtPort:                mgmtPort,
-			MgmtMetricsPort:         cfg.Server.MetricsPort,
-			TLSConfig:               tlsConfig,
-			DisableMetrics:          mgmt.DisableAnonymousMetrics,
-			DisableGeoliteUpdate:    mgmt.DisableGeoliteUpdate,
+			NbConfig:                    mgmtConfig,
+			DNSDomain:                   "",
+			MgmtSingleAccModeDomain:     mgmtServer.DefaultSelfHostedDomain,
+			AutoResolveDomains:          true,
+			MgmtPort:                    mgmtPort,
+			MgmtMetricsPort:             cfg.Server.MetricsPort,
+			DisableLegacyManagementPort: cfg.Server.DisableLegacyManagementPort,
+			TLSConfig:                   tlsConfig,
+			DisableMetrics:              mgmt.DisableAnonymousMetrics,
+			DisableGeoliteUpdate:        mgmt.DisableGeoliteUpdate,
 			// Always enable user deletion from IDP in combined server (embedded IdP is always enabled)
 			UserDeleteFromIDPEnabled: true,
 		},
@@ -735,8 +736,9 @@ func createCombinedHandler(grpcServer *grpc.Server, httpHandler, idpHandler http
 			strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc+proto")):
 			grpcServer.ServeHTTP(w, r)
 
-		// WebSocket proxy for Management gRPC
-		case r.URL.Path == wsproxy.ProxyPath+wsproxy.ManagementComponent:
+		// WebSocket proxy for Management and Flow gRPC
+		case r.URL.Path == wsproxy.ProxyPath+wsproxy.ManagementComponent ||
+			r.URL.Path == wsproxy.ProxyPath+wsproxy.FlowComponent:
 			wsProxy.Handler().ServeHTTP(w, r)
 
 		// WebSocket proxy for Signal gRPC

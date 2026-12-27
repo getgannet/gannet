@@ -19,9 +19,10 @@ const (
 	// DefaultHAReconcileInterval is the default periodic peer reconciliation interval in HA mode.
 	DefaultHAReconcileInterval = 30 * time.Second
 
-	envStoreEngine          = "NETBIRD_STORE_ENGINE"
-	envActivityStoreEngine  = "NB_ACTIVITY_EVENT_STORE_ENGINE"
-	envAccessLogStoreEngine = "NB_ACCESS_LOG_STORE_ENGINE"
+	envStoreEngine                = "NETBIRD_STORE_ENGINE"
+	envActivityStoreEngine        = "NB_ACTIVITY_EVENT_STORE_ENGINE"
+	envAccessLogStoreEngine       = "NB_ACCESS_LOG_STORE_ENGINE"
+	envSessionCookieEncryptionKey = "NB_IDP_SESSION_COOKIE_ENCRYPTION_KEY" //nolint:gosec // env var name, not a credential
 )
 
 // HAConfig configures active-active high availability for Management.
@@ -102,6 +103,10 @@ func (c *Config) ValidateHA(envRedisAddr string) error {
 		}
 		if strings.TrimSpace(c.EmbeddedIdP.Storage.Config.DSN) == "" {
 			return errors.New("HA mode requires a postgres DSN for embedded IdP storage")
+		}
+		if strings.TrimSpace(c.EmbeddedIdP.SessionCookieEncryptionKey) == "" &&
+			strings.TrimSpace(os.Getenv(envSessionCookieEncryptionKey)) == "" {
+			return fmt.Errorf("HA mode with embedded IdP requires SessionCookieEncryptionKey (or %s) to be identical across all replicas", envSessionCookieEncryptionKey)
 		}
 	}
 

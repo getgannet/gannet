@@ -39,7 +39,6 @@ type Impl struct {
 	mu                       sync.RWMutex
 	accountManager           account.Manager
 	validationChangeNotifier PeerValidationNotifier
-	invalidationNotifier     PeerValidationNotifier
 	nowFunc                  func() time.Time
 	lastNonCompliant         map[edr.AccountID]map[edr.PeerID]struct{}
 }
@@ -94,12 +93,11 @@ func (m *Impl) SetPeerValidationChangeNotifier(fn PeerValidationNotifier) {
 	m.validationChangeNotifier = fn
 }
 
-// SetPeerInvalidationNotifier registers a callback invoked when compliant peers become non-compliant.
-func (m *Impl) SetPeerInvalidationNotifier(fn PeerValidationNotifier) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.invalidationNotifier = fn
-}
+// SetPeerInvalidationNotifier is retained for compatibility with integrated validator wiring.
+// EDR compliance transitions enforce access via restricted network maps through
+// validationChangeNotifier rather than expiring SSO logins, so compliance recovery and
+// admin bypass restore connectivity without manual re-authentication.
+func (m *Impl) SetPeerInvalidationNotifier(_ PeerValidationNotifier) {}
 
 // SetNowFunc overrides the clock used for freshness and grace period checks (primarily for testing).
 func (m *Impl) SetNowFunc(fn func() time.Time) {
@@ -140,7 +138,7 @@ func (m *Impl) GetIntegration(ctx context.Context, accountID, userID string, ven
 		return nil, nil, status.Errorf(status.InvalidArgument, "unsupported EDR vendor %q", vendor)
 	}
 
-	integ, err := m.repo.GetIntegration(ctx, edr.AccountID(accountID), vendor)
+	integ, err := m.repo.GetIntegrationMeta(ctx, edr.AccountID(accountID), vendor)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -211,7 +209,7 @@ func (m *Impl) UpdateIntegration(ctx context.Context, accountID, userID string, 
 		return nil, nil, status.Errorf(status.InvalidArgument, "EDR integration payload is required")
 	}
 
-	existing, err := m.repo.GetIntegration(ctx, edr.AccountID(accountID), integration.Vendor)
+	existing, err := m.repo.GetIntegrationMeta(ctx, edr.AccountID(accountID), integration.Vendor)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -228,6 +226,16 @@ func (m *Impl) UpdateIntegration(ctx context.Context, accountID, userID string, 
 	}
 	if integ.SyncInterval == 0 {
 		integ.SyncInterval = existing.SyncInterval
+	}
+
+	// Only decrypt stored credentials when the update payload masks or omits secrets,
+	// so replacing credentials recovers cleanly after an encryption key rotation.
+	if integ.NeedsStoredCredentials() {
+		existingWithCreds, credErr := m.repo.GetIntegration(ctx, edr.AccountID(accountID), integration.Vendor)
+		if credErr != nil {
+			return nil, nil, credErr
+		}
+		existing = existingWithCreds
 	}
 
 	if err := integ.MergeSecretsFrom(existing); err != nil {
@@ -250,6 +258,11 @@ func (m *Impl) UpdateIntegration(ctx context.Context, accountID, userID string, 
 
 	if err := m.repo.UpdateIntegration(ctx, integ); err != nil {
 		return nil, nil, err
+	}
+
+	if existing.Enabled && !integ.Enabled {
+		m.grace.DeleteAccount(integ.AccountID)
+		m.clearAccountComplianceCache(integ.AccountID)
 	}
 
 	m.storeEvent(ctx, userID, fmt.Sprintf("%s:%s", accountID, integ.Vendor), accountID, activity.IntegrationUpdated, integ.EventMeta())
@@ -276,7 +289,7 @@ func (m *Impl) DeleteIntegration(ctx context.Context, accountID, userID string, 
 		return status.Errorf(status.InvalidArgument, "unsupported EDR vendor %q", vendor)
 	}
 
-	existing, err := m.repo.GetIntegration(ctx, edr.AccountID(accountID), vendor)
+	existing, err := m.repo.GetIntegrationMeta(ctx, edr.AccountID(accountID), vendor)
 	if err != nil {
 		return err
 	}
@@ -298,10 +311,19 @@ func (m *Impl) DeleteIntegration(ctx context.Context, accountID, userID string, 
 }
 
 // ListBypassedPeers returns all peers currently bypassed from EDR compliance in accountID.
+// When no EDR integration is active, it returns an empty slice so disabled integrations
+// do not leave stale bypass indicators in the UI.
 func (m *Impl) ListBypassedPeers(ctx context.Context, accountID, userID string) ([]*edr.PeerBypass, error) {
 	ctx, err := m.validatePermission(ctx, accountID, userID, modules.Edr, operations.Read)
 	if err != nil {
 		return nil, err
+	}
+	hasActive, err := m.HasActiveIntegration(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if !hasActive {
+		return []*edr.PeerBypass{}, nil
 	}
 	return m.repo.ListPeerBypasses(ctx, edr.AccountID(accountID))
 }
@@ -409,7 +431,7 @@ func (m *Impl) SyncNow(ctx context.Context, accountID edr.AccountID, vendor edr.
 
 	// Re-check persisted state after the network fetch so a mid-sync delete, disable,
 	// or endpoint/tenant change never writes stale devices or reconciles outdated rules.
-	current, err := m.repo.GetIntegration(ctx, accountID, vendor)
+	current, err := m.repo.GetIntegrationMeta(ctx, accountID, vendor)
 	if err != nil {
 		if sErr, ok := status.FromError(err); ok && sErr.Type() == status.NotFound {
 			return nil
@@ -479,12 +501,12 @@ func (m *Impl) reconcileAccountAfterSync(ctx context.Context, integ *edr.Integra
 		}
 	}
 
-	changedIDs, newlyInvalidIDs := m.diffNonCompliantSet(integ.AccountID, currentNonCompliant)
+	// Notify peers whose compliance changed so restricted/full network maps are pushed
+	// without expiring SSO logins, allowing automatic recovery and admin bypass to work
+	// immediately without requiring manual re-authentication.
+	changedIDs, _ := m.diffNonCompliantSet(integ.AccountID, currentNonCompliant)
 	if len(changedIDs) > 0 {
 		m.notifyPeersValidationChanged(accountID, changedIDs)
-	}
-	if len(newlyInvalidIDs) > 0 {
-		m.notifyPeersInvalidated(accountID, newlyInvalidIDs)
 	}
 }
 
@@ -536,7 +558,7 @@ func (m *Impl) DeleteAccountData(ctx context.Context, accountID string) error {
 
 // HasActiveIntegration reports whether accountID currently has an enabled EDR integration.
 func (m *Impl) HasActiveIntegration(ctx context.Context, accountID string) (bool, error) {
-	integ, err := m.repo.GetActiveIntegration(ctx, edr.AccountID(accountID))
+	integ, err := m.repo.GetActiveIntegrationMeta(ctx, edr.AccountID(accountID))
 	if errors.Is(err, edr.ErrNoActiveIntegration) {
 		return false, nil
 	}
@@ -548,10 +570,10 @@ func (m *Impl) HasActiveIntegration(ctx context.Context, accountID string) (bool
 
 // IsPeerNonCompliant evaluates a single peer against the account's active EDR integration.
 func (m *Impl) IsPeerNonCompliant(ctx context.Context, accountID string, peer *nbpeer.Peer, peerGroups []string) (bool, string, error) {
-	if peer == nil || peer.ProxyMeta.Embedded {
+	if peer == nil || peer.ProxyMeta.Embedded || isTemporaryBrowserPeer(peer) {
 		return false, "", nil
 	}
-	integ, err := m.repo.GetActiveIntegration(ctx, edr.AccountID(accountID))
+	integ, err := m.repo.GetActiveIntegrationMeta(ctx, edr.AccountID(accountID))
 	if errors.Is(err, edr.ErrNoActiveIntegration) {
 		return false, "", nil
 	}
@@ -587,7 +609,7 @@ func (m *Impl) IsPeerNonCompliant(ctx context.Context, accountID string, peer *n
 // and returns a map of non-compliant peerID -> disapproval reason.
 func (m *Impl) EvaluateAccountPeers(ctx context.Context, accountID string, groups []*nmdata.Group, peers []*nmdata.Peer) (map[string]string, error) {
 	invalid := make(map[string]string)
-	integ, err := m.repo.GetActiveIntegration(ctx, edr.AccountID(accountID))
+	integ, err := m.repo.GetActiveIntegrationMeta(ctx, edr.AccountID(accountID))
 	if errors.Is(err, edr.ErrNoActiveIntegration) {
 		return invalid, nil
 	}
@@ -639,7 +661,7 @@ func (m *Impl) EvaluateAccountPeers(ctx context.Context, accountID string, group
 // GetInvalidPeers returns a map of EDR-non-compliant peerID -> disapproval reason for accountID.
 func (m *Impl) GetInvalidPeers(ctx context.Context, accountID string) (map[string]string, error) {
 	invalid := make(map[string]string)
-	integ, err := m.repo.GetActiveIntegration(ctx, edr.AccountID(accountID))
+	integ, err := m.repo.GetActiveIntegrationMeta(ctx, edr.AccountID(accountID))
 	if errors.Is(err, edr.ErrNoActiveIntegration) {
 		return invalid, nil
 	}
@@ -676,7 +698,7 @@ func (m *Impl) GetInvalidPeers(ctx context.Context, accountID string) (map[strin
 	now := m.now()
 
 	for _, p := range peers {
-		if p == nil || p.ProxyMeta.Embedded {
+		if p == nil || p.ProxyMeta.Embedded || isTemporaryBrowserPeer(p) {
 			continue
 		}
 		pid := edr.PeerID(p.ID)
@@ -759,7 +781,7 @@ func integrationEndpointChanged(before, after *edr.Integration) bool {
 }
 
 func (m *Impl) ensureNoOtherActiveVendor(ctx context.Context, accountID edr.AccountID, vendor edr.Vendor) error {
-	active, err := m.repo.GetActiveIntegration(ctx, accountID)
+	active, err := m.repo.GetActiveIntegrationMeta(ctx, accountID)
 	if errors.Is(err, edr.ErrNoActiveIntegration) {
 		return nil
 	}
@@ -890,25 +912,18 @@ func (m *Impl) notifyPeersValidationChanged(accountID string, peerIDs []string) 
 	}
 }
 
-func (m *Impl) notifyPeersInvalidated(accountID string, peerIDs []string) {
-	if len(peerIDs) == 0 {
-		return
-	}
-	m.mu.RLock()
-	fn := m.invalidationNotifier
-	m.mu.RUnlock()
-	if fn != nil {
-		fn(accountID, slices.Clone(peerIDs))
-	}
+func isTemporaryBrowserPeer(p *nbpeer.Peer) bool {
+	return p != nil && p.Ephemeral && p.Meta.GoOS == "js" && p.Meta.KernelVersion == "wasm"
 }
 
 func peerToIdentity(p *nbpeer.Peer) edr.PeerIdentity {
 	return edr.PeerIdentity{
-		ID:           edr.PeerID(p.ID),
-		SerialNumber: p.Meta.SystemSerialNumber,
-		HardwareUUID: p.Meta.SystemHardwareUUID,
-		CreatedAt:    p.CreatedAt,
-		Embedded:     p.ProxyMeta.Embedded,
+		ID:               edr.PeerID(p.ID),
+		SerialNumber:     p.Meta.SystemSerialNumber,
+		HardwareUUID:     p.Meta.SystemHardwareUUID,
+		CreatedAt:        p.CreatedAt,
+		Embedded:         p.ProxyMeta.Embedded,
+		TemporaryBrowser: isTemporaryBrowserPeer(p),
 	}
 }
 
