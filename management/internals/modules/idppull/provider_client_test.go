@@ -125,6 +125,7 @@ func TestProviderClient_FetchGoogle_PaginationAndJWT(t *testing.T) {
 
 		case "/admin/directory/v1/groups/g-g1/members":
 			assert.Equal(t, "Bearer google-access-token-123", r.Header.Get("Authorization"))
+			assert.Equal(t, "true", r.URL.Query().Get("includeDerivedMembership"))
 			switch r.URL.Query().Get("pageToken") {
 			case "":
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -394,14 +395,16 @@ func TestProviderClient_FetchAzure_PaginationAndNextLinkValidation(t *testing.T)
 					},
 				})
 
-			case "/v1.0/groups/az-g1/members":
+			case "/v1.0/groups/az-g1/transitiveMembers":
 				if r.URL.Query().Get("page") == "" {
+					assert.Equal(t, "id", r.URL.Query().Get("$select"))
+					assert.Equal(t, azureGraphPageSize, r.URL.Query().Get("$top"))
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"value": []map[string]any{
 							{"@odata.type": "#microsoft.graph.user", "id": "az-u1"},
 							{"@odata.type": "#microsoft.graph.group", "id": "nested-g"},
 						},
-						"@odata.nextLink": srv.URL + "/v1.0/groups/az-g1/members?page=2",
+						"@odata.nextLink": srv.URL + "/v1.0/groups/az-g1/transitiveMembers?page=2",
 					})
 				} else {
 					_ = json.NewEncoder(w).Encode(map[string]any{
@@ -585,4 +588,76 @@ func TestProviderClient_FetchAzure_PaginationAndNextLinkValidation(t *testing.T)
 		assert.Contains(t, err.Error(), "pagination cycle detected")
 		assert.Equal(t, int32(1), userReqs.Load(), "self-cycle must abort after the first page without refetching")
 	})
+}
+
+func TestProviderClient_ConcurrentGroupMemberFetchingBounded(t *testing.T) {
+	const totalGroups = 12
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+
+	recordConcurrency := func() func() {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		return func() { inFlight.Add(-1) }
+	}
+
+	groupPayload := make([]map[string]any, 0, totalGroups)
+	for i := 0; i < totalGroups; i++ {
+		id := "g-" + string(rune('a'+i))
+		groupPayload = append(groupPayload, map[string]any{"id": id, "displayName": "Team-" + id})
+	}
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/token"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+		case r.URL.Path == "/v1.0/users":
+			_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{}})
+		case r.URL.Path == "/v1.0/groups":
+			_ = json.NewEncoder(w).Encode(map[string]any{"value": groupPayload})
+		case strings.HasPrefix(r.URL.Path, "/v1.0/groups/") && strings.HasSuffix(r.URL.Path, "/transitiveMembers"):
+			done := recordConcurrency()
+			defer done()
+			time.Sleep(15 * time.Millisecond)
+			parts := strings.Split(r.URL.Path, "/")
+			gid := parts[3]
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{
+					{"@odata.type": "#microsoft.graph.user", "id": "user-of-" + gid},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := NewProviderClient(ProviderClientOptions{
+		HTTPClient: srv.Client(),
+		TestEndpoints: &TestEndpoints{
+			AzureTokenBaseURL: srv.URL,
+			AzureGraphBaseURL: srv.URL,
+		},
+	})
+
+	snap, err := client.FetchAzure(context.Background(), AzureFetchConfig{
+		TenantID:     "tenant-123",
+		ClientID:     "client-1",
+		ClientSecret: "secret-1",
+		Host:         AzureHostMicrosoftCom,
+	})
+	require.NoError(t, err)
+	require.Len(t, snap.Groups, totalGroups)
+	assert.LessOrEqual(t, maxInFlight.Load(), int32(defaultGroupMemberConcurrency), "group member fetch concurrency must be bounded")
+	assert.Greater(t, maxInFlight.Load(), int32(1), "group members should be fetched concurrently")
+
+	for _, g := range snap.Groups {
+		assert.Equal(t, []string{"user-of-" + g.ExternalID}, g.MemberExternalIDs)
+	}
 }

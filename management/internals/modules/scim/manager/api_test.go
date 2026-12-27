@@ -430,7 +430,8 @@ func TestAPI_DexUserIDWithSlashRoundTripAndForwardedProto(t *testing.T) {
 	const connectorID = "entra-conn-slash"
 	const slashExtID = "entra-user-???"
 	expectedDexID := dex.EncodeDexUserID(slashExtID, connectorID)
-	require.Contains(t, expectedDexID, "/", "Dex encoding must contain '/' to exercise URL-safe decoupling")
+	require.Contains(t, expectedDexID, "_", "Dex base64url encoding must emit '_' instead of '/'")
+	require.NotContains(t, expectedDexID, "/", "Dex base64url encoding must not contain '/'")
 
 	rec := doAdminReq(t, router, scimTestAccountID, scimOwnerUserID, http.MethodPost, "/api/integrations/scim-idp", map[string]any{
 		"provider":     "entra",
@@ -507,4 +508,66 @@ func TestAPI_DexUserIDWithSlashRoundTripAndForwardedProto(t *testing.T) {
 
 	rec = doSCIMReq(t, router, token, http.MethodDelete, userPath, nil)
 	assert.Equal(t, http.StatusNoContent, rec.Code)
+}
+
+func TestAPI_TrailingSlashBypassAndFlexibleBoolActive(t *testing.T) {
+	env := newTestEnv(t)
+	router := newSCIMTestRouter(t, env)
+
+	// Verify trailing-slash paths bypass JWT middleware.
+	for _, p := range []string{
+		"/api/scim/v2/",
+		"/api/scim/v2/Users/",
+		"/api/scim/v2/Users/123/",
+		"/api/scim/v2/Groups/",
+		"/api/scim/v2/Groups/456/",
+	} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		bypassed := bypass.ShouldBypass(p, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}), rec, req)
+		assert.True(t, bypassed, "trailing-slash path %s must bypass JWT/PAT middleware", p)
+	}
+
+	rec := doAdminReq(t, router, scimTestAccountID, scimOwnerUserID, http.MethodPost, "/api/integrations/scim-idp", map[string]any{
+		"provider": "entra",
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	var integration api.ScimIntegration
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &integration))
+	token := integration.AuthToken
+
+	// POST /Users with Entra-style string boolean "False" for active.
+	rec = doSCIMReq(t, router, token, http.MethodPost, "/api/scim/v2/Users", `{
+		"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+		"externalId": "flex-bool-1",
+		"userName": "flex@example.com",
+		"displayName": "Flex Bool",
+		"active": "False"
+	}`)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var created scim.User
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	require.NotNil(t, created.Active)
+	assert.False(t, *created.Active)
+
+	// PUT /Users/{id} with Entra-style string boolean "True" for active.
+	rec = doSCIMReq(t, router, token, http.MethodPut, "/api/scim/v2/Users/"+created.ID, `{
+		"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+		"externalId": "flex-bool-1",
+		"userName": "flex@example.com",
+		"displayName": "Flex Bool Active",
+		"active": "True"
+	}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var replaced scim.User
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &replaced))
+	require.NotNil(t, replaced.Active)
+	assert.True(t, *replaced.Active)
+
+	// GET /Users/{id}/ with trailing slash is handled by StrictSlash(true) (301 to canonical path, not 401/404).
+	rec = doSCIMReq(t, router, token, http.MethodGet, "/api/scim/v2/Users/"+created.ID+"/", nil)
+	assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+	assert.Equal(t, "/api/scim/v2/Users/"+created.ID, rec.Header().Get("Location"))
 }

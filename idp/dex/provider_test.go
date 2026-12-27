@@ -2,6 +2,7 @@ package dex
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/netbirdio/dex/storage"
@@ -17,6 +19,7 @@ import (
 	sqllib "github.com/netbirdio/dex/storage/sql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 type updateFailingStorage struct {
@@ -199,6 +202,65 @@ func TestEncodeDexUserID_MatchesDexFormat(t *testing.T) {
 	// Re-encode and verify it matches
 	reEncoded := EncodeDexUserID(knownUserID, knownConnectorID)
 	assert.Equal(t, knownEncodedID, reEncoded)
+}
+
+func TestEncodeDecodeDexUserID_LongIDsAndURLSafeAndLegacyCompat(t *testing.T) {
+	t.Run("long userID and connectorID over 128 bytes use varint length encoding", func(t *testing.T) {
+		longUserID := strings.Repeat("u", 200)
+		longConnID := strings.Repeat("c", 140)
+
+		encoded := EncodeDexUserID(longUserID, longConnID)
+		assert.NotContains(t, encoded, "+")
+		assert.NotContains(t, encoded, "/")
+		assert.NotContains(t, encoded, "=")
+
+		gotUser, gotConn, err := DecodeDexUserID(encoded)
+		require.NoError(t, err)
+		assert.Equal(t, longUserID, gotUser)
+		assert.Equal(t, longConnID, gotConn)
+	})
+
+	t.Run("URL-unsafe base64 chars use base64url alphabet", func(t *testing.T) {
+		// Chosen so raw protobuf bytes produce both '-' (62) and '_' (63) in base64url.
+		userID := "entra-user-???>>>"
+		connID := "entra-conn-???"
+		encoded := EncodeDexUserID(userID, connID)
+
+		assert.NotContains(t, encoded, "+")
+		assert.NotContains(t, encoded, "/")
+		assert.NotContains(t, encoded, "=")
+		assert.True(t, strings.Contains(encoded, "-") || strings.Contains(encoded, "_"),
+			"expected base64url characters in %q", encoded)
+
+		gotUser, gotConn, err := DecodeDexUserID(encoded)
+		require.NoError(t, err)
+		assert.Equal(t, userID, gotUser)
+		assert.Equal(t, connID, gotConn)
+
+		// Also verify DecodeDexUserID accepts legacy RawStdEncoding and padded StdEncoding.
+		var protoBuf []byte
+		protoBuf = protowire.AppendTag(protoBuf, 1, protowire.BytesType)
+		protoBuf = protowire.AppendString(protoBuf, userID)
+		protoBuf = protowire.AppendTag(protoBuf, 2, protowire.BytesType)
+		protoBuf = protowire.AppendString(protoBuf, connID)
+
+		for _, legacy := range []string{
+			base64.RawStdEncoding.EncodeToString(protoBuf),
+			base64.StdEncoding.EncodeToString(protoBuf),
+			base64.URLEncoding.EncodeToString(protoBuf),
+		} {
+			u, c, decodeErr := DecodeDexUserID(legacy)
+			require.NoError(t, decodeErr)
+			assert.Equal(t, userID, u)
+			assert.Equal(t, connID, c)
+		}
+	})
+
+	t.Run("truncated protobuf returns error", func(t *testing.T) {
+		truncated := base64.RawURLEncoding.EncodeToString([]byte{0x0a, 0x10, 'a', 'b'})
+		_, _, err := DecodeDexUserID(truncated)
+		require.Error(t, err)
+	})
 }
 
 func TestHandlerRedirectsLogoutWithoutIDTokenHint(t *testing.T) {

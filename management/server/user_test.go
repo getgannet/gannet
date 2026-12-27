@@ -2497,3 +2497,69 @@ func TestDefaultAccountManager_UserMutations_BumpNetworkSerial(t *testing.T) {
 	require.NoError(t, err)
 	assert.Greater(t, networkSerial(t, manager, account.Id), afterSave, "deleteRegularUser must bump the serial")
 }
+
+func TestBuildUserInfosForAccount_IntegrationUserMissingFromExternalCache(t *testing.T) {
+	ctx := context.Background()
+	st, cleanup, err := store.NewTestStoreFromSQL(ctx, "", t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+
+	lastLogin := time.Date(2026, 4, 15, 10, 30, 0, 0, time.UTC)
+	account := newAccountWithId(ctx, mockAccountID, mockUserID, "", "", "", false)
+	account.Users["integration-user"] = &types.User{
+		Id:              "integration-user",
+		AccountID:       mockAccountID,
+		Role:            types.UserRoleUser,
+		Name:            "Synced Alice",
+		Email:           "alice@example.com",
+		Blocked:         true,
+		PendingApproval: true,
+		LastLogin:       &lastLogin,
+		AutoGroups:      []string{"grp-eng"},
+		Issued:          types.UserIssuedIntegration,
+		IntegrationReference: integration_reference.IntegrationReference{
+			ID:              1,
+			IntegrationType: "scim_entra",
+		},
+	}
+	require.NoError(t, st.SaveAccount(ctx, account)) //nolint:staticcheck
+
+	cacheStore, err := nbcache.NewStore(ctx, nbcache.DefaultIDPCacheExpirationMax, nbcache.DefaultIDPCacheCleanupInterval, nbcache.DefaultIDPCacheOpenConn)
+	require.NoError(t, err)
+
+	idpMock := &idp.MockIDP{
+		GetAccountFunc: func(_ context.Context, _ string) ([]*idp.UserData, error) {
+			// Return only the owner user so queriedUsers is non-empty while integration-user is absent from external cache.
+			return []*idp.UserData{
+				{
+					ID:    mockUserID,
+					Email: "owner@example.com",
+					Name:  "Account Owner",
+				},
+			}, nil
+		},
+	}
+
+	am := &DefaultAccountManager{
+		Store:              st,
+		idpManager:         idpMock,
+		cacheLoading:       map[string]chan struct{}{},
+		permissionsManager: permissions.NewManager(st),
+		ctx:                ctx,
+	}
+	am.externalCacheManager = nbcache.NewUserDataCache(cacheStore)
+	am.cacheManager = nbcache.NewAccountUserDataCache(am.loadAccount, cacheStore)
+
+	infos, err := am.BuildUserInfosForAccount(ctx, mockAccountID, mockUserID, maps.Values(account.Users))
+	require.NoError(t, err)
+
+	intInfo, ok := infos["integration-user"]
+	require.True(t, ok, "integration user must be present in BuildUserInfosForAccount result")
+	assert.Equal(t, "Synced Alice", intInfo.Name)
+	assert.Equal(t, "alice@example.com", intInfo.Email)
+	assert.True(t, intInfo.IsBlocked, "blocked integration user must retain IsBlocked=true")
+	assert.Equal(t, types.UserIssuedIntegration, intInfo.Issued)
+	assert.True(t, intInfo.PendingApproval)
+	assert.Equal(t, lastLogin, intInfo.LastLogin)
+	assert.Equal(t, []string{"grp-eng"}, intInfo.AutoGroups)
+}

@@ -1068,6 +1068,8 @@ func (m *managerImpl) resolveTargetUserID(ctx context.Context, integration *scim
 		candidate = dex.EncodeDexUserID(externalID, integration.ConnectorID)
 	case integration.Prefix != "" && externalID != "":
 		candidate = integration.Prefix + "|" + externalID
+	case externalID != "":
+		candidate = externalID
 	}
 
 	if candidate != "" {
@@ -1265,6 +1267,26 @@ func (m *managerImpl) deleteGannetGroupBestEffort(ctx context.Context, integrati
 	if err == nil || isNotFoundError(err) {
 		return
 	}
+
+	// Release integration ownership on the retained group so admins can delete it after unlinking.
+	ref := integration_reference.IntegrationReference{
+		ID:              int(integration.ID),
+		IntegrationType: integration.IntegrationRefType(),
+	}
+	existing, loadErr := m.store.GetGroupByID(ctx, store.LockingStrengthNone, integration.AccountID, groupID)
+	if loadErr == nil && existing != nil && existing.Issued == types.GroupIssuedIntegration && existing.IntegrationReference == ref {
+		updated := existing.Copy()
+		updated.Issued = types.GroupIssuedAPI
+		updated.IntegrationReference = integration_reference.IntegrationReference{}
+		if updErr := m.accountManager.UpdateGroup(ctx, integration.AccountID, activity.SystemInitiator, updated); updErr != nil {
+			log.WithContext(ctx).WithFields(log.Fields{
+				"account_id":     integration.AccountID,
+				"integration_id": integration.ID,
+				"group_id":       groupID,
+			}).Warnf("release ownership on retained Gannet group: %v", updErr)
+		}
+	}
+
 	log.WithContext(ctx).WithFields(log.Fields{
 		"account_id":     integration.AccountID,
 		"integration_id": integration.ID,
@@ -1534,7 +1556,9 @@ func applyUserAttribute(u *scim.UserMapping, verb, rawPath string, rawValue json
 			u.GivenName = ""
 			u.FamilyName = ""
 		case "emails", "emails.value":
-			u.Email = ""
+			if shouldApplyEmailPatchPath(rawPath, u.Email) {
+				u.Email = ""
+			}
 		case "username":
 			return scim.NewProtocolError(http.StatusBadRequest, scim.ErrorTypeInvalidValue, "cannot remove required userName")
 		}
@@ -1601,12 +1625,18 @@ func applyUserAttribute(u *scim.UserMapping, verb, rawPath string, rawValue json
 			u.DisplayName = strings.TrimSpace(n.Formatted)
 		}
 	case "emails.value":
+		if !shouldApplyEmailPatchPath(rawPath, u.Email) {
+			return nil
+		}
 		s, err := parseJSONString(rawValue)
 		if err != nil {
 			return scim.NewProtocolError(http.StatusBadRequest, scim.ErrorTypeInvalidValue, "emails value must be a string")
 		}
 		u.Email = strings.TrimSpace(s)
 	case "emails":
+		if !shouldApplyEmailPatchPath(rawPath, u.Email) {
+			return nil
+		}
 		var emails []scim.Email
 		if err := json.Unmarshal(rawValue, &emails); err != nil {
 			var single scim.Email
@@ -1733,6 +1763,49 @@ func parsePatchMembers(raw json.RawMessage) ([]string, error) {
 		return dedupeStrings(strList), nil
 	}
 	return nil, errors.New("invalid member payload")
+}
+
+func shouldApplyEmailPatchPath(rawPath, currentEmail string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	lower := strings.ToLower(trimmed)
+	prefix := strings.ToLower(scim.SchemaUser) + ":"
+	if strings.HasPrefix(lower, prefix) {
+		trimmed = trimmed[len(prefix):]
+		lower = lower[len(prefix):]
+	}
+
+	idx := strings.IndexByte(lower, '[')
+	if idx < 0 {
+		return true
+	}
+	end := strings.IndexByte(trimmed[idx:], ']')
+	if end < 0 {
+		return false
+	}
+
+	selector := strings.TrimSpace(trimmed[idx+1 : idx+end])
+	if selector == "" {
+		return false
+	}
+	node, err := scim.ParseFilter(selector)
+	if err != nil || node == nil {
+		return false
+	}
+	return node.Match(func(attr string) []string {
+		switch attr {
+		case "type":
+			return []string{"work"}
+		case "primary":
+			return []string{"true"}
+		case "value":
+			if currentEmail == "" {
+				return nil
+			}
+			return []string{currentEmail}
+		default:
+			return nil
+		}
+	})
 }
 
 func normalizePatchPath(rawPath string) string {

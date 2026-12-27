@@ -70,7 +70,7 @@ func (m *managerImpl) syncIntegration(
 	stopAccountWatch := context.AfterFunc(accountCtx, cancel)
 	defer stopAccountWatch()
 
-	snap, err := m.repo.GetIntegration(syncCtx, accountID, id, provider)
+	snap, err := m.repo.GetIntegrationWithCredential(syncCtx, accountID, id, provider)
 	if err != nil {
 		return err
 	}
@@ -103,7 +103,7 @@ func (m *managerImpl) syncIntegration(
 		return status.Errorf(status.PreconditionFailed, "account was deleted during synchronization")
 	}
 
-	fresh, err := m.repo.GetIntegration(syncCtx, accountID, id, provider)
+	fresh, err := m.repo.GetIntegrationWithCredential(syncCtx, accountID, id, provider)
 	if err != nil {
 		// Integration was deleted while remote fetch was in flight.
 		if nonBlocking {
@@ -193,7 +193,7 @@ func (m *managerImpl) handleSyncFetchError(ctx, accountCtx context.Context, snap
 	if checkCtx.Err() != nil {
 		checkCtx = accountCtx
 	}
-	fresh, err := m.repo.GetIntegration(checkCtx, snap.AccountID, snap.ID, snap.Provider)
+	fresh, err := m.repo.GetIntegrationWithCredential(checkCtx, snap.AccountID, snap.ID, snap.Provider)
 	if err != nil || !fresh.Enabled || !sameSyncSnapshot(snap, fresh) {
 		if nonBlocking {
 			return nil
@@ -478,8 +478,15 @@ func (m *managerImpl) reconcileUsers(
 		}
 	}
 
+	type pendingUserMappingOp struct {
+		create  bool
+		mapping *idppull.UserMapping
+	}
+
 	activeMappedExtIDs := make(map[string]struct{})
 	activeUserIDs := make(map[string]struct{})
+	pendingUpserts := make([]*types.User, 0)
+	pendingMappingOps := make([]pendingUserMappingOp, 0)
 	now := m.now().UTC()
 
 	for _, ru := range snapshot.Users {
@@ -550,9 +557,7 @@ func (m *managerImpl) reconcileUsers(
 		}
 
 		if userNeedsUpdate(existingUser, userUpdate) {
-			if _, err := m.accountManager.SaveOrAddUser(ctx, integration.AccountID, activity.SystemInitiator, userUpdate, true); err != nil {
-				return stats, fmt.Errorf("sync user %s: %w", extID, err)
-			}
+			pendingUpserts = append(pendingUpserts, userUpdate)
 		}
 
 		if existingUser != nil {
@@ -579,23 +584,39 @@ func (m *managerImpl) reconcileUsers(
 				CreatedAt:     now,
 				UpdatedAt:     now,
 			}
-			if err := m.repo.CreateUserMapping(ctx, newMapping); err != nil {
-				return stats, err
-			}
+			pendingMappingOps = append(pendingMappingOps, pendingUserMappingOp{create: true, mapping: newMapping})
 			mappingsByExtID[extID] = newMapping
 		} else if mapping.UserID != targetUserID || mapping.Email != email || mapping.Name != name {
 			mapping.UserID = targetUserID
 			mapping.Email = email
 			mapping.Name = name
 			mapping.UpdatedAt = now
-			if err := m.repo.UpdateUserMapping(ctx, mapping); err != nil {
-				return stats, err
-			}
+			pendingMappingOps = append(pendingMappingOps, pendingUserMappingOp{create: false, mapping: mapping})
 		}
 		stats.usersSynced++
 	}
 
+	if len(pendingUpserts) > 0 {
+		if _, err := m.accountManager.SaveOrAddUsers(ctx, integration.AccountID, activity.SystemInitiator, pendingUpserts, true); err != nil {
+			return stats, fmt.Errorf("sync users: %w", err)
+		}
+	}
+
+	for _, op := range pendingMappingOps {
+		if op.create {
+			if err := m.repo.CreateUserMapping(ctx, op.mapping); err != nil {
+				return stats, err
+			}
+			continue
+		}
+		if err := m.repo.UpdateUserMapping(ctx, op.mapping); err != nil {
+			return stats, err
+		}
+	}
+
 	// Offboard users previously synced by this integration that are no longer present or no longer qualify.
+	pendingOffboards := make([]*types.User, 0)
+	pendingDeleteMappings := make([]*idppull.UserMapping, 0)
 	for _, mapping := range existingMappings {
 		if _, kept := activeMappedExtIDs[mapping.ExternalID]; kept {
 			continue
@@ -607,15 +628,26 @@ func (m *managerImpl) reconcileUsers(
 			}
 			continue
 		}
-		offboarded, err := m.offboardMappedUser(ctx, integration, mapping, usersByID[mapping.UserID], groupRes.managedGroupIDs, ref)
+		offboardUpdate, err := m.prepareOffboardMappedUser(ctx, integration, mapping, usersByID[mapping.UserID], groupRes.managedGroupIDs, ref)
 		if err != nil {
 			return stats, err
 		}
+		if offboardUpdate != nil {
+			pendingOffboards = append(pendingOffboards, offboardUpdate)
+		}
+		pendingDeleteMappings = append(pendingDeleteMappings, mapping)
+	}
+
+	if len(pendingOffboards) > 0 {
+		if _, err := m.accountManager.SaveOrAddUsers(ctx, integration.AccountID, activity.SystemInitiator, pendingOffboards, false); err != nil {
+			return stats, fmt.Errorf("offboard users: %w", err)
+		}
+		stats.usersOffboard += len(pendingOffboards)
+	}
+
+	for _, mapping := range pendingDeleteMappings {
 		if err := m.repo.DeleteUserMapping(ctx, integration.AccountID, integration.ID, mapping.ID); err != nil {
 			return stats, err
-		}
-		if offboarded {
-			stats.usersOffboard++
 		}
 	}
 
@@ -682,8 +714,11 @@ func (m *managerImpl) resolveTargetUser(
 		}
 	}
 
-	if integration.ConnectorID != "" && extID != "" {
-		candidate := dex.EncodeDexUserID(extID, integration.ConnectorID)
+	if extID != "" {
+		candidate := extID
+		if integration.ConnectorID != "" {
+			candidate = dex.EncodeDexUserID(extID, integration.ConnectorID)
+		}
 		if _, claimed := activeUserIDs[candidate]; !claimed {
 			found, lookupErr := m.store.GetUserByUserID(ctx, store.LockingStrengthNone, candidate)
 			if lookupErr == nil && found != nil {
@@ -726,35 +761,35 @@ func (m *managerImpl) releaseDanglingOwnerOwnership(
 	return nil
 }
 
-func (m *managerImpl) offboardMappedUser(
+func (m *managerImpl) prepareOffboardMappedUser(
 	ctx context.Context,
 	integration *idppull.Integration,
 	mapping *idppull.UserMapping,
 	existingUser *types.User,
 	managedGroupIDs map[string]struct{},
 	ref integration_reference.IntegrationReference,
-) (bool, error) {
+) (*types.User, error) {
 	if existingUser == nil {
 		loaded, err := m.store.GetUserByUserID(ctx, store.LockingStrengthNone, mapping.UserID)
 		if isNotFoundError(err) {
-			return false, nil
+			return nil, nil //nolint:nilnil
 		}
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		existingUser = loaded
 	}
 	if existingUser.AccountID != integration.AccountID {
-		return false, nil
+		return nil, nil //nolint:nilnil
 	}
 	if existingUser.Role == types.UserRoleOwner {
 		if err := m.releaseDanglingOwnerOwnership(ctx, integration, existingUser, ref); err != nil {
-			return false, err
+			return nil, err
 		}
-		return false, nil
+		return nil, nil //nolint:nilnil
 	}
 	if existingUser.IsServiceUser {
-		return false, nil
+		return nil, nil //nolint:nilnil
 	}
 
 	remainingGroups := make([]string, 0, len(existingUser.AutoGroups))
@@ -769,11 +804,7 @@ func (m *managerImpl) offboardMappedUser(
 	updated.AutoGroups = remainingGroups
 	updated.Issued = types.UserIssuedAPI
 	updated.IntegrationReference = integration_reference.IntegrationReference{}
-
-	if _, err := m.accountManager.SaveOrAddUser(ctx, integration.AccountID, activity.SystemInitiator, updated, false); err != nil {
-		return false, fmt.Errorf("offboard user %s: %w", mapping.ExternalID, err)
-	}
-	return true, nil
+	return updated, nil
 }
 
 func (m *managerImpl) deleteGannetGroupBestEffort(

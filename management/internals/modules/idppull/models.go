@@ -660,6 +660,7 @@ type Repository interface {
 	ListIntegrations(ctx context.Context, accountID string, provider Provider) ([]*Integration, error)
 	ListEnabledSchedules(ctx context.Context) ([]IntegrationSchedule, error)
 	GetIntegration(ctx context.Context, accountID string, id IntegrationID, provider Provider) (*Integration, error)
+	GetIntegrationWithCredential(ctx context.Context, accountID string, id IntegrationID, provider Provider) (*Integration, error)
 	CreateIntegration(ctx context.Context, integration *Integration) error
 	UpdateIntegration(ctx context.Context, integration *Integration) error
 	TouchLastSyncedAt(ctx context.Context, accountID string, id IntegrationID, syncedAt time.Time) error

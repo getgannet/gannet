@@ -90,15 +90,15 @@ func (c *ProviderClient) FetchAzure(ctx context.Context, cfg AzureFetchConfig) (
 		return nil, err
 	}
 
-	for idx := range groups {
-		if !shouldFetchGroupMembers(groups[idx].Name, cfg.GroupPrefixes, cfg.UserGroupPrefixes) {
-			continue
+	err = fetchGroupMembersConcurrent(ctx, groups, cfg.GroupPrefixes, cfg.UserGroupPrefixes, defaultGroupMemberConcurrency, func(fetchCtx context.Context, groupID string) ([]string, error) {
+		members, memberErr := c.listAzureGroupMembers(fetchCtx, graphBase, graphExpect, accessToken, groupID)
+		if memberErr != nil {
+			return nil, fmt.Errorf("fetch Entra ID group members: %w", memberErr)
 		}
-		members, err := c.listAzureGroupMembers(ctx, graphBase, graphExpect, accessToken, groups[idx].ExternalID)
-		if err != nil {
-			return nil, fmt.Errorf("fetch Entra ID group members: %w", err)
-		}
-		groups[idx].MemberExternalIDs = members
+		return members, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return &RemoteDirectorySnapshot{
@@ -327,7 +327,7 @@ func (c *ProviderClient) listAzureGroupMembers(
 		"$select": {"id"},
 		"$top":    {azureGraphPageSize},
 	}
-	nextURL := graphBase + "/groups/" + url.PathEscape(groupID) + "/members?" + query.Encode()
+	nextURL := graphBase + "/groups/" + url.PathEscape(groupID) + "/transitiveMembers?" + query.Encode()
 	seenLinks := map[string]struct{}{nextURL: {}}
 	seenMembers := make(map[string]struct{})
 	members := make([]string, 0)

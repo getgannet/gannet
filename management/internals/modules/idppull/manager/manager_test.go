@@ -55,15 +55,16 @@ type recordedEvent struct {
 }
 
 type testEnv struct {
-	mgr              idppull.Manager
-	store            *store.SqlStore
-	repo             idppull.Repository
-	fe               *crypt.FieldEncrypt
-	events           []recordedEvent
-	mu               sync.Mutex
-	failGroupDeletes map[string]bool
-	saveUserCalls    atomic.Int32
-	onSaveUser       func()
+	mgr                 idppull.Manager
+	store               *store.SqlStore
+	repo                idppull.Repository
+	fe                  *crypt.FieldEncrypt
+	events              []recordedEvent
+	mu                  sync.Mutex
+	failGroupDeletes    map[string]bool
+	saveUserCalls       atomic.Int32
+	saveUsersBatchCalls atomic.Int32
+	onSaveUser          func()
 }
 
 func makeTestGoogleKeyB64(t *testing.T, email string) string {
@@ -134,6 +135,47 @@ func newTestEnv(t *testing.T, opts Options, withEncrypt bool) *testEnv {
 		failGroupDeletes: make(map[string]bool),
 	}
 
+	saveSingleUser := func(ctx context.Context, accountID string, update *types.User, addIfNotExists bool) (*types.UserInfo, error) {
+		env.saveUserCalls.Add(1)
+		env.mu.Lock()
+		hook := env.onSaveUser
+		env.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		existing, err := sqlStore.GetUserByUserID(ctx, store.LockingStrengthNone, update.Id)
+		if err != nil {
+			if !addIfNotExists {
+				return nil, err
+			}
+			u := update.Copy()
+			u.AccountID = accountID
+			if saveErr := sqlStore.SaveUser(ctx, u); saveErr != nil {
+				return nil, saveErr
+			}
+			return u.ToUserInfo(nil)
+		}
+		if existing.AccountID != accountID {
+			return nil, status.Errorf(status.InvalidArgument, "user account mismatch")
+		}
+		merged := existing.Copy()
+		merged.Role = update.Role
+		merged.Blocked = update.Blocked
+		merged.AutoGroups = update.AutoGroups
+		merged.Issued = update.Issued
+		merged.IntegrationReference = update.IntegrationReference
+		if update.Name != "" {
+			merged.Name = update.Name
+		}
+		if update.Email != "" {
+			merged.Email = update.Email
+		}
+		if saveErr := sqlStore.SaveUser(ctx, merged); saveErr != nil {
+			return nil, saveErr
+		}
+		return merged.ToUserInfo(nil)
+	}
+
 	am := &mock_server.MockAccountManager{
 		StoreEventFunc: func(_ context.Context, initiatorID, targetID, accountID string, activityID activity.ActivityDescriber, meta map[string]any) {
 			env.mu.Lock()
@@ -147,44 +189,22 @@ func newTestEnv(t *testing.T, opts Options, withEncrypt bool) *testEnv {
 			})
 		},
 		SaveOrAddUserFunc: func(ctx context.Context, accountID, _ string, update *types.User, addIfNotExists bool) (*types.UserInfo, error) {
-			env.saveUserCalls.Add(1)
-			env.mu.Lock()
-			hook := env.onSaveUser
-			env.mu.Unlock()
-			if hook != nil {
-				hook()
+			return saveSingleUser(ctx, accountID, update, addIfNotExists)
+		},
+		SaveOrAddUsersFunc: func(ctx context.Context, accountID, _ string, updates []*types.User, addIfNotExists bool) ([]*types.UserInfo, error) {
+			if len(updates) == 0 {
+				return nil, nil
 			}
-			existing, err := sqlStore.GetUserByUserID(ctx, store.LockingStrengthNone, update.Id)
-			if err != nil {
-				if !addIfNotExists {
-					return nil, err
+			env.saveUsersBatchCalls.Add(1)
+			infos := make([]*types.UserInfo, 0, len(updates))
+			for _, u := range updates {
+				info, saveErr := saveSingleUser(ctx, accountID, u, addIfNotExists)
+				if saveErr != nil {
+					return infos, saveErr
 				}
-				u := update.Copy()
-				u.AccountID = accountID
-				if saveErr := sqlStore.SaveUser(ctx, u); saveErr != nil {
-					return nil, saveErr
-				}
-				return u.ToUserInfo(nil)
+				infos = append(infos, info)
 			}
-			if existing.AccountID != accountID {
-				return nil, status.Errorf(status.InvalidArgument, "user account mismatch")
-			}
-			merged := existing.Copy()
-			merged.Role = update.Role
-			merged.Blocked = update.Blocked
-			merged.AutoGroups = update.AutoGroups
-			merged.Issued = update.Issued
-			merged.IntegrationReference = update.IntegrationReference
-			if update.Name != "" {
-				merged.Name = update.Name
-			}
-			if update.Email != "" {
-				merged.Email = update.Email
-			}
-			if saveErr := sqlStore.SaveUser(ctx, merged); saveErr != nil {
-				return nil, saveErr
-			}
-			return merged.ToUserInfo(nil)
+			return infos, nil
 		},
 		SaveGroupFunc: func(ctx context.Context, accountID, _ string, group *types.Group, create bool) error {
 			g := group.Copy()
@@ -419,7 +439,7 @@ func TestManager_AzureSyncWithConnectorIDAndOffboarding(t *testing.T) {
 					{"id": "entra-g1", "displayName": "Corp-Dev"},
 				},
 			})
-		case "/v1.0/groups/entra-g1/members":
+		case "/v1.0/groups/entra-g1/transitiveMembers":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"value": []map[string]any{
 					{"@odata.type": "#microsoft.graph.user", "id": "entra-u1"},
@@ -1142,4 +1162,135 @@ func TestManager_RetainedGroupReleasesOwnershipAndPromotedOwnerCleanedUp(t *test
 	require.NoError(t, err)
 	require.NotEmpty(t, logs)
 	assert.Contains(t, logs[0].Message, "(0 offboarded)", "promoted owners must not inflate usersOffboard count")
+}
+
+func TestManager_ExternalOIDCRawExternalIDAndBatchUserPersistence(t *testing.T) {
+	ctx := context.Background()
+
+	// Seed a user with ID "ext-colliding" in another account to verify collision fallback.
+	collidingUser := types.NewRegularUser("ext-colliding", "other@other.com", "Other Account User")
+	collidingUser.AccountID = testOtherAccountID
+
+	fetcher := &stubFetcher{
+		azureFn: func(_ context.Context, _ idppull.AzureFetchConfig) (*idppull.RemoteDirectorySnapshot, error) {
+			return &idppull.RemoteDirectorySnapshot{
+				Users: []idppull.RemoteUser{
+					{ExternalID: "oidc-sub-alice", Email: "alice-oidc@example.com", Name: "Alice OIDC", Active: true},
+					{ExternalID: "oidc-sub-bob", Email: "bob-oidc@example.com", Name: "Bob OIDC", Active: true},
+					{ExternalID: "ext-colliding", Email: "collide@example.com", Name: "Collide User", Active: true},
+				},
+			}, nil
+		},
+	}
+
+	env := newTestEnv(t, Options{Fetcher: fetcher}, true)
+	require.NoError(t, env.store.SaveUser(ctx, collidingUser))
+
+	created, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
+		ClientSecret: base64.StdEncoding.EncodeToString([]byte("secret-1")),
+		ClientID:     "client-1",
+		TenantID:     "tenant-1",
+		// Empty ConnectorID -> external OIDC deployment.
+	})
+	require.NoError(t, err)
+
+	env.saveUsersBatchCalls.Store(0)
+	require.NoError(t, env.mgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, created.ID))
+
+	assert.Equal(t, int32(1), env.saveUsersBatchCalls.Load(), "all changed users must be persisted in a single SaveOrAddUsers batch call")
+	assert.Equal(t, int32(3), env.saveUserCalls.Load())
+
+	alice, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, "oidc-sub-alice")
+	require.NoError(t, err, "external OIDC user without connector_id must use raw externalID as User.Id")
+	assert.Equal(t, testAccountID, alice.AccountID)
+	assert.Equal(t, "alice-oidc@example.com", alice.Email)
+
+	bob, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, "oidc-sub-bob")
+	require.NoError(t, err)
+	assert.Equal(t, testAccountID, bob.AccountID)
+
+	// Cross-account colliding externalID must fall back to a fresh UUID without touching other account.
+	otherStillIntact, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, "ext-colliding")
+	require.NoError(t, err)
+	assert.Equal(t, testOtherAccountID, otherStillIntact.AccountID)
+
+	mappings, err := env.repo.ListUserMappings(ctx, testAccountID, created.ID)
+	require.NoError(t, err)
+	for _, m := range mappings {
+		if m.ExternalID == "ext-colliding" {
+			assert.NotEqual(t, "ext-colliding", m.UserID, "cross-account collision must fall back to fresh UUID")
+		}
+	}
+}
+
+func TestManager_RotatedEncryptionKeyAllowsMetadataCredentialReplaceAndDelete(t *testing.T) {
+	ctx := context.Background()
+
+	fetcher := &stubFetcher{
+		azureFn: func(_ context.Context, _ idppull.AzureFetchConfig) (*idppull.RemoteDirectorySnapshot, error) {
+			return &idppull.RemoteDirectorySnapshot{}, nil
+		},
+		googleFn: func(_ context.Context, _ idppull.GoogleFetchConfig) (*idppull.RemoteDirectorySnapshot, error) {
+			return &idppull.RemoteDirectorySnapshot{}, nil
+		},
+	}
+
+	env := newTestEnv(t, Options{Fetcher: fetcher}, true)
+	origAzure, err := env.mgr.CreateAzureIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateAzureInput{
+		ClientSecret: base64.StdEncoding.EncodeToString([]byte("old-secret")),
+		ClientID:     "client-1",
+		TenantID:     "tenant-1",
+	})
+	require.NoError(t, err)
+	require.NoError(t, env.mgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, origAzure.ID))
+
+	origGoogle, err := env.mgr.CreateGoogleIntegration(ctx, testAccountID, testAdminUserID, idppull.CreateGoogleInput{
+		ServiceAccountKey: makeTestGoogleKeyB64(t, "old@proj.iam.gserviceaccount.com"),
+		CustomerID:        "C01234567",
+	})
+	require.NoError(t, err)
+
+	// Simulate encryption key rotation by constructing a new repository/manager with a different key.
+	rotatedFE := newTestFieldEncrypt(t)
+	rotatedRepo := NewRepository(env.store.Conn(), rotatedFE)
+	impl := env.mgr.(*managerImpl)
+	rotatedMgr := NewManager(rotatedRepo, env.store.Conn(), env.store, impl.accountManager, impl.permissionsManager, Options{Fetcher: fetcher})
+	t.Cleanup(rotatedMgr.Stop)
+
+	// Metadata reads (List, Get, GetSyncLogs) must succeed even though old ciphertext cannot be decrypted.
+	azureList, err := rotatedMgr.ListAzureIntegrations(ctx, testAccountID, testAuditorUserID)
+	require.NoError(t, err)
+	require.Len(t, azureList, 1)
+	assert.Empty(t, azureList[0].Credential)
+
+	azureGet, err := rotatedMgr.GetAzureIntegration(ctx, testAccountID, testAuditorUserID, origAzure.ID)
+	require.NoError(t, err)
+	assert.Equal(t, origAzure.ID, azureGet.ID)
+	assert.Empty(t, azureGet.Credential)
+
+	logs, err := rotatedMgr.GetAzureSyncLogs(ctx, testAccountID, testAuditorUserID, origAzure.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, logs)
+
+	// Sync and credential-reusing Update must fail closed while old ciphertext is undecryptable.
+	err = rotatedMgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, origAzure.ID)
+	require.Error(t, err)
+
+	disabled := false
+	_, err = rotatedMgr.UpdateAzureIntegration(ctx, testAccountID, testAdminUserID, origAzure.ID, idppull.UpdateAzureInput{
+		Enabled: &disabled,
+	})
+	require.Error(t, err, "updating without a fresh credential must fail closed when old credential cannot be decrypted")
+
+	// Credential-replacing Update must succeed under the rotated key and allow subsequent syncs.
+	newSecret := base64.StdEncoding.EncodeToString([]byte("new-secret-under-rotated-key"))
+	healed, err := rotatedMgr.UpdateAzureIntegration(ctx, testAccountID, testAdminUserID, origAzure.ID, idppull.UpdateAzureInput{
+		ClientSecret: &newSecret,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, origAzure.ID, healed.ID)
+	require.NoError(t, rotatedMgr.SyncAzureIntegration(ctx, testAccountID, testAdminUserID, origAzure.ID))
+
+	// DeleteIntegration must succeed even when the stored ciphertext cannot be decrypted (Google still uses key1).
+	require.NoError(t, rotatedMgr.DeleteGoogleIntegration(ctx, testAccountID, testAdminUserID, origGoogle.ID))
 }

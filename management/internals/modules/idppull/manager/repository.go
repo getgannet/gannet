@@ -50,9 +50,28 @@ func (r *sqlRepository) WithTx(tx *db.Tx) idppull.Repository {
 	}
 }
 
+var integrationMetadataColumns = []string{
+	"id",
+	"account_id",
+	"provider",
+	"enabled",
+	"sync_interval",
+	"connector_id",
+	"group_prefixes",
+	"user_group_prefixes",
+	"customer_id",
+	"tenant_id",
+	"client_id",
+	"host",
+	"last_synced_at",
+	"created_at",
+	"updated_at",
+}
+
 func (r *sqlRepository) ListIntegrations(ctx context.Context, accountID string, provider idppull.Provider) ([]*idppull.Integration, error) {
 	var records []*idppull.Integration
 	err := r.db.WithContext(ctx).
+		Select(integrationMetadataColumns).
 		Where("account_id = ? AND provider = ?", accountID, provider).
 		Order("id ASC").
 		Find(&records).Error
@@ -61,14 +80,6 @@ func (r *sqlRepository) ListIntegrations(ctx context.Context, accountID string, 
 		return nil, status.Errorf(status.Internal, "failed to list IdP integrations")
 	}
 
-	for _, rec := range records {
-		cred, decErr := r.decryptCredential(rec.EncryptedCredential)
-		if decErr != nil {
-			log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "integration_id": rec.ID}).Errorf("decrypt IdP integration credential: %v", decErr)
-			return nil, status.Errorf(status.Internal, "failed to load IdP integrations")
-		}
-		rec.Credential = cred
-	}
 	return records, nil
 }
 
@@ -104,6 +115,23 @@ func (r *sqlRepository) ListEnabledSchedules(ctx context.Context) ([]idppull.Int
 }
 
 func (r *sqlRepository) GetIntegration(ctx context.Context, accountID string, id idppull.IntegrationID, provider idppull.Provider) (*idppull.Integration, error) {
+	var record idppull.Integration
+	err := r.db.WithContext(ctx).
+		Select(integrationMetadataColumns).
+		Where("account_id = ? AND id = ? AND provider = ?", accountID, id, provider).
+		Take(&record).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, idppull.NewIntegrationNotFoundError(id)
+	}
+	if err != nil {
+		log.WithContext(ctx).WithFields(log.Fields{"account_id": accountID, "integration_id": id}).Errorf("get IdP pull integration: %v", err)
+		return nil, status.Errorf(status.Internal, "failed to get IdP integration")
+	}
+
+	return &record, nil
+}
+
+func (r *sqlRepository) GetIntegrationWithCredential(ctx context.Context, accountID string, id idppull.IntegrationID, provider idppull.Provider) (*idppull.Integration, error) {
 	if r.fieldEncrypt == nil {
 		return nil, status.Errorf(status.Internal, "encryption key is required to read IdP integration")
 	}

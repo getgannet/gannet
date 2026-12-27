@@ -46,11 +46,12 @@ type recordedEvent struct {
 }
 
 type testEnv struct {
-	mgr    scim.Manager
-	store  *store.SqlStore
-	repo   scim.Repository
-	events []recordedEvent
-	mu     sync.Mutex
+	mgr              scim.Manager
+	store            *store.SqlStore
+	repo             scim.Repository
+	events           []recordedEvent
+	mu               sync.Mutex
+	failGroupDeletes map[string]bool
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -88,8 +89,9 @@ func newTestEnv(t *testing.T) *testEnv {
 	}))
 
 	env := &testEnv{
-		store: sqlStore,
-		repo:  NewRepository(sqlStore.Conn()),
+		store:            sqlStore,
+		repo:             NewRepository(sqlStore.Conn()),
+		failGroupDeletes: make(map[string]bool),
 	}
 
 	am := &mock_server.MockAccountManager{
@@ -146,6 +148,12 @@ func newTestEnv(t *testing.T) *testEnv {
 			return sqlStore.UpdateGroup(ctx, g)
 		},
 		DeleteGroupFunc: func(ctx context.Context, accountID, _ string, groupID string) error {
+			env.mu.Lock()
+			shouldFail := env.failGroupDeletes[groupID]
+			env.mu.Unlock()
+			if shouldFail {
+				return status.Errorf(status.InvalidArgument, "group is linked to policy")
+			}
 			return sqlStore.DeleteGroup(ctx, accountID, groupID)
 		},
 	}
@@ -793,18 +801,114 @@ func TestManager_ServiceUserProtectionAndDeterministicPatch(t *testing.T) {
 	impl.accountLocksMu.Unlock()
 	assert.False(t, exists, "OnAccountDeleted should remove account lock map entry")
 
-	// Verify Dex ID containing '/' still gets URL-safe SCIM ID.
+	// Verify Dex ID uses URL-safe base64url encoding (no '/') and SCIM ID stays URL-safe.
 	entraInt, _, err := env.mgr.CreateIntegration(ctx, scimTestAccountID, scimOwnerUserID, scim.CreateIntegrationInput{
 		Provider:    scim.ProviderEntra,
 		ConnectorID: "entra-slash",
 	})
 	require.NoError(t, err)
 	slashExtID := "entra-obj-???"
-	require.Contains(t, dex.EncodeDexUserID(slashExtID, "entra-slash"), "/")
+	encodedDexID := dex.EncodeDexUserID(slashExtID, "entra-slash")
+	require.Contains(t, encodedDexID, "_")
+	require.NotContains(t, encodedDexID, "/")
 	slashUser, err := env.mgr.CreateSCIMUser(ctx, entraInt, &scim.User{
 		UserName:   "slash@example.com",
 		ExternalID: slashExtID,
 	}, scimTestBaseURL)
 	require.NoError(t, err)
 	assert.NotContains(t, slashUser.ID, "/")
+}
+
+func TestManager_ExternalOIDCRawExternalIDRetainedGroupOwnershipAndSecondaryEmailPatch(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	// Seed a user with ID "ext-collide" in the other account to verify cross-account collision fallback.
+	otherUser := types.NewRegularUser("ext-collide", "other@other.com", "Other Account User")
+	otherUser.AccountID = scimOtherAccountID
+	require.NoError(t, env.store.SaveUser(ctx, otherUser))
+
+	// Create SCIM integration without ConnectorID or Prefix (external OIDC deployment).
+	integration, _, err := env.mgr.CreateIntegration(ctx, scimTestAccountID, scimOwnerUserID, scim.CreateIntegrationInput{
+		Provider: scim.ProviderGeneric,
+	})
+	require.NoError(t, err)
+
+	// External OIDC user with non-empty externalId should use raw externalId as User.Id.
+	oidcUser, err := env.mgr.CreateSCIMUser(ctx, integration, &scim.User{
+		UserName:    "alice@example.com",
+		ExternalID:  "oidc-sub-alice-123",
+		DisplayName: "Alice OIDC",
+		Emails:      []scim.Email{{Value: "alice@example.com", Type: "work", Primary: true}},
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+
+	uMap, err := env.repo.GetUserMapping(ctx, scimTestAccountID, integration.ID, oidcUser.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "oidc-sub-alice-123", uMap.UserID, "external OIDC user without connector_id/prefix must use raw externalId")
+
+	gannetAlice, err := env.store.GetUserByUserID(ctx, store.LockingStrengthNone, "oidc-sub-alice-123")
+	require.NoError(t, err)
+	assert.Equal(t, scimTestAccountID, gannetAlice.AccountID)
+
+	// Cross-account colliding externalId must fall back to a fresh UUID.
+	colliding, err := env.mgr.CreateSCIMUser(ctx, integration, &scim.User{
+		UserName:   "collide@example.com",
+		ExternalID: "ext-collide",
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+	cMap, err := env.repo.GetUserMapping(ctx, scimTestAccountID, integration.ID, colliding.ID)
+	require.NoError(t, err)
+	assert.NotEqual(t, "ext-collide", cMap.UserID, "cross-account collision must fall back to fresh UUID")
+
+	// Patching or removing secondary emails must NOT overwrite or wipe u.Email.
+	_, err = env.mgr.PatchSCIMUser(ctx, integration, oidcUser.ID, &scim.PatchRequest{
+		Schemas: []string{scim.SchemaPatchOp},
+		Operations: []scim.PatchOperation{
+			{Op: "replace", Path: `emails[type eq "other"].value`, Value: json.RawMessage(`"other@personal.example"`)},
+			{Op: "add", Path: `emails[type eq "home"].value`, Value: json.RawMessage(`"home@personal.example"`)},
+			{Op: "replace", Path: `emails[primary eq false].value`, Value: json.RawMessage(`"secondary@example.com"`)},
+			{Op: "remove", Path: `emails[type eq "other"].value`},
+			{Op: "remove", Path: `emails[type eq "home"]`},
+		},
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+
+	uMapAfterSecondary, err := env.repo.GetUserMapping(ctx, scimTestAccountID, integration.ID, oidcUser.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "alice@example.com", uMapAfterSecondary.Email, "secondary email patches must not overwrite or wipe primary email")
+
+	// Patching primary/work email DOES update u.Email.
+	_, err = env.mgr.PatchSCIMUser(ctx, integration, oidcUser.ID, &scim.PatchRequest{
+		Schemas: []string{scim.SchemaPatchOp},
+		Operations: []scim.PatchOperation{
+			{Op: "replace", Path: `emails[type eq "work"].value`, Value: json.RawMessage(`"alice.new@example.com"`)},
+		},
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+	uMapAfterWork, err := env.repo.GetUserMapping(ctx, scimTestAccountID, integration.ID, oidcUser.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "alice.new@example.com", uMapAfterWork.Email)
+
+	// Retained linked group must release integration ownership when DeleteGroup fails.
+	grp, err := env.mgr.CreateSCIMGroup(ctx, integration, &scim.Group{
+		DisplayName: "LinkedSCIMGroup",
+		Members:     []scim.GroupMember{{Value: oidcUser.ID}},
+	}, scimTestBaseURL)
+	require.NoError(t, err)
+	gMap, err := env.repo.GetGroupMapping(ctx, scimTestAccountID, integration.ID, grp.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, gMap.GroupID)
+
+	env.mu.Lock()
+	env.failGroupDeletes[gMap.GroupID] = true
+	env.mu.Unlock()
+
+	require.NoError(t, env.mgr.DeleteSCIMGroup(ctx, integration, grp.ID))
+
+	retained, err := env.store.GetGroupByID(ctx, store.LockingStrengthNone, scimTestAccountID, gMap.GroupID)
+	require.NoError(t, err)
+	assert.Equal(t, types.GroupIssuedAPI, retained.Issued, "retained SCIM group must release GroupIssuedIntegration ownership")
+	assert.Empty(t, retained.IntegrationReference.IntegrationType)
+	assert.Equal(t, 0, retained.IntegrationReference.ID)
 }

@@ -27,7 +27,9 @@ import (
 	"github.com/netbirdio/netbird/idp/dex"
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map"
 	"github.com/netbirdio/netbird/management/internals/controllers/peerliveness"
+	"github.com/netbirdio/netbird/management/internals/modules/idppull"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
+	"github.com/netbirdio/netbird/management/internals/modules/scim"
 	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
 	"github.com/netbirdio/netbird/management/server/account"
 	"github.com/netbirdio/netbird/management/server/activity"
@@ -1683,6 +1685,14 @@ func (am *DefaultAccountManager) addNewPrivateAccount(ctx context.Context, domai
 }
 
 func (am *DefaultAccountManager) addNewUserToDomainAccount(ctx context.Context, domainAccountID string, userAuth auth.UserAuth) (string, error) {
+	reconciled, err := am.reconcilePreProvisionedIntegrationUser(ctx, domainAccountID, userAuth)
+	if err != nil {
+		return "", err
+	}
+	if reconciled {
+		return domainAccountID, nil
+	}
+
 	newUser := types.NewRegularUser(userAuth.UserId, userAuth.Email, userAuth.Name)
 	newUser.AccountID = domainAccountID
 
@@ -1713,6 +1723,167 @@ func (am *DefaultAccountManager) addNewUserToDomainAccount(ctx context.Context, 
 	}
 
 	return domainAccountID, nil
+}
+
+// reconcilePreProvisionedIntegrationUser checks whether domainAccountID already
+// has an integration-provisioned user matching userAuth.Email. If a matching
+// pre-provisioned user is blocked, login is denied (fail closed) to prevent
+// offboarding bypass. If a single unclaimed active pre-provisioned user matches,
+// it is re-keyed to userAuth.UserId along with any SCIM or IdP pull mappings.
+func (am *DefaultAccountManager) reconcilePreProvisionedIntegrationUser(
+	ctx context.Context,
+	domainAccountID string,
+	userAuth auth.UserAuth,
+) (bool, error) {
+	email := strings.TrimSpace(userAuth.Email)
+	if email == "" || userAuth.UserId == "" {
+		return false, nil
+	}
+
+	var reconciled bool
+	var justRekeyed bool
+
+	err := am.Store.ExecuteInTransaction(ctx, func(transaction store.Store) error {
+		existingAccID, err := transaction.GetAccountIDByUserID(ctx, store.LockingStrengthUpdate, userAuth.UserId)
+		if err == nil {
+			if existingAccID != domainAccountID {
+				return status.NewUserNotPartOfAccountError()
+			}
+			existingUser, err := transaction.GetUserByUserID(ctx, store.LockingStrengthUpdate, userAuth.UserId)
+			if err != nil {
+				return err
+			}
+			if existingUser.IsBlocked() {
+				return status.NewUserBlockedError()
+			}
+			reconciled = true
+			return nil
+		}
+		if handleNotFound(err) != nil {
+			return err
+		}
+
+		accountUsers, err := transaction.GetAccountUsers(ctx, store.LockingStrengthUpdate, domainAccountID)
+		if err != nil {
+			return err
+		}
+
+		var matches []*types.User
+		for _, u := range accountUsers {
+			if u.AccountID != domainAccountID || u.IsServiceUser || u.Role == types.UserRoleOwner {
+				continue
+			}
+			if u.Issued != types.UserIssuedIntegration {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(u.Email), email) {
+				matches = append(matches, u)
+			}
+		}
+		if len(matches) == 0 {
+			return nil
+		}
+
+		// Fail closed if any matching integration user is blocked so offboarded users
+		// cannot bypass deactivation by logging in with an unlinked OIDC subject.
+		for _, u := range matches {
+			if u.IsBlocked() {
+				return status.NewUserBlockedError()
+			}
+		}
+
+		var unclaimed []*types.User
+		for _, u := range matches {
+			if u.LastLogin != nil && !u.LastLogin.IsZero() {
+				continue
+			}
+			peers, err := transaction.GetUserPeers(ctx, store.LockingStrengthNone, domainAccountID, u.Id)
+			if err != nil {
+				return fmt.Errorf("check pre-provisioned user peers: %w", err)
+			}
+			if len(peers) > 0 {
+				continue
+			}
+			pats, err := transaction.GetUserPATs(ctx, store.LockingStrengthNone, u.Id)
+			if err != nil {
+				return fmt.Errorf("check pre-provisioned user PATs: %w", err)
+			}
+			if len(pats) > 0 {
+				continue
+			}
+			unclaimed = append(unclaimed, u)
+		}
+
+		if len(unclaimed) != 1 {
+			if len(unclaimed) > 1 {
+				log.WithContext(ctx).WithField("account_id", domainAccountID).Warn("multiple unclaimed integration users match login email; skipping automatic re-key")
+			}
+			return nil
+		}
+
+		candidate := unclaimed[0]
+		oldID := candidate.Id
+		updated := candidate.Copy()
+		updated.Id = userAuth.UserId
+		updated.AccountID = domainAccountID
+		if strings.TrimSpace(updated.Name) == "" && strings.TrimSpace(userAuth.Name) != "" {
+			updated.Name = strings.TrimSpace(userAuth.Name)
+		}
+
+		if err := transaction.SaveUser(ctx, updated); err != nil {
+			return fmt.Errorf("save reconciled integration user: %w", err)
+		}
+		if oldID != userAuth.UserId {
+			if err := transaction.DeleteUser(ctx, domainAccountID, oldID); err != nil {
+				return fmt.Errorf("delete replaced integration user: %w", err)
+			}
+		}
+
+		if err := rekeyIntegrationUserMappings(ctx, transaction, domainAccountID, oldID, userAuth.UserId); err != nil {
+			return err
+		}
+
+		reconciled = true
+		justRekeyed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+
+	if reconciled && justRekeyed {
+		if err := am.addAccountIDToIDPAppMeta(ctx, userAuth.UserId, domainAccountID); err != nil {
+			return false, err
+		}
+		am.StoreEvent(ctx, userAuth.UserId, userAuth.UserId, domainAccountID, activity.UserJoined, nil)
+	}
+
+	return reconciled, nil
+}
+
+func rekeyIntegrationUserMappings(ctx context.Context, transaction store.Store, accountID, oldUserID, newUserID string) error {
+	if oldUserID == newUserID {
+		return nil
+	}
+	sqlTx, ok := transaction.(*store.SqlStore)
+	if !ok || sqlTx.GetDB() == nil {
+		return nil
+	}
+
+	now := time.Now().UTC()
+	gormDB := sqlTx.GetDB().WithContext(ctx)
+
+	if err := gormDB.Model(&scim.UserMapping{}).
+		Where("account_id = ? AND user_id = ?", accountID, oldUserID).
+		Updates(map[string]any{"user_id": newUserID, "updated_at": now}).Error; err != nil {
+		return fmt.Errorf("rekey SCIM user mappings: %w", err)
+	}
+	if err := gormDB.Model(&idppull.UserMapping{}).
+		Where("account_id = ? AND user_id = ?", accountID, oldUserID).
+		Updates(map[string]any{"user_id": newUserID, "updated_at": now}).Error; err != nil {
+		return fmt.Errorf("rekey IdP pull user mappings: %w", err)
+	}
+	return nil
 }
 
 // redeemInvite checks whether user has been invited and redeems the invite

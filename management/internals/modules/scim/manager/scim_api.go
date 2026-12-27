@@ -29,8 +29,11 @@ type scimHandler struct {
 func RegisterEndpoints(apiRouter *mux.Router, mgr scim.Manager) error {
 	for _, pattern := range []string{
 		"/api/scim/v2",
+		"/api/scim/v2/",
 		"/api/scim/v2/*",
+		"/api/scim/v2/*/",
 		"/api/scim/v2/*/*",
+		"/api/scim/v2/*/*/",
 	} {
 		if err := bypass.AddBypassPath(pattern); err != nil {
 			return fmt.Errorf("register SCIM bypass path %s: %w", pattern, err)
@@ -48,6 +51,7 @@ func RegisterSCIMProtocolEndpoints(apiRouter *mux.Router, mgr scim.Manager) {
 	h := &scimHandler{manager: mgr}
 
 	sub := apiRouter.PathPrefix("/scim/v2").Subrouter()
+	sub.StrictSlash(true)
 	sub.Use(h.authMiddleware)
 
 	sub.HandleFunc("/ServiceProviderConfig", h.serviceProviderConfig).Methods(http.MethodGet)
@@ -57,18 +61,14 @@ func RegisterSCIMProtocolEndpoints(apiRouter *mux.Router, mgr scim.Manager) {
 	sub.HandleFunc("/Schemas/{id}", h.schemaByID).Methods(http.MethodGet)
 
 	sub.HandleFunc("/Users", h.listUsers).Methods(http.MethodGet)
-	sub.HandleFunc("/Users/", h.listUsers).Methods(http.MethodGet)
 	sub.HandleFunc("/Users", h.createUser).Methods(http.MethodPost)
-	sub.HandleFunc("/Users/", h.createUser).Methods(http.MethodPost)
 	sub.HandleFunc("/Users/{id}", h.getUser).Methods(http.MethodGet)
 	sub.HandleFunc("/Users/{id}", h.replaceUser).Methods(http.MethodPut)
 	sub.HandleFunc("/Users/{id}", h.patchUser).Methods(http.MethodPatch)
 	sub.HandleFunc("/Users/{id}", h.deleteUser).Methods(http.MethodDelete)
 
 	sub.HandleFunc("/Groups", h.listGroups).Methods(http.MethodGet)
-	sub.HandleFunc("/Groups/", h.listGroups).Methods(http.MethodGet)
 	sub.HandleFunc("/Groups", h.createGroup).Methods(http.MethodPost)
-	sub.HandleFunc("/Groups/", h.createGroup).Methods(http.MethodPost)
 	sub.HandleFunc("/Groups/{id}", h.getGroup).Methods(http.MethodGet)
 	sub.HandleFunc("/Groups/{id}", h.replaceGroup).Methods(http.MethodPut)
 	sub.HandleFunc("/Groups/{id}", h.patchGroup).Methods(http.MethodPatch)
