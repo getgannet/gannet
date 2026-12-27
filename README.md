@@ -27,6 +27,13 @@ Gannet is in active pre-release development and tracks upstream NetBird `main` (
 - EDR and MDM compliance integrations (CrowdStrike Falcon, Microsoft Intune, SentinelOne, Huntress, FleetDM) with grace periods and bypasses
 - Active-active high availability for Management and Signal (PostgreSQL, Valkey/Redis, NATS; see [`docs/ha-operations.md`](docs/ha-operations.md) and [`infrastructure_files/ha/`](infrastructure_files/ha/README.md))
 
+## Deployment
+
+Multi-arch container images (`linux/amd64`, `linux/arm64`) are published to GHCR (`ghcr.io/getgannet/gannet-server`, `ghcr.io/getgannet/dashboard`, plus standalone `gannet-signal`, `gannet-relay`, `gannet-management`, and `gannet-proxy`).
+
+- **Single-host deployment & migrating from upstream NetBird**: [`docs/deployment.md`](docs/deployment.md) and [`infrastructure_files/standalone/`](infrastructure_files/standalone/README.md)
+- **Active-active HA deployment**: [`docs/ha-operations.md`](docs/ha-operations.md) and [`infrastructure_files/ha/`](infrastructure_files/ha/README.md)
+
 Interfaces and deployment templates may still evolve before the first tagged release.
 
 Gannet PR checks live in `.github/workflows`. Inherited NetBird release, sync, and publishing workflows are disabled under `.github/workflows-disabled/` and must be reviewed before they are restored.

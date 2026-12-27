@@ -1,0 +1,17 @@
+# Example Caddy site block for standalone Gannet behind a shared Caddy reverse proxy.
+# Replace netbird.example.com with your domain and attach Caddy to the same Docker
+# network as gannet-server and gannet-dashboard.
+
+netbird.example.com {
+	# gRPC services: Management, Signal, and Flow (/flow.FlowService/)
+	@grpc header Content-Type application/grpc*
+	reverse_proxy @grpc h2c://gannet-server:80
+
+	# HTTP/WebSocket backend routes: Relay, WS proxies (including /ws-proxy/flow),
+	# REST API (including SCIM, EDR, Traffic Events), and Embedded IdP
+	@backend path /relay* /ws-proxy/* /api/* /oauth2/*
+	reverse_proxy @backend gannet-server:80
+
+	# Dashboard UI
+	reverse_proxy /* gannet-dashboard:80
+}

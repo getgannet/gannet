@@ -1,0 +1,297 @@
+name: Container Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release or RC tag to publish (e.g. v0.86.0-gannet.1 or v0.86.0-gannet.1-rc.1)'
+        required: true
+        type: string
+      publish_latest:
+        description: 'Also publish the :latest tag on GHCR'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-release-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      publish_latest: ${{ steps.meta.outputs.publish_latest }}
+      commit: ${{ steps.meta.outputs.commit }}
+      commit_date: ${{ steps.meta.outputs.commit_date }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve tag and version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH_LATEST: ${{ inputs.publish_latest }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid tag format: $TAG (expected vX.Y.Z or vX.Y.Z-suffix)" >&2
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          IS_PRERELEASE="false"
+          if [[ "$VERSION" =~ -(alpha|beta|rc)([.-]|$) ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          PUBLISH_LATEST="false"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$INPUT_PUBLISH_LATEST" == "true" ]]; then
+              PUBLISH_LATEST="true"
+            fi
+          elif [[ "$IS_PRERELEASE" == "false" ]]; then
+            PUBLISH_LATEST="true"
+          fi
+
+          COMMIT="$(git rev-parse HEAD)"
+          COMMIT_DATE="$(git show -s --format=%cI HEAD)"
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "is_prerelease=$IS_PRERELEASE"
+            echo "publish_latest=$PUBLISH_LATEST"
+            echo "commit=$COMMIT"
+            echo "commit_date=$COMMIT_DATE"
+          } >> "$GITHUB_OUTPUT"
+
+  build-and-push:
+    name: Build & push ${{ matrix.image }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: gannet-server
+            pkg: ./combined
+            binary: netbird-server
+            dockerfile: combined/Dockerfile
+            cgo: "1"
+            ldflags_mode: standard
+            description: "Gannet combined server (Management, Signal, Relay, STUN, Embedded IdP)"
+          - image: gannet-signal
+            pkg: ./signal
+            binary: netbird-signal
+            dockerfile: signal/Dockerfile
+            cgo: "0"
+            ldflags_mode: standard
+            description: "Gannet Signal server"
+          - image: gannet-relay
+            pkg: ./relay
+            binary: netbird-relay
+            dockerfile: relay/Dockerfile
+            cgo: "0"
+            ldflags_mode: standard
+            description: "Gannet Relay server"
+          - image: gannet-management
+            pkg: ./management
+            binary: netbird-mgmt
+            dockerfile: management/Dockerfile
+            cgo: "1"
+            ldflags_mode: standard
+            description: "Gannet standalone Management server"
+          - image: gannet-proxy
+            pkg: ./proxy/cmd/proxy
+            binary: netbird-proxy
+            dockerfile: proxy/Dockerfile
+            cgo: "0"
+            ldflags_mode: proxy
+            description: "Gannet Reverse Proxy"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install cross-compilation toolchains
+        if: matrix.cgo == '1'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Cross-compile linux/amd64 and linux/arm64 binaries
+        shell: bash
+        env:
+          PKG: ${{ matrix.pkg }}
+          BINARY: ${{ matrix.binary }}
+          CGO_ENABLED_VAL: ${{ matrix.cgo }}
+          LDFLAGS_MODE: ${{ matrix.ldflags_mode }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          COMMIT_DATE: ${{ needs.prepare.outputs.commit_date }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$LDFLAGS_MODE" == "proxy" ]]; then
+            LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${COMMIT_DATE}"
+          else
+            LDFLAGS="-s -w -X github.com/netbirdio/netbird/version.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${COMMIT_DATE} -X main.builtBy=gannet"
+          fi
+
+          mkdir -p dist/docker/linux/amd64 dist/docker/linux/arm64
+
+          CGO_ENABLED="$CGO_ENABLED_VAL" GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags "$LDFLAGS" -o "dist/docker/linux/amd64/${BINARY}" "$PKG"
+
+          if [[ "$CGO_ENABLED_VAL" == "1" ]]; then
+            CC=aarch64-linux-gnu-gcc CGO_ENABLED=1 GOOS=linux GOARCH=arm64 \
+              go build -trimpath -ldflags "$LDFLAGS" -o "dist/docker/linux/arm64/${BINARY}" "$PKG"
+          else
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+              go build -trimpath -ldflags "$LDFLAGS" -o "dist/docker/linux/arm64/${BINARY}" "$PKG"
+          fi
+
+      - name: Set up QEMU and Docker Buildx
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --privileged --rm tonistiigi/binfmt --install arm64
+          docker buildx create --name gannet-builder --driver docker-container --bootstrap --use
+
+      - name: Log in to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push multi-arch image
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ matrix.image }}
+          IMAGE: ghcr.io/getgannet/${{ matrix.image }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          DESCRIPTION: ${{ matrix.description }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          PUBLISH_LATEST: ${{ needs.prepare.outputs.publish_latest }}
+        run: |
+          set -euo pipefail
+
+          TAG_ARGS=(-t "${IMAGE}:${TAG}")
+          if [[ "$VERSION" != "$TAG" ]]; then
+            TAG_ARGS+=(-t "${IMAGE}:${VERSION}")
+          fi
+          if [[ "$PUBLISH_LATEST" == "true" ]]; then
+            TAG_ARGS+=(-t "${IMAGE}:latest")
+          fi
+
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --provenance=false \
+            --push \
+            --file "$DOCKERFILE" \
+            "${TAG_ARGS[@]}" \
+            --label "org.opencontainers.image.source=https://github.com/getgannet/gannet" \
+            --label "org.opencontainers.image.url=https://github.com/getgannet/gannet" \
+            --label "org.opencontainers.image.title=${IMAGE_NAME}" \
+            --label "org.opencontainers.image.description=${DESCRIPTION}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.revision=${COMMIT}" \
+            --label "org.opencontainers.image.licenses=AGPL-3.0-only" \
+            dist/docker
+
+      - name: Log out from GHCR
+        if: always()
+        shell: bash
+        run: docker logout ghcr.io || true
+
+  github-release:
+    name: Create GitHub Release
+    needs: [prepare, build-and-push]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          cat > release-header.md <<EOF
+          ## Container Images (\`linux/amd64\`, \`linux/arm64\`)
+
+          \`\`\`
+          ghcr.io/getgannet/gannet-server:${TAG}
+          ghcr.io/getgannet/gannet-signal:${TAG}
+          ghcr.io/getgannet/gannet-relay:${TAG}
+          ghcr.io/getgannet/gannet-management:${TAG}
+          ghcr.io/getgannet/gannet-proxy:${TAG}
+          \`\`\`
+
+          Pair with the matching \`ghcr.io/getgannet/dashboard\` release from [getgannet/dashboard](https://github.com/getgannet/dashboard/releases).
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; skipping creation."
+            exit 0
+          fi
+
+          EXTRA_ARGS=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          gh release create "$TAG" \
+            --title "$TAG" \
+            --notes-file release-header.md \
+            --generate-notes \
+            "${EXTRA_ARGS[@]}"

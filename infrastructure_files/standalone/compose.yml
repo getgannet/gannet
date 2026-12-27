@@ -1,0 +1,39 @@
+# Reference standalone single-host Gannet deployment (combined server + dashboard).
+# Pair with an external reverse proxy (see Caddyfile.example) that terminates TLS
+# and routes gRPC (h2c), API/WS/Relay/OAuth2 to gannet-server:80 and UI traffic
+# to gannet-dashboard:80.
+#
+# Pin explicit release tags so rollbacks are a one-line image change.
+
+services:
+  gannet-server:
+    image: ghcr.io/getgannet/gannet-server:${GANNET_SERVER_TAG:-v0.86.0-gannet.1}
+    container_name: gannet-server
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "3478:3478/udp"
+    volumes:
+      - gannet_data:/var/lib/netbird
+      - ./config.yaml:/etc/netbird/config.yaml:ro
+    networks:
+      - gannet
+
+  gannet-dashboard:
+    image: ghcr.io/getgannet/dashboard:${GANNET_DASHBOARD_TAG:-v2.104.0-gannet.1}
+    container_name: gannet-dashboard
+    restart: unless-stopped
+    env_file:
+      - path: ./dashboard.env
+        required: false
+    depends_on:
+      - gannet-server
+    networks:
+      - gannet
+
+volumes:
+  gannet_data:
+
+networks:
+  gannet:
+    driver: bridge

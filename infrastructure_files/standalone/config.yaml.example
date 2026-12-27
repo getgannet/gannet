@@ -1,0 +1,60 @@
+# Reference Gannet standalone server configuration (behind a TLS-terminating reverse proxy).
+# Copy to config.yaml and replace every CHANGE_ME_* value before first start.
+#
+# Generate strong random secrets with:
+#   openssl rand -base64 32
+
+server:
+  listenAddress: ":80"
+  exposedAddress: "https://netbird.example.com:443"
+  stunPorts:
+    - 3478
+  metricsPort: 9090
+  healthcheckAddress: ":9000"
+  logLevel: "info"
+  logFile: "console"
+
+  # Shared secret for embedded Relay authentication.
+  authSecret: "CHANGE_ME_RELAY_AUTH_SECRET"
+
+  # Persistent data directory (matches the /var/lib/netbird volume mount).
+  dataDir: "/var/lib/netbird"
+
+  auth:
+    issuer: "https://netbird.example.com/oauth2"
+    signKeyRefreshEnabled: true
+    dashboardRedirectURIs:
+      - "https://netbird.example.com/nb-auth"
+      - "https://netbird.example.com/nb-silent-auth"
+    cliRedirectURIs:
+      - "http://localhost:53000/"
+      - "http://localhost:54000/"
+
+  store:
+    engine: "sqlite"
+    # Base64-encoded 32-byte key (openssl rand -base64 32).
+    # Keep this value backed up; rotating or losing it makes encrypted DB columns unreadable.
+    encryptionKey: "CHANGE_ME_BASE64_32BYTE_STORE_KEY"
+
+  # Restrict trusted proxies to your reverse proxy container IP or Docker bridge subnet
+  # so Gannet does not trust X-Forwarded-For from arbitrary clients.
+  # reverseProxy:
+  #   trustedHTTPProxies:
+  #     - "172.30.0.10/32"
+  #   trustedPeers:
+  #     - "172.30.0.10/32"
+
+  # Optional: SMTP settings for email audit notifications.
+  # smtp:
+  #   host: "smtp.example.com"
+  #   port: 587
+  #   username: "alerts@example.com"
+  #   password: "CHANGE_ME_SMTP_PASSWORD"
+  #   from: "gannet@example.com"
+  #   tls: true
+
+  # Optional: Network traffic-flow collection and SQLite retention settings.
+  # Traffic flow events are stored in {dataDir}/traffic_events.db (WAL mode).
+  # trafficFlow:
+  #   retentionDays: 30
+  #   cleanupIntervalHours: 24
