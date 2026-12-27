@@ -1,6 +1,6 @@
 import { cn } from "@/utils/helpers";
-import netbirdFull from "@/assets/netbird-full.svg";
-import netbirdMark from "@/assets/netbird.svg";
+import gannetFull from "@/assets/gannet-full.svg";
+import gannetMark from "@/assets/gannet-mark.svg";
 
 type Props = {
   size?: "small" | "default" | "large";
@@ -26,18 +26,18 @@ export const NetBirdLogo = ({ size = "default", mobile = true }: Props) => {
   return (
     <>
       <img
-        src={netbirdFull}
+        src={gannetFull}
         height={sizes[size].desktop}
         style={{ height: sizes[size].desktop }}
-        alt="NetBird Logo"
+        alt="Gannet Logo"
         className={cn(mobile && "hidden md:block", "group-hover:opacity-80 transition-all")}
       />
       {mobile && (
         <img
-          src={netbirdMark}
+          src={gannetMark}
           width={sizes[size].mobile}
           style={{ width: sizes[size].mobile }}
-          alt="NetBird Logo"
+          alt="Gannet Logo"
           className={cn(mobile && "md:hidden ml-4")}
         />
       )}

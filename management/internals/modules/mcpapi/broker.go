@@ -409,7 +409,7 @@ func (b *Broker) authorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	client, ok := b.lookupClient(q.Get("client_id"))
 	if !ok {
-		renderError(w, http.StatusBadRequest, "This application is not registered with NetBird. Reconnect it to register again.")
+		renderError(w, http.StatusBadRequest, "This application is not registered with Gannet. Reconnect it to register again.")
 		return
 	}
 	redirectURI := q.Get("redirect_uri")
@@ -491,7 +491,7 @@ type upstreamLogin struct {
 func (b *Broker) decide(w http.ResponseWriter, r *http.Request) {
 	// The form is only ever submitted from the consent page itself.
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
-		renderError(w, http.StatusForbidden, "This request did not come from the NetBird consent page.")
+		renderError(w, http.StatusForbidden, "This request did not come from the Gannet consent page.")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxFormBody)

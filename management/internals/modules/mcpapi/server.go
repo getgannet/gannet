@@ -25,7 +25,7 @@ const (
 
 	serverName = "netbird-management"
 
-	instructions = "Tools mirror the NetBird management REST API one-to-one and return its JSON. " +
+	instructions = "Tools mirror the Gannet management REST API one-to-one and return its JSON. " +
 		"IDs come from the list_* tools; pass IDs, never names. update_* tools replace the whole object: " +
 		"fetch it first and send every field back, since an omitted field resets. " +
 		"Errors carry the API's message; fix the arguments and retry rather than guessing.\n\n" +

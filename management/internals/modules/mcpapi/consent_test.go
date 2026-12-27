@@ -85,12 +85,12 @@ func TestConsentPageClientName(t *testing.T) {
 		return rec.Body.String()
 	}
 
-	body := render(`<b>NetBird</b>`)
-	assert.Contains(t, body, `<title>Authorize &#x2068;“&lt;b&gt;NetBird&lt;/b&gt;”&#x2069; - NetBird</title>`, "the title quotes, escapes and isolates the name")
-	assert.Contains(t, body, `<span class="nb-client">“<bdi>&lt;b&gt;NetBird&lt;/b&gt;</bdi>”</span>`, "the heading quotes and escapes the name")
+	body := render(`<b>Gannet</b>`)
+	assert.Contains(t, body, `<title>Authorize &#x2068;“&lt;b&gt;Gannet&lt;/b&gt;”&#x2069; - Gannet</title>`, "the title quotes, escapes and isolates the name")
+	assert.Contains(t, body, `<span class="nb-client">“<bdi>&lt;b&gt;Gannet&lt;/b&gt;</bdi>”</span>`, "the heading quotes and escapes the name")
 
 	body = render("")
-	assert.Contains(t, body, "Allow an unnamed application to access NetBird?", "a client without a name is not quoted as if it had one")
+	assert.Contains(t, body, "Allow an unnamed application to access Gannet?", "a client without a name is not quoted as if it had one")
 	assert.NotContains(t, body, "“”", "no empty quotes")
 }
 

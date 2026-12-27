@@ -4,13 +4,13 @@ ARG TARGETPLATFORM
 ARG VERSION=dev
 ARG RELEASE=1
 
-LABEL name="netbird-signal" \
-      maintainer="NetBird <dev@netbird.io>" \
-      vendor="NetBird GmbH" \
+LABEL name="gannet-signal" \
+      maintainer="Gannet Contributors" \
+      vendor="Gannet" \
       version="${VERSION}" \
       release="${RELEASE}" \
-      summary="NetBird Signal" \
-      description="NetBird Signal brokers the connection handshakes between peers in NetBird networks."
+      summary="Gannet Signal" \
+      description="Gannet Signal brokers the connection handshakes between peers in Gannet networks."
 
 COPY --chmod=0555 ${TARGETPLATFORM}/netbird-signal /go/bin/netbird-signal
 COPY licenses/ /licenses/

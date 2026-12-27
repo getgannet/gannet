@@ -4,13 +4,13 @@ ARG TARGETPLATFORM
 ARG VERSION=dev
 ARG RELEASE=1
 
-LABEL name="netbird-reverse-proxy" \
-      maintainer="NetBird <dev@netbird.io>" \
-      vendor="NetBird GmbH" \
+LABEL name="gannet-proxy" \
+      maintainer="Gannet Contributors" \
+      vendor="Gannet" \
       version="${VERSION}" \
       release="${RELEASE}" \
-      summary="NetBird Reverse Proxy" \
-      description="NetBird Reverse Proxy provides an identity-aware entrypoint to services in NetBird networks."
+      summary="Gannet Reverse Proxy" \
+      description="Gannet Reverse Proxy provides an identity-aware entrypoint to services in Gannet networks."
 
 COPY --chmod=0555 ${TARGETPLATFORM}/netbird-proxy /go/bin/netbird-proxy
 COPY licenses/ /licenses/

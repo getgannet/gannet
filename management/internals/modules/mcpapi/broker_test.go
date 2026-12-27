@@ -467,7 +467,7 @@ func TestBrokerFullLogin(t *testing.T) {
 
 	browser := env.browser()
 	page, sealed := env.consent(browser, req)
-	assert.Contains(t, page, `Allow <span class="nb-client">“<bdi>Test &lt;Client&gt;</bdi>”</span> to access NetBird?`, "the client is named, quoted and HTML-escaped")
+	assert.Contains(t, page, `Allow <span class="nb-client">“<bdi>Test &lt;Client&gt;</bdi>”</span> to access Gannet?`, "the client is named, quoted and HTML-escaped")
 	assert.Contains(t, page, "localhost:3118", "the redirect host is shown")
 	assert.Contains(t, page, "application on your own computer", "loopback clients get a warning")
 

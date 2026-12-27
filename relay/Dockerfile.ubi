@@ -4,13 +4,13 @@ ARG TARGETPLATFORM
 ARG VERSION=dev
 ARG RELEASE=1
 
-LABEL name="netbird-relay" \
-      maintainer="NetBird <dev@netbird.io>" \
-      vendor="NetBird GmbH" \
+LABEL name="gannet-relay" \
+      maintainer="Gannet Contributors" \
+      vendor="Gannet" \
       version="${VERSION}" \
       release="${RELEASE}" \
-      summary="NetBird Relay" \
-      description="NetBird Relay carries traffic between peers when a direct connection is unavailable."
+      summary="Gannet Relay" \
+      description="Gannet Relay carries traffic between peers when a direct connection is unavailable."
 
 COPY --chmod=0555 ${TARGETPLATFORM}/netbird-relay /go/bin/netbird-relay
 COPY licenses/ /licenses/

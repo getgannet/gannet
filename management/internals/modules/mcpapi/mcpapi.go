@@ -22,7 +22,7 @@ const (
 	// Path is where the MCP endpoint is mounted, relative to the API router.
 	Path = "/mcp"
 
-	serverTitle = "NetBird Management"
+	serverTitle = "Gannet Management"
 )
 
 // EnabledByEnv reports whether NB_MCP_ENABLED asks for the endpoint. An unparseable value is
