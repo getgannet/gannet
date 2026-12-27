@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/netbirdio/netbird/management/internals/shared/db"
+	"github.com/netbirdio/netbird/management/server/activity"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 	"github.com/netbirdio/netbird/shared/management/status"
 )
@@ -689,6 +690,14 @@ type Manager interface {
 
 	// OnAccountDeleted stops in-flight syncs and releases in-memory state for a deleted account.
 	OnAccountDeleted(ctx context.Context, accountID string) error
+
+	// SetExternalActiveCheck registers a callback that reports whether another IdP
+	// synchronization integration (e.g. SCIM) is enabled for an account.
+	SetExternalActiveCheck(fn func(ctx context.Context, accountID string) (bool, error))
+	// HasActiveIntegration reports whether accountID currently has any enabled pull IdP integration.
+	HasActiveIntegration(ctx context.Context, accountID string) (bool, error)
+	// SetTokenExpiredNotifier registers a callback invoked when provider credentials fail authentication.
+	SetTokenExpiredNotifier(fn func(*activity.Event))
 
 	// Google Workspace integration endpoints.
 	ListGoogleIntegrations(ctx context.Context, accountID, userID string) ([]*Integration, error)

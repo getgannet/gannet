@@ -37,6 +37,8 @@ type Manager interface {
 	AddEventHook(hook EventHook)
 	// SetOnFlowSettingsChanged registers a callback invoked when an account's flow settings change.
 	SetOnFlowSettingsChanged(fn func(ctx context.Context, accountID string))
+	// SetOnEmailMappingChanged registers a callback invoked when an account's user_email_mapping_enabled changes.
+	SetOnEmailMappingChanged(fn func(accountID string))
 	// NotifyFlowGroupMembershipChanged pushes updated FlowConfig when groupID is in the account's flow_groups.
 	NotifyFlowGroupMembershipChanged(ctx context.Context, accountID, groupID string)
 	// DeleteAccountData removes all flow settings and traffic events owned by accountID.

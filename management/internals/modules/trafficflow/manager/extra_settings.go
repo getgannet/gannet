@@ -19,8 +19,9 @@ type extraSettingsManager struct {
 	repo        trafficflow.Repository
 	receiverURL string
 
-	mu        sync.RWMutex
-	onChanged func(ctx context.Context, accountID string)
+	mu                    sync.RWMutex
+	onChanged             func(ctx context.Context, accountID string)
+	onEmailMappingChanged func(accountID string)
 }
 
 var _ extra_settings.Manager = (*extraSettingsManager)(nil)
@@ -35,6 +36,14 @@ func newExtraSettingsManager(repo trafficflow.Repository, receiverURL string) *e
 func (m *extraSettingsManager) SetOnChanged(fn func(ctx context.Context, accountID string)) {
 	m.mu.Lock()
 	m.onChanged = fn
+	m.mu.Unlock()
+}
+
+// SetOnEmailMappingChanged registers a callback invoked whenever an account's
+// user_email_mapping_enabled setting changes.
+func (m *extraSettingsManager) SetOnEmailMappingChanged(fn func(accountID string)) {
+	m.mu.Lock()
+	m.onEmailMappingChanged = fn
 	m.mu.Unlock()
 }
 
@@ -65,6 +74,9 @@ func (m *extraSettingsManager) UpdateExtraSettings(ctx context.Context, accountI
 	if !next.DNSCollection && existing.DNSCollection {
 		next.DNSCollection = true
 	}
+	if !next.UserEmailMapping && (extraSettings == nil || !extraSettings.UserEmailMappingSet) {
+		next.UserEmailMapping = existing.UserEmailMapping
+	}
 
 	flowChanged := !trafficflow.FlowSettingsEqual(existing, next)
 	emailMappingChanged := existing.UserEmailMapping != next.UserEmailMapping
@@ -75,6 +87,15 @@ func (m *extraSettingsManager) UpdateExtraSettings(ctx context.Context, accountI
 
 	if err := m.repo.SaveFlowSettings(ctx, next); err != nil {
 		return false, err
+	}
+
+	if emailMappingChanged {
+		m.mu.RLock()
+		emailCb := m.onEmailMappingChanged
+		m.mu.RUnlock()
+		if emailCb != nil {
+			emailCb(accountID)
+		}
 	}
 
 	if next.FlowEnabled && m.receiverURL == "" {

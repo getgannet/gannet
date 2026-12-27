@@ -70,6 +70,8 @@ type managerImpl struct {
 	deletingAccounts    map[string]struct{}
 	nextAttemptAt       map[idppull.IntegrationID]time.Time
 	failureStreak       map[idppull.IntegrationID]int
+	externalActiveCheck func(ctx context.Context, accountID string) (bool, error)
+	tokenExpiredHook    func(*activity.Event)
 
 	stopOnce sync.Once
 	wg       sync.WaitGroup
@@ -247,6 +249,71 @@ func (m *managerImpl) OnAccountDeleted(_ context.Context, accountID string) erro
 	m.cleanupAccountIntegrationsLocked(accountID)
 	delete(m.deletingAccounts, accountID)
 	m.mu.Unlock()
+	return nil
+}
+
+// SetExternalActiveCheck registers a callback that checks whether another IdP sync
+// module (such as SCIM) already has an active integration for the account.
+func (m *managerImpl) SetExternalActiveCheck(fn func(ctx context.Context, accountID string) (bool, error)) {
+	m.mu.Lock()
+	m.externalActiveCheck = fn
+	m.mu.Unlock()
+}
+
+// SetTokenExpiredNotifier registers a callback invoked when provider credentials fail authentication.
+func (m *managerImpl) SetTokenExpiredNotifier(fn func(*activity.Event)) {
+	m.mu.Lock()
+	m.tokenExpiredHook = fn
+	m.mu.Unlock()
+}
+
+// HasActiveIntegration reports whether accountID currently has any enabled Google or Entra ID pull integration.
+func (m *managerImpl) HasActiveIntegration(ctx context.Context, accountID string) (bool, error) {
+	for _, provider := range []idppull.Provider{idppull.ProviderGoogle, idppull.ProviderAzure} {
+		list, err := m.repo.ListIntegrations(ctx, accountID, provider)
+		if err != nil {
+			return false, err
+		}
+		for _, item := range list {
+			if item.Enabled {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (m *managerImpl) ensureNoOtherActiveIdPSync(ctx context.Context, accountID string, excludeID idppull.IntegrationID) error {
+	for _, provider := range []idppull.Provider{idppull.ProviderGoogle, idppull.ProviderAzure} {
+		list, err := m.repo.ListIntegrations(ctx, accountID, provider)
+		if err != nil {
+			return err
+		}
+		for _, item := range list {
+			if item.Enabled && item.ID != excludeID {
+				return status.Errorf(
+					status.PreconditionFailed,
+					"another IdP sync integration is already enabled for this account; disable it before enabling another",
+				)
+			}
+		}
+	}
+
+	m.mu.Lock()
+	extCheck := m.externalActiveCheck
+	m.mu.Unlock()
+	if extCheck != nil {
+		active, err := extCheck(ctx, accountID)
+		if err != nil {
+			return err
+		}
+		if active {
+			return status.Errorf(
+				status.PreconditionFailed,
+				"another IdP sync integration is already enabled for this account; disable it before enabling another",
+			)
+		}
+	}
 	return nil
 }
 
@@ -531,6 +598,13 @@ func (m *managerImpl) CreateGoogleIntegration(ctx context.Context, accountID, us
 		return nil, status.Errorf(status.InvalidArgument, "user_group_prefixes: %s", err.Error())
 	}
 
+	unlock := m.lockAccount(accountID)
+	defer unlock()
+
+	if err := m.ensureNoOtherActiveIdPSync(ctx, accountID, 0); err != nil {
+		return nil, err
+	}
+
 	now := m.now().UTC()
 	integration := &idppull.Integration{
 		AccountID:         accountID,
@@ -607,6 +681,11 @@ func (m *managerImpl) UpdateGoogleIntegration(ctx context.Context, accountID, us
 
 	if err := applyCommonUpdateFields(updated, input.Enabled, input.SyncInterval, input.ConnectorID, input.GroupPrefixes, input.UserGroupPrefixes); err != nil {
 		return nil, err
+	}
+	if updated.Enabled && !current.Enabled {
+		if err := m.ensureNoOtherActiveIdPSync(ctx, accountID, updated.ID); err != nil {
+			return nil, err
+		}
 	}
 	updated.UpdatedAt = m.now().UTC()
 
@@ -701,6 +780,13 @@ func (m *managerImpl) CreateAzureIntegration(ctx context.Context, accountID, use
 		return nil, status.Errorf(status.InvalidArgument, "user_group_prefixes: %s", err.Error())
 	}
 
+	unlock := m.lockAccount(accountID)
+	defer unlock()
+
+	if err := m.ensureNoOtherActiveIdPSync(ctx, accountID, 0); err != nil {
+		return nil, err
+	}
+
 	now := m.now().UTC()
 	integration := &idppull.Integration{
 		AccountID:         accountID,
@@ -789,6 +875,11 @@ func (m *managerImpl) UpdateAzureIntegration(ctx context.Context, accountID, use
 
 	if err := applyCommonUpdateFields(updated, input.Enabled, input.SyncInterval, input.ConnectorID, input.GroupPrefixes, input.UserGroupPrefixes); err != nil {
 		return nil, err
+	}
+	if updated.Enabled && !current.Enabled {
+		if err := m.ensureNoOtherActiveIdPSync(ctx, accountID, updated.ID); err != nil {
+			return nil, err
+		}
 	}
 	updated.UpdatedAt = m.now().UTC()
 

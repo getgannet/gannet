@@ -158,6 +158,10 @@ func (m *managerImpl) SetOnFlowSettingsChanged(fn func(ctx context.Context, acco
 	m.extraSettings.SetOnChanged(fn)
 }
 
+func (m *managerImpl) SetOnEmailMappingChanged(fn func(accountID string)) {
+	m.extraSettings.SetOnEmailMappingChanged(fn)
+}
+
 func (m *managerImpl) NotifyFlowGroupMembershipChanged(ctx context.Context, accountID, groupID string) {
 	m.extraSettings.NotifyFlowGroupMembershipChanged(ctx, accountID, groupID)
 }

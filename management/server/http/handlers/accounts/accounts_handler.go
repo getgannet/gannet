@@ -243,6 +243,7 @@ func (h *handler) updateAccountRequestSettings(req api.PutApiAccountsAccountIdJS
 		}
 		if req.Settings.Extra.UserEmailMappingEnabled != nil {
 			returnSettings.Extra.UserEmailMappingEnabled = *req.Settings.Extra.UserEmailMappingEnabled
+			returnSettings.Extra.UserEmailMappingSet = true
 		}
 	}
 

@@ -115,7 +115,7 @@ func (c *IntuneClient) FetchDevices(ctx context.Context, integration *edr.Integr
 				SerialNumber: edr.NormalizeSerial(item.SerialNumber),
 				HardwareUUID: edr.NormalizeUUID(item.AzureADDeviceID),
 				Hostname:     item.DeviceName,
-				Compliant:    strings.EqualFold(strings.TrimSpace(item.ComplianceState), "compliant"),
+				Compliant:    edr.IsIntuneComplianceStateAccepted(item.ComplianceState),
 				ZtaScore:     -1,
 				LastSeen:     parseFlexTime(item.LastSyncDateTime),
 				SyncedAt:     now,

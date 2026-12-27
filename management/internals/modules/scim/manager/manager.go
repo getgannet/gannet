@@ -40,6 +40,9 @@ type managerImpl struct {
 	accountManager     account.Manager
 	permissionsManager permissions.Manager
 
+	externalCheckMu     sync.RWMutex
+	externalActiveCheck func(ctx context.Context, accountID string) (bool, error)
+
 	accountLocksMu sync.Mutex
 	accountLocks   map[string]*sync.Mutex
 }
@@ -74,6 +77,53 @@ func (m *managerImpl) lockAccount(accountID string) func() {
 
 	mu.Lock()
 	return mu.Unlock
+}
+
+// SetExternalActiveCheck registers a callback that reports whether another IdP sync
+// module (such as IdP pull sync) already has an enabled integration for accountID.
+func (m *managerImpl) SetExternalActiveCheck(fn func(ctx context.Context, accountID string) (bool, error)) {
+	m.externalCheckMu.Lock()
+	m.externalActiveCheck = fn
+	m.externalCheckMu.Unlock()
+}
+
+// HasActiveIntegration reports whether accountID currently has any enabled SCIM integration.
+func (m *managerImpl) HasActiveIntegration(ctx context.Context, accountID string) (bool, error) {
+	all, err := m.repo.ListIntegrations(ctx, accountID)
+	if err != nil {
+		return false, err
+	}
+	for _, item := range all {
+		if item.Enabled {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (m *managerImpl) ensureNoOtherActiveIdPSync(ctx context.Context, accountID string, excludeID scim.IntegrationID) error {
+	all, err := m.repo.ListIntegrations(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	for _, item := range all {
+		if item.Enabled && item.ID != excludeID {
+			return status.Errorf(status.PreconditionFailed, "another IdP sync integration is already active for this account; disable it before enabling a new one")
+		}
+	}
+	m.externalCheckMu.RLock()
+	extCheck := m.externalActiveCheck
+	m.externalCheckMu.RUnlock()
+	if extCheck != nil {
+		active, err := extCheck(ctx, accountID)
+		if err != nil {
+			return err
+		}
+		if active {
+			return status.Errorf(status.PreconditionFailed, "another IdP sync integration is already active for this account; disable it before enabling a new one")
+		}
+	}
+	return nil
 }
 
 // OnAccountDeleted releases the per-account mutex entry after an account is deleted.
@@ -188,6 +238,13 @@ func (m *managerImpl) CreateIntegration(ctx context.Context, accountID, userID s
 		return nil, "", status.Errorf(status.InvalidArgument, "user_group_prefixes: %s", err.Error())
 	}
 
+	unlock := m.lockAccount(accountID)
+	defer unlock()
+
+	if err := m.ensureNoOtherActiveIdPSync(ctx, accountID, 0); err != nil {
+		return nil, "", err
+	}
+
 	plainToken, tokenHash, tokenPrefix, err := scim.GenerateBearerSecret()
 	if err != nil {
 		return nil, "", status.Errorf(status.Internal, "failed to generate SCIM bearer token")
@@ -271,6 +328,12 @@ func (m *managerImpl) UpdateIntegration(ctx context.Context, accountID, userID s
 		updated.UserGroupPrefixes = ugp
 	}
 	updated.UpdatedAt = time.Now().UTC()
+
+	if updated.Enabled && !current.Enabled {
+		if err := m.ensureNoOtherActiveIdPSync(ctx, accountID, updated.ID); err != nil {
+			return nil, err
+		}
+	}
 
 	if err := m.repo.UpdateIntegration(ctx, updated); err != nil {
 		return nil, err
@@ -566,7 +629,7 @@ func (m *managerImpl) ReplaceSCIMUser(ctx context.Context, integration *scim.Int
 		return nil, toSCIMError(err)
 	}
 
-	if err := m.rejectIfAccountOwner(ctx, integration.AccountID, mapping.UserID); err != nil {
+	if err := m.rejectIfServiceUser(ctx, integration.AccountID, mapping.UserID); err != nil {
 		return nil, err
 	}
 
@@ -637,7 +700,7 @@ func (m *managerImpl) PatchSCIMUser(ctx context.Context, integration *scim.Integ
 		return nil, toSCIMError(err)
 	}
 
-	if err := m.rejectIfAccountOwner(ctx, integration.AccountID, mapping.UserID); err != nil {
+	if err := m.rejectIfServiceUser(ctx, integration.AccountID, mapping.UserID); err != nil {
 		return nil, err
 	}
 
@@ -697,7 +760,7 @@ func (m *managerImpl) DeleteSCIMUser(ctx context.Context, integration *scim.Inte
 		return toSCIMError(err)
 	}
 
-	if err := m.rejectIfAccountOwner(ctx, integration.AccountID, mapping.UserID); err != nil {
+	if err := m.rejectIfServiceUser(ctx, integration.AccountID, mapping.UserID); err != nil {
 		return err
 	}
 
@@ -1048,15 +1111,14 @@ func (m *managerImpl) resolveTargetUserID(ctx context.Context, integration *scim
 	}
 
 	// Match existing non-service user in this account by email.
+	// Account owners are matched cleanly so IdP provisioning does not fail with 403;
+	// reconcileUser preserves the owner's role and active status.
 	if email != "" {
 		for _, u := range accountUsers {
 			if u.IsServiceUser {
 				continue
 			}
 			if strings.EqualFold(u.Email, email) {
-				if u.Role == types.UserRoleOwner {
-					return "", scim.NewProtocolError(http.StatusForbidden, scim.ErrorTypeMutability, "cannot provision or modify account owner via SCIM")
-				}
 				return u.Id, nil
 			}
 		}
@@ -1079,9 +1141,6 @@ func (m *managerImpl) resolveTargetUserID(ctx context.Context, integration *scim
 				// Prevent cross-account or service-user ID collision by falling back to a fresh UUID.
 				return uuid.New().String(), nil
 			}
-			if existing.Role == types.UserRoleOwner {
-				return "", scim.NewProtocolError(http.StatusForbidden, scim.ErrorTypeMutability, "cannot provision or modify account owner via SCIM")
-			}
 			return existing.Id, nil
 		}
 		if !isNotFoundError(err) {
@@ -1093,16 +1152,13 @@ func (m *managerImpl) resolveTargetUserID(ctx context.Context, integration *scim
 	return uuid.New().String(), nil
 }
 
-func (m *managerImpl) rejectIfAccountOwner(ctx context.Context, accountID, userID string) error {
+func (m *managerImpl) rejectIfServiceUser(ctx context.Context, accountID, userID string) error {
 	existing, err := m.store.GetUserByUserID(ctx, store.LockingStrengthNone, userID)
 	if isNotFoundError(err) {
 		return nil
 	}
 	if err != nil {
 		return toSCIMError(err)
-	}
-	if existing.AccountID == accountID && existing.Role == types.UserRoleOwner {
-		return scim.NewProtocolError(http.StatusForbidden, scim.ErrorTypeMutability, "cannot modify or delete account owner via SCIM")
 	}
 	if existing.AccountID == accountID && existing.IsServiceUser {
 		return scim.NewProtocolError(http.StatusForbidden, scim.ErrorTypeMutability, "cannot modify or delete service user via SCIM")
@@ -1433,7 +1489,24 @@ func (m *managerImpl) offboardUser(ctx context.Context, accountID, userID string
 		return nil
 	}
 	if existingUser.Role == types.UserRoleOwner {
-		return scim.NewProtocolError(http.StatusForbidden, scim.ErrorTypeMutability, "cannot offboard account owner via SCIM")
+		// Never block or downgrade an account Owner on SCIM offboarding; only strip SCIM-managed groups if present.
+		remainingGroups := make([]string, 0, len(existingUser.AutoGroups))
+		changed := false
+		for _, gid := range existingUser.AutoGroups {
+			if _, managed := managedGroupIDs[gid]; managed {
+				changed = true
+				continue
+			}
+			remainingGroups = append(remainingGroups, gid)
+		}
+		if changed {
+			updated := existingUser.Copy()
+			updated.AutoGroups = remainingGroups
+			if _, err := m.accountManager.SaveOrAddUser(ctx, accountID, activity.SystemInitiator, updated, false); err != nil {
+				return toSCIMError(err)
+			}
+		}
+		return nil
 	}
 	if existingUser.IsServiceUser {
 		return scim.NewProtocolError(http.StatusForbidden, scim.ErrorTypeMutability, "cannot offboard service user via SCIM")

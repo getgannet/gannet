@@ -12,6 +12,13 @@ import (
 	"github.com/netbirdio/netbird/management/server/activity"
 )
 
+const defaultChannelCacheTTL = 30 * time.Second
+
+type cachedChannels struct {
+	items     []*notifications.Channel
+	expiresAt time.Time
+}
+
 type dedupKey struct {
 	channelID   notifications.ChannelID
 	accountID   notifications.AccountID
@@ -37,6 +44,10 @@ type Worker struct {
 
 	dedupMu sync.Mutex
 	dedup   map[dedupKey]time.Time
+
+	cacheMu  sync.RWMutex
+	cacheTTL time.Duration
+	cache    map[notifications.AccountID]cachedChannels
 
 	stopped  atomic.Bool
 	stopOnce sync.Once
@@ -70,6 +81,8 @@ func NewWorker(repo notifications.Repository, sender Sender, cfg Config) *Worker
 		nowFn:           nowFn,
 		sleepFn:         sleepFn,
 		dedup:           make(map[dedupKey]time.Time),
+		cacheTTL:        defaultChannelCacheTTL,
+		cache:           make(map[notifications.AccountID]cachedChannels),
 		cancel:          cancel,
 	}
 
@@ -119,7 +132,52 @@ func (w *Worker) Stop() {
 		clear(w.dedup)
 		w.dedup = nil
 		w.dedupMu.Unlock()
+
+		w.cacheMu.Lock()
+		clear(w.cache)
+		w.cache = nil
+		w.cacheMu.Unlock()
 	})
+}
+
+// InvalidateAccount evicts cached notification channels for accountID.
+func (w *Worker) InvalidateAccount(accountID notifications.AccountID) {
+	if w == nil || accountID == "" {
+		return
+	}
+	w.cacheMu.Lock()
+	if w.cache != nil {
+		delete(w.cache, accountID)
+	}
+	w.cacheMu.Unlock()
+}
+
+func (w *Worker) listEnabledChannels(ctx context.Context, accountID notifications.AccountID) ([]*notifications.Channel, error) {
+	now := w.nowFn()
+	w.cacheMu.RLock()
+	if w.cache != nil {
+		if entry, ok := w.cache[accountID]; ok && now.Before(entry.expiresAt) {
+			items := entry.items
+			w.cacheMu.RUnlock()
+			return items, nil
+		}
+	}
+	w.cacheMu.RUnlock()
+
+	channels, err := w.repo.ListEnabledByAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+
+	w.cacheMu.Lock()
+	if w.cache != nil && !w.stopped.Load() {
+		w.cache[accountID] = cachedChannels{
+			items:     channels,
+			expiresAt: now.Add(w.cacheTTL),
+		}
+	}
+	w.cacheMu.Unlock()
+	return channels, nil
 }
 
 func (w *Worker) run(ctx context.Context, queue <-chan *activity.Event) {
@@ -140,7 +198,7 @@ func (w *Worker) processEvent(ctx context.Context, event *activity.Event) {
 	}
 
 	accountID := notifications.AccountID(event.AccountID)
-	channels, err := w.repo.ListEnabledByAccount(ctx, accountID)
+	channels, err := w.listEnabledChannels(ctx, accountID)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.WithContext(ctx).WithField("account_id", accountID).Warnf("failed to load notification channels: %v", err)

@@ -105,6 +105,22 @@ func TestAPI_GoogleAndAzureFullLifecycle(t *testing.T) {
 	require.Len(t, googleLogs, 1)
 	assert.Equal(t, "info", googleLogs[0].Level)
 
+	// Attempting to create a second active IdP integration while Google is enabled must be rejected (412).
+	rec = doAPIReq(t, router, testAccountID, testAdminUserID, http.MethodPost, "/api/integrations/azure-idp", map[string]any{
+		"client_secret":       azureSecretB64,
+		"client_id":           "12345678-1234-1234-1234-123456789012",
+		"tenant_id":           "87654321-4321-4321-4321-210987654321",
+		"group_prefixes":      []string{"Net-"},
+		"user_group_prefixes": []string{},
+	})
+	require.Equal(t, http.StatusPreconditionFailed, rec.Code, rec.Body.String())
+
+	// Disable Google Workspace before enabling Entra ID (single active IdP sync per account).
+	rec = doAPIReq(t, router, testAccountID, testAdminUserID, http.MethodPut, fmt.Sprintf("/api/integrations/google-idp/%d", createdGoogle.Id), map[string]any{
+		"enabled": false,
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
 	// Create Azure AD integration omitting host (matches dashboard AzureADSetup.tsx).
 	rec = doAPIReq(t, router, testAccountID, testAdminUserID, http.MethodPost, "/api/integrations/azure-idp", map[string]any{
 		"client_secret":       azureSecretB64,

@@ -124,6 +124,9 @@ type DefaultAccountManager struct {
 	eventHooksMu sync.RWMutex
 	eventHooks   []func(*activity.Event)
 
+	routingPeerDisconnectedHooksMu sync.RWMutex
+	routingPeerDisconnectedHooks   []func(*activity.Event)
+
 	groupMembershipHooksMu sync.RWMutex
 	groupMembershipHooks   []func(ctx context.Context, accountID, groupID string)
 }
@@ -190,6 +193,37 @@ func (am *DefaultAccountManager) runEventHooks(event *activity.Event) {
 	am.eventHooksMu.RLock()
 	hooks := slices.Clone(am.eventHooks)
 	am.eventHooksMu.RUnlock()
+
+	for _, hook := range hooks {
+		hook(event.Copy())
+	}
+}
+
+// AddRoutingPeerDisconnectedHook registers a listener invoked when a routing peer
+// transitions to disconnected. Panics if hook is nil so startup wiring bugs surface immediately.
+func (am *DefaultAccountManager) AddRoutingPeerDisconnectedHook(hook func(*activity.Event)) {
+	if hook == nil {
+		panic("nil routing peer disconnected hook")
+	}
+	am.routingPeerDisconnectedHooksMu.Lock()
+	defer am.routingPeerDisconnectedHooksMu.Unlock()
+	am.routingPeerDisconnectedHooks = append(am.routingPeerDisconnectedHooks, hook)
+}
+
+func (am *DefaultAccountManager) hasRoutingPeerDisconnectedHooks() bool {
+	am.routingPeerDisconnectedHooksMu.RLock()
+	has := len(am.routingPeerDisconnectedHooks) > 0
+	am.routingPeerDisconnectedHooksMu.RUnlock()
+	return has
+}
+
+func (am *DefaultAccountManager) runRoutingPeerDisconnectedHooks(event *activity.Event) {
+	if event == nil {
+		return
+	}
+	am.routingPeerDisconnectedHooksMu.RLock()
+	hooks := slices.Clone(am.routingPeerDisconnectedHooks)
+	am.routingPeerDisconnectedHooksMu.RUnlock()
 
 	for _, hook := range hooks {
 		hook(event.Copy())

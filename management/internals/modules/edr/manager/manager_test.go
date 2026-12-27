@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/netbirdio/netbird/management/internals/modules/edr"
+	"github.com/netbirdio/netbird/management/server/activity"
 	nbpeer "github.com/netbirdio/netbird/management/server/peer"
 	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
@@ -483,5 +485,40 @@ func TestManager_RunSchedulerExternallyManaged(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("RunScheduler did not exit after context cancellation")
+	}
+}
+
+func TestManager_SyncNowEmitsTokenExpiredNotificationOnAuthError(t *testing.T) {
+	vendorClient := &stubVendorClient{
+		err: errors.New("fleetdm hosts: HTTP status 401"),
+	}
+	h := newAPITestHarness(t, VendorRegistry{edr.VendorFleetDM: vendorClient})
+	ctx := context.Background()
+
+	notified := make(chan *activity.Event, 1)
+	h.mgr.SetTokenExpiredNotifier(func(ev *activity.Event) {
+		notified <- ev
+	})
+
+	_, _, err := h.mgr.CreateIntegration(ctx, h.accountID, h.ownerID, &edr.Integration{
+		Vendor:             edr.VendorFleetDM,
+		Enabled:            true,
+		Groups:             []edr.GroupID{edr.GroupID(h.groupID)},
+		APIURL:             "https://fleet.example.com",
+		LastSyncedInterval: 24,
+		Credentials:        &edr.Credentials{APIToken: "tok"},
+	})
+	require.NoError(t, err)
+
+	err = h.mgr.SyncNow(ctx, edr.AccountID(h.accountID), edr.VendorFleetDM)
+	require.Error(t, err)
+
+	select {
+	case ev := <-notified:
+		assert.Equal(t, h.accountID, ev.AccountID)
+		assert.Equal(t, "edr.sync.token.expire", ev.Meta["notification_event"])
+		assert.Equal(t, string(edr.VendorFleetDM), ev.Meta["vendor"])
+	case <-time.After(time.Second):
+		t.Fatal("expected edr.sync.token.expire notification on HTTP 401")
 	}
 }

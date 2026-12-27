@@ -493,18 +493,18 @@ func TestPeerApproval_RequiresApprovalFlagIgnoredWhileDisabled(t *testing.T) {
 
 	update := peerA.Copy()
 	update.Status = &nbpeer.PeerStatus{RequiresApproval: true}
-	updated, err := manager.UpdatePeer(ctx, account.Id, ownerID, update)
-	require.NoError(t, err, "setting the approval flag while disabled must persist as a peer update")
-	require.NotNil(t, updated.Status)
-	assert.True(t, updated.Status.RequiresApproval)
+	_, err := manager.UpdatePeer(ctx, account.Id, ownerID, update)
+	require.Error(t, err, "setting approval_required=true via UpdatePeer while peer approval is disabled must be rejected")
 
-	stored, err := manager.Store.GetPeerByID(ctx, store.LockingStrengthNone, account.Id, peerA.ID)
-	require.NoError(t, err)
-	assert.True(t, stored.Status.RequiresApproval, "approval flag must be persisted")
+	// Even if a pre-existing DB row already carries RequiresApproval=true while approval is disabled,
+	// network map sync must ignore the flag and keep the peer unrestricted.
+	flagged := peerA.Copy()
+	flagged.Status = &nbpeer.PeerStatus{RequiresApproval: true}
+	require.NoError(t, manager.Store.SavePeer(ctx, account.Id, flagged))
 
 	require.Never(t, func() bool {
 		return len(peerApprovalEvents(eventStore, account.Id)) > 0
-	}, 200*time.Millisecond, 10*time.Millisecond, "toggling approval while disabled must not emit approval audit events")
+	}, 200*time.Millisecond, 10*time.Millisecond, "disabled approval must not emit approval audit events")
 
 	mapA, _, _ := syncPeerMap(t, manager, account.Id, peerA)
 	assert.Contains(t, networkMapPeerIDs(mapA.Peers), peerB.ID, "flagged peer must not be restricted while approval is disabled")
@@ -583,8 +583,7 @@ func TestPeerApproval_EnableFromNilExtraSettingsRefreshesMaps(t *testing.T) {
 
 	flag := pendingPeer.Copy()
 	flag.Status = &nbpeer.PeerStatus{RequiresApproval: true}
-	_, err := manager.UpdatePeer(ctx, account.Id, ownerID, flag)
-	require.NoError(t, err)
+	require.NoError(t, manager.Store.SavePeer(ctx, account.Id, flag))
 
 	pendingUpdates := updateManager.CreateChannel(ctx, pendingPeer.ID)
 	t.Cleanup(func() { updateManager.CloseChannel(context.Background(), pendingPeer.ID) })
@@ -629,10 +628,7 @@ func TestPeerApproval_EnablingRefreshesMapsForPendingPeers(t *testing.T) {
 
 	flag := pendingPeer.Copy()
 	flag.Status = &nbpeer.PeerStatus{RequiresApproval: true}
-	updated, err := manager.UpdatePeer(ctx, account.Id, ownerID, flag)
-	require.NoError(t, err)
-	require.NotNil(t, updated.Status)
-	require.True(t, updated.Status.RequiresApproval)
+	require.NoError(t, manager.Store.SavePeer(ctx, account.Id, flag))
 
 	pendingUpdates := updateManager.CreateChannel(ctx, pendingPeer.ID)
 	t.Cleanup(func() { updateManager.CloseChannel(context.Background(), pendingPeer.ID) })

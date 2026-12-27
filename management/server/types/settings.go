@@ -196,6 +196,10 @@ type ExtraSettings struct {
 	// UserEmailMappingEnabled opts in to resolving user IDs to emails in streamed
 	// activity events and network traffic events.
 	UserEmailMappingEnabled bool `gorm:"-"`
+	// UserEmailMappingSet records whether UserEmailMappingEnabled was explicitly
+	// supplied on an incoming account settings update so partial PUTs preserve
+	// the persisted value instead of resetting it to false.
+	UserEmailMappingSet bool `gorm:"-"`
 }
 
 // Copy copies the ExtraSettings struct
@@ -211,6 +215,7 @@ func (e *ExtraSettings) Copy() *ExtraSettings {
 		FlowENCollectionEnabled:   e.FlowENCollectionEnabled,
 		FlowDnsCollectionEnabled:  e.FlowDnsCollectionEnabled,
 		UserEmailMappingEnabled:   e.UserEmailMappingEnabled,
+		UserEmailMappingSet:       e.UserEmailMappingSet,
 	}
 }
 
@@ -223,6 +228,7 @@ func (e *ExtraSettings) CopyIntegrationFieldsFrom(src *ExtraSettings) {
 	e.FlowENCollectionEnabled = src.FlowENCollectionEnabled
 	e.FlowDnsCollectionEnabled = src.FlowDnsCollectionEnabled
 	e.UserEmailMappingEnabled = src.UserEmailMappingEnabled
+	e.UserEmailMappingSet = src.UserEmailMappingSet
 }
 
 // PQMLKEMMode is the minimum ML-KEM post-quantum mode Management requires of a peer.

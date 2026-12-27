@@ -154,3 +154,63 @@ func TestAccountManager_GroupMembershipHooks(t *testing.T) {
 	expected := acc.Id + ":" + grp.ID
 	assert.Equal(t, []string{expected, expected, expected}, calls)
 }
+
+func TestDefaultAccountManager_MarkPeerDisconnected_NotifiesRoutingPeerHook(t *testing.T) {
+	ctx := context.Background()
+	manager, _, _ := createManagerWithNetworkMapStore(t)
+
+	acc, err := createAccount(manager, "routing_disconnect_acc", userID, "example.com")
+	require.NoError(t, err)
+
+	setupKey, err := manager.CreateSetupKey(ctx, acc.Id, "test-key", types.SetupKeyReusable, time.Hour, nil, 999, userID, false, false)
+	require.NoError(t, err)
+
+	addPeer := func() *nbpeer.Peer {
+		key, keyErr := wgtypes.GenerateKey()
+		require.NoError(t, keyErr)
+		pub := key.PublicKey().String()
+		p, _, _, _, addErr := manager.AddPeer(ctx, "", setupKey.Key, "", &nbpeer.Peer{
+			Key:  pub,
+			Meta: nbpeer.PeerSystemMeta{Hostname: pub},
+		}, false)
+		require.NoError(t, addErr)
+		return p
+	}
+
+	regularPeer := addPeer()
+	routingPeer := addPeer()
+
+	groupAll, err := acc.GetGroupAll()
+	require.NoError(t, err)
+
+	prefix := netip.MustParsePrefix("10.20.0.0/24")
+	_, err = manager.CreateRoute(ctx, acc.Id, prefix, route.IPv4Network, nil, routingPeer.ID, nil, "corp route", route.NetID("corp-lan"), false, 9999, []string{groupAll.ID}, nil, true, userID, false, false)
+	require.NoError(t, err)
+
+	notified := make(chan *activity.Event, 2)
+	manager.AddRoutingPeerDisconnectedHook(func(ev *activity.Event) {
+		notified <- ev
+	})
+
+	session := time.Now().UTC().UnixNano()
+	require.NoError(t, manager.MarkPeerConnected(ctx, regularPeer.Key, acc.Id, session, acc.Settings))
+	require.NoError(t, manager.MarkPeerDisconnected(ctx, regularPeer.Key, acc.Id, session))
+
+	select {
+	case ev := <-notified:
+		t.Fatalf("unexpected routing peer disconnect notification for regular peer: %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	require.NoError(t, manager.MarkPeerConnected(ctx, routingPeer.Key, acc.Id, session, acc.Settings))
+	require.NoError(t, manager.MarkPeerDisconnected(ctx, routingPeer.Key, acc.Id, session))
+
+	select {
+	case ev := <-notified:
+		assert.Equal(t, acc.Id, ev.AccountID)
+		assert.Equal(t, routingPeer.ID, ev.TargetID)
+		assert.Equal(t, "routing.peer.disconnect", ev.Meta["notification_event"])
+	case <-time.After(time.Second):
+		t.Fatal("expected routing.peer.disconnect notification for routing peer")
+	}
+}
